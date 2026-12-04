@@ -1,0 +1,144 @@
+import { Ui } from "theme.slint";
+
+// Every word on screen, in English and Persian.
+export global Tr {
+    out property <string> app-name: "RDM";
+    out property <string> omnibox: Ui.fa ? "لینک را اینجا بچسبانید یا جستجو کنید…" : "Paste a link to download, or search…";
+    out property <string> press-enter: Ui.fa ? "Enter برای دانلود" : "Enter to download";
+    out property <string> from-clipboard: Ui.fa ? "لینک در کلیپ‌بورد:" : "Link on your clipboard:";
+    out property <string> add: Ui.fa ? "افزودن" : "Add";
+
+    out property <string> tab-all: Ui.fa ? "همه" : "All";
+    out property <string> tab-active: Ui.fa ? "در حال دانلود" : "Downloading";
+    out property <string> tab-later: Ui.fa ? "بعداً" : "Later";
+    out property <string> tab-done: Ui.fa ? "تمام‌شده" : "Finished";
+
+    public pure function cat-name(key: string) -> string {
+        if (key == "video") { return Ui.fa ? "ویدیو" : "Video"; }
+        if (key == "music") { return Ui.fa ? "موسیقی" : "Music"; }
+        if (key == "document") { return Ui.fa ? "سند" : "Documents"; }
+        if (key == "archive") { return Ui.fa ? "فشرده" : "Archives"; }
+        if (key == "program") { return Ui.fa ? "برنامه" : "Apps"; }
+        if (key == "image") { return Ui.fa ? "تصویر" : "Images"; }
+        if (key == "") { return Ui.fa ? "همه نوع‌ها" : "All types"; }
+        return Ui.fa ? "سایر" : "Other";
+    }
+
+    out property <string> empty-title: Ui.fa ? "هنوز چیزی دانلود نشده" : "Nothing downloading yet";
+    out property <string> empty-body: Ui.fa ? "یک لینک را بالا بچسبانید، یا در مرورگر روی هر دانلود کلیک کنید." : "Paste a link above, or click any download in your browser.";
+    out property <string> empty-hint: Ui.fa ? "Ctrl+V هر جای پنجره" : "Ctrl+V anywhere in this window";
+    out property <string> no-match: Ui.fa ? "چیزی پیدا نشد" : "No matches";
+
+    out property <string> pause: Ui.fa ? "توقف" : "Pause";
+    out property <string> resume: Ui.fa ? "ادامه" : "Resume";
+    out property <string> retry: Ui.fa ? "دوباره" : "Retry";
+    out property <string> start-now: Ui.fa ? "همین حالا شروع کن" : "Start now";
+    out property <string> open: Ui.fa ? "باز کردن" : "Open";
+    out property <string> show-folder: Ui.fa ? "نمایش در پوشه" : "Show in folder";
+    out property <string> copy-link: Ui.fa ? "کپی لینک" : "Copy link";
+    out property <string> new-link: Ui.fa ? "لینک تازه" : "New link";
+    out property <string> new-link-hint: Ui.fa ? "لینک تازه را بچسبانید؛ دانلود از همان‌جا ادامه می‌یابد" : "Paste a fresh link; the download continues where it stopped";
+    out property <string> move-later: Ui.fa ? "انتقال به بعداً" : "Move to Later";
+    out property <string> move-now: Ui.fa ? "انتقال به الان" : "Move to Now";
+    out property <string> remove: Ui.fa ? "حذف از فهرست" : "Remove from list";
+    out property <string> delete-file: Ui.fa ? "حذف فایل" : "Delete file";
+    out property <string> more: Ui.fa ? "بیشتر" : "More";
+    out property <string> close: Ui.fa ? "بستن" : "Close";
+    out property <string> cancel: Ui.fa ? "انصراف" : "Cancel";
+    out property <string> save: Ui.fa ? "ذخیره" : "Save";
+
+    out property <string> link: Ui.fa ? "لینک" : "Link";
+    out property <string> saved-to: Ui.fa ? "ذخیره در" : "Saved to";
+    out property <string> connections: Ui.fa ? "اتصال‌ها" : "Connections";
+    out property <string> speed-limit: Ui.fa ? "محدودیت سرعت" : "Speed limit";
+    out property <string> checksum: Ui.fa ? "چک‌سام" : "Checksum";
+    out property <string> checksum-hint: Ui.fa ? "چک‌سام را بچسبانید (SHA-256، MD5…)" : "Paste a checksum (SHA-256, MD5…)";
+    out property <string> verify: Ui.fa ? "بررسی" : "Verify";
+    out property <string> no-limit: Ui.fa ? "بدون محدودیت" : "No limit";
+    out property <string> active-conns: Ui.fa ? "اتصال فعال" : "connections working";
+    out property <string> parts: Ui.fa ? "بخش‌ها" : "Parts";
+
+    // Add card
+    out property <string> checking-link: Ui.fa ? "در حال بررسی لینک…" : "Checking the link…";
+    out property <string> download: Ui.fa ? "دانلود" : "Download";
+    out property <string> later: Ui.fa ? "بعداً" : "Later";
+    out property <string> file-name: Ui.fa ? "نام فایل" : "File name";
+    out property <string> folder: Ui.fa ? "پوشه" : "Folder";
+    out property <string> change: Ui.fa ? "تغییر" : "Change";
+    out property <string> more-options: Ui.fa ? "گزینه‌های بیشتر" : "More options";
+    out property <string> fewer-options: Ui.fa ? "گزینه‌های کمتر" : "Fewer options";
+    out property <string> resumable: Ui.fa ? "قابل ادامه" : "Resumable";
+    out property <string> not-resumable: Ui.fa ? "این سرور ادامه‌دادن را پشتیبانی نمی‌کند" : "This server can't resume";
+    out property <string> unknown-size: Ui.fa ? "حجم نامشخص" : "Unknown size";
+    out property <string> link-problem: Ui.fa ? "به لینک نرسیدیم" : "Couldn't reach the link";
+    out property <string> try-anyway: Ui.fa ? "با این حال دانلود کن" : "Download anyway";
+    out property <string> many-links: Ui.fa ? "لینک" : "links";
+    out property <string> download-all: Ui.fa ? "دانلود همه" : "Download all";
+
+    // Footer
+    out property <string> downloading-n: Ui.fa ? "در حال دانلود" : "downloading";
+    out property <string> waiting-n: Ui.fa ? "در صف" : "waiting";
+    out property <string> custom: Ui.fa ? "دلخواه" : "Custom";
+    out property <string> per-second: Ui.fa ? "در ثانیه" : "per second";
+    out property <string> later-list: Ui.fa ? "فهرست بعداً" : "Later list";
+    out property <string> schedule-on: Ui.fa ? "اجرای خودکار در ساعت مشخص" : "Run on a schedule";
+    out property <string> from-time: Ui.fa ? "شروع" : "Start";
+    out property <string> until-time: Ui.fa ? "توقف" : "Stop";
+    out property <string> stop-at: Ui.fa ? "توقف در ساعت" : "Stop at a time";
+    out property <string> days: Ui.fa ? "روزها" : "Days";
+    out property <string> every-day: Ui.fa ? "هر روز" : "Every day";
+    out property <string> run-later-now: Ui.fa ? "همین حالا اجرا کن" : "Run it now";
+    out property <string> stop-later-now: Ui.fa ? "توقف فهرست" : "Stop the list";
+    out property <string> later-empty: Ui.fa ? "فهرست بعداً خالی است. در کارت دانلود «بعداً» را بزنید." : "Nothing in Later. Choose “Later” when adding a download.";
+    out property <string> running: Ui.fa ? "در حال اجرا" : "Running";
+    out property <string> off: Ui.fa ? "خاموش" : "Off";
+
+    public pure function day(i: int) -> string {
+        // Saturday first, like the engine's Weekday::ALL.
+        if (Ui.fa) {
+            if (i == 0) { return "ش"; } if (i == 1) { return "ی"; } if (i == 2) { return "د"; }
+            if (i == 3) { return "س"; } if (i == 4) { return "چ"; } if (i == 5) { return "پ"; }
+            return "ج";
+        }
+        if (i == 0) { return "Sa"; } if (i == 1) { return "Su"; } if (i == 2) { return "Mo"; }
+        if (i == 3) { return "Tu"; } if (i == 4) { return "We"; } if (i == 5) { return "Th"; }
+        return "Fr";
+    }
+
+    // Settings
+    out property <string> settings: Ui.fa ? "تنظیمات" : "Settings";
+    out property <string> language: Ui.fa ? "زبان" : "Language";
+    out property <string> theme: Ui.fa ? "ظاهر" : "Appearance";
+    out property <string> theme-system: Ui.fa ? "سیستم" : "System";
+    out property <string> theme-light: Ui.fa ? "روشن" : "Light";
+    out property <string> theme-dark: Ui.fa ? "تیره" : "Dark";
+    out property <string> downloads: Ui.fa ? "دانلودها" : "Downloads";
+    out property <string> download-folder: Ui.fa ? "پوشهٔ دانلود" : "Download folder";
+    out property <string> sort-by-type: Ui.fa ? "مرتب‌سازی در پوشه‌ها بر اساس نوع" : "Sort into folders by type";
+    out property <string> sort-by-type-hint: Ui.fa ? "ویدیو، موسیقی، اسناد، فشرده، برنامه‌ها…" : "Video, Music, Documents, Compressed, Programs…";
+    out property <string> conns-per-download: Ui.fa ? "اتصال برای هر دانلود" : "Connections per download";
+    out property <string> at-once: Ui.fa ? "دانلود هم‌زمان" : "Downloads at the same time";
+    out property <string> resume-on-start: Ui.fa ? "ادامهٔ دانلودهای نیمه‌کاره هنگام باز شدن" : "Continue unfinished downloads on start";
+    out property <string> network: Ui.fa ? "شبکه" : "Network";
+    out property <string> proxy: Ui.fa ? "پراکسی" : "Proxy";
+    out property <string> proxy-system: Ui.fa ? "سیستم" : "System";
+    out property <string> proxy-none: Ui.fa ? "مستقیم" : "Direct";
+    out property <string> proxy-address: Ui.fa ? "آدرس پراکسی، مثلاً 127.0.0.1:1080" : "Proxy address, e.g. 127.0.0.1:1080";
+    out property <string> browser: Ui.fa ? "مرورگر" : "Browser";
+    out property <string> browser-hint: Ui.fa ? "افزونهٔ RDM دانلودها و ویدیوهای صفحه را با یک کلیک به اینجا می‌فرستد." : "The RDM extension sends downloads and page videos here in one click.";
+    out property <string> browser-connected: Ui.fa ? "اتصال مرورگر فعال است" : "Browser connection is ready";
+    out property <string> get-extension: Ui.fa ? "نصب افزونه" : "Get the extension";
+    out property <string> show-on-browser-add: Ui.fa ? "نمایش RDM وقتی مرورگر دانلودی می‌فرستد" : "Show RDM when the browser sends a download";
+    out property <string> system: Ui.fa ? "سیستم" : "System";
+    out property <string> start-with-windows: Ui.fa ? "اجرا با روشن شدن ویندوز" : "Start with Windows";
+    out property <string> keep-in-tray: Ui.fa ? "با بستن پنجره، در سینی سیستم بماند" : "Keep running in the tray when closed";
+    out property <string> about: Ui.fa ? "دربارهٔ RDM" : "About RDM";
+    out property <string> about-body: Ui.fa ? "دانلود منیجر سریع و سبک، نوشته‌شده با Rust. بدون تبلیغ، بدون مزاحمت." : "A fast, tiny download manager written in Rust. No ads, no nags.";
+    out property <string> made-with-slint: Ui.fa ? "ساخته‌شده با Slint" : "Made with Slint";
+
+    // Tray
+    out property <string> tray-show: Ui.fa ? "نمایش RDM" : "Show RDM";
+    out property <string> tray-pause-all: Ui.fa ? "توقف همه" : "Pause all";
+    out property <string> tray-resume-all: Ui.fa ? "ادامهٔ همه" : "Resume all";
+    out property <string> tray-quit: Ui.fa ? "خروج" : "Quit";
+}

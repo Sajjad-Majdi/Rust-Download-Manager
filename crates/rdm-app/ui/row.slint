@@ -1,0 +1,466 @@
+import { Theme, Ui, Fmt } from "theme.slint";
+import { Tr } from "strings.slint";
+import { Icon } from "icons.slint";
+import { IconButton, Button, Strip, Gap, Badge, Field, Spinner, Segmented } from "widgets.slint";
+
+export struct DlItem {
+    id: int,
+    name: string,
+    category: string,
+    // 0 waiting, 1 downloading, 2 paused, 3 checking, 4 done, 5 failed
+    status: int,
+    later: bool,
+    progress: float,
+    known-size: bool,
+    gaps: [Gap],
+    line: string,
+    side: string,
+    conns: int,
+    url: string,
+    path: string,
+    error: string,
+    // 0 none, 1 ok, 2 mismatch, 3 checking
+    check: int,
+    check-text: string,
+    resumable: bool,
+    limit-index: int,
+}
+
+component Detail inherits Rectangle {
+    in property <string> label;
+    in property <string> value;
+    in property <string> action-icon;
+    in property <string> action-tip;
+    callback action();
+    height: 40px;
+    Text {
+        x: Ui.sx(root.width, 0, self.width);
+        width: 110px;
+        height: 100%;
+        text: root.label;
+        font-size: Theme.fs-sm;
+        color: Theme.text-3;
+        vertical-alignment: center;
+        horizontal-alignment: Ui.start;
+    }
+    Text {
+        x: Ui.sx(root.width, 110px, self.width);
+        width: root.width - 110px - (root.action-icon != "" ? 40px : 0);
+        height: 100%;
+        text: root.value;
+        font-size: Theme.fs-sm;
+        color: Theme.text;
+        vertical-alignment: center;
+        horizontal-alignment: Ui.start;
+        overflow: elide;
+    }
+    if root.action-icon != "": IconButton {
+        x: Ui.ex(root.width, 0, self.width);
+        y: (parent.height - self.height) / 2;
+        size: 30px;
+        icon-size: 15px;
+        icon: root.action-icon;
+        tip: root.action-tip;
+        clicked => { root.action(); }
+    }
+}
+
+export component DownloadRow inherits Rectangle {
+    in property <DlItem> item;
+    in property <bool> expanded;
+    callback toggle();
+    callback primary(int);
+    callback open(int);
+    callback folder(int);
+    callback copy-link(int);
+    callback new-link(int, string);
+    callback switch-lane(int);
+    callback remove(int, bool);
+    callback verify(int, string);
+    callback set-limit(int, int);
+
+    property <bool> hover: ta.has-hover;
+    property <bool> done: item.status == 4;
+    property <bool> failed: item.status == 5;
+    property <bool> show-strip: !done && !failed && (item.status == 1 || item.progress > 0 || item.status == 3);
+    property <color> cat: Theme.cat-color(item.category);
+    property <length> collapsed-h: 70px;
+    property <length> details-h: 248px;
+    property <bool> asking-link: false;
+
+    height: expanded ? collapsed-h + details-h : collapsed-h;
+    animate height { duration: 260ms; easing: ease-out-quart; }
+    clip: true;
+
+    // Card background appears on hover and when open.
+    bg := Rectangle {
+        x: 10px;
+        width: parent.width - 20px;
+        height: parent.height - 4px;
+        y: 2px;
+        border-radius: 14px;
+        background: root.expanded ? Theme.surface : root.hover ? Theme.surface.transparentize(Ui.dark ? 0.3 : 0.15) : transparent;
+        border-width: root.expanded ? 1px : 0;
+        border-color: Theme.border;
+        drop-shadow-blur: root.expanded ? 16px : 0;
+        drop-shadow-offset-y: root.expanded ? 4px : 0;
+        drop-shadow-color: Theme.shadow;
+        animate background { duration: 150ms; }
+    }
+
+    ta := TouchArea {
+        height: root.collapsed-h;
+        mouse-cursor: pointer;
+        clicked => { root.toggle(); }
+    }
+
+    // Category tile.
+    tile := Rectangle {
+        x: Ui.sx(root.width, 24px, self.width);
+        y: (root.collapsed-h - self.height) / 2;
+        width: 40px;
+        height: 40px;
+        border-radius: 12px;
+        background: root.cat.transparentize(Ui.dark ? 0.82 : 0.88);
+        Icon {
+            name: root.item.category == "other" ? "file" : root.item.category;
+            size: 20px;
+            stroke: 1.8px;
+            color: root.cat;
+        }
+        // Done / failed badge.
+        if root.done || root.failed: Rectangle {
+            x: Ui.rtl ? -4px : parent.width - 14px;
+            y: parent.height - 14px;
+            width: 18px;
+            height: 18px;
+            border-radius: 9px;
+            background: root.failed || root.item.check == 2 ? Theme.danger : Theme.success;
+            border-width: 2px;
+            border-color: Theme.bg;
+            Icon {
+                name: root.failed || root.item.check == 2 ? "x" : "check";
+                size: 11px;
+                stroke: 3px;
+                color: white;
+            }
+        }
+    }
+
+    property <length> text-start: 78px;
+    property <length> end-w: 150px;
+
+    // Name and status line.
+    VerticalLayout {
+        x: Ui.sx(root.width, root.text-start, self.width);
+        y: root.show-strip ? 8px : 0;
+        width: root.width - root.text-start - root.end-w - 18px;
+        height: root.show-strip ? 40px : root.collapsed-h;
+        alignment: center;
+        spacing: 2px;
+        Text {
+            text: root.item.name;
+            font-size: Theme.fs-md;
+            font-weight: 600;
+            color: Theme.text;
+            overflow: elide;
+            horizontal-alignment: Ui.start;
+        }
+        Text {
+            text: root.item.line;
+            font-size: Theme.fs-sm;
+            color: root.failed || root.item.check == 2 ? Theme.danger : root.item.status == 1 ? Theme.text-2 : Theme.text-3;
+            overflow: elide;
+            horizontal-alignment: Ui.start;
+        }
+    }
+
+    if root.show-strip: Strip {
+        x: Ui.sx(root.width, root.text-start, self.width);
+        y: 54px;
+        width: root.width - root.text-start - 34px;
+        h: 4px;
+        progress: root.item.progress;
+        gaps: root.item.gaps;
+        indeterminate: !root.item.known-size;
+        running: root.item.status == 1;
+        paused: root.item.status != 1 && root.item.status != 3;
+        tint: root.item.later ? Theme.accent-2 : Theme.accent;
+    }
+
+    // End side: info at rest, actions on hover.
+    property <bool> actions: root.hover || root.expanded;
+    Text {
+        x: Ui.ex(root.width, 30px, self.width);
+        y: root.show-strip ? 8px : 0;
+        width: root.end-w;
+        height: root.show-strip ? 40px : root.collapsed-h;
+        text: root.item.side;
+        font-size: Theme.fs-sm;
+        color: Theme.text-2;
+        vertical-alignment: center;
+        horizontal-alignment: Ui.end;
+        opacity: root.actions ? 0 : 1;
+        animate opacity { duration: 120ms; }
+    }
+    HorizontalLayout {
+        x: Ui.ex(root.width, 24px, self.width);
+        width: self.preferred-width;
+        y: root.show-strip ? 11px : (root.collapsed-h - 34px) / 2;
+        height: 34px;
+        spacing: 2px;
+        opacity: root.actions ? 1 : 0;
+        animate opacity { duration: 120ms; }
+        if Ui.rtl: IconButton {
+            size: 34px;
+            icon: "dots";
+            icon-size: 20px;
+            active: root.expanded;
+            tip: Tr.more;
+            clicked => { root.toggle(); }
+        }
+        if Ui.rtl && root.done: IconButton {
+            size: 34px;
+            icon: "play";
+            icon-size: 14px;
+            tip: Tr.open;
+            clicked => { root.open(root.item.id); }
+        }
+        IconButton {
+            size: 34px;
+            icon: root.item.status == 1 ? "pause" : root.done ? "folder" : root.failed ? "retry" : "play";
+            icon-size: root.item.status == 1 || root.done || root.failed ? 18px : 15px;
+            tint: root.done ? Theme.text-2 : Theme.accent;
+            hover-color: root.done ? Theme.text : Theme.accent;
+            tip: root.item.status == 1 ? Tr.pause : root.done ? Tr.show-folder : root.failed ? Tr.retry : Tr.resume;
+            clicked => {
+                if (root.done) { root.folder(root.item.id); } else { root.primary(root.item.id); }
+            }
+        }
+        if !Ui.rtl && root.done: IconButton {
+            size: 34px;
+            icon: "play";
+            icon-size: 14px;
+            tip: Tr.open;
+            clicked => { root.open(root.item.id); }
+        }
+        if !Ui.rtl: IconButton {
+            size: 34px;
+            icon: "dots";
+            icon-size: 20px;
+            active: root.expanded;
+            tip: Tr.more;
+            clicked => { root.toggle(); }
+        }
+    }
+
+    // Details.
+    if root.expanded: Rectangle {
+        x: 24px;
+        y: root.collapsed-h;
+        width: root.width - 48px;
+        height: root.details-h - 12px;
+        opacity: root.height > root.collapsed-h + 40px ? 1 : 0;
+        animate opacity { duration: 180ms; }
+
+        // The big part map.
+        Rectangle {
+            y: 0;
+            height: 24px;
+            Text {
+                x: Ui.sx(parent.width, 0, self.width);
+                text: Tr.parts;
+                font-size: Theme.fs-xs;
+                color: Theme.text-3;
+                vertical-alignment: center;
+                height: 100%;
+            }
+            Text {
+                x: Ui.ex(parent.width, 0, self.width);
+                text: root.item.conns > 0 ? Fmt.int(root.item.conns, Ui.fa) + " " + Tr.active-conns : "";
+                font-size: Theme.fs-xs;
+                color: Theme.text-3;
+                vertical-alignment: center;
+                height: 100%;
+            }
+        }
+        Strip {
+            y: 26px;
+            h: 10px;
+            width: parent.width;
+            progress: root.item.progress;
+            gaps: root.item.gaps;
+            indeterminate: !root.item.known-size && !root.done;
+            running: root.item.status == 1;
+            paused: root.item.status != 1 && !root.done;
+            tint: root.done ? Theme.success : root.item.later ? Theme.accent-2 : Theme.accent;
+        }
+
+        VerticalLayout {
+            y: 44px;
+            width: parent.width;
+            height: 4 * 40px;
+            Detail {
+                label: Tr.link;
+                value: root.item.url;
+                action-icon: "copy";
+                action-tip: Tr.copy-link;
+                action => { root.copy-link(root.item.id); }
+            }
+            Detail {
+                label: Tr.saved-to;
+                value: root.item.path;
+                action-icon: root.item.path != "" ? "folder" : "";
+                action-tip: Tr.show-folder;
+                action => { root.folder(root.item.id); }
+            }
+            // Speed limit for this download.
+            Rectangle {
+                height: 40px;
+                Text {
+                    x: Ui.sx(parent.width, 0, self.width);
+                    width: 110px;
+                    height: 100%;
+                    text: Tr.speed-limit;
+                    font-size: Theme.fs-sm;
+                    color: Theme.text-3;
+                    vertical-alignment: center;
+                    horizontal-alignment: Ui.start;
+                }
+                Segmented {
+                    x: Ui.sx(parent.width, 110px, self.width);
+                    y: 4px;
+                    width: Math.min(420px, parent.width - 110px);
+                    item-min: 50px;
+                    options: [Tr.no-limit, "200 KB/s", "1 MB/s", "5 MB/s"];
+                    selected: root.item.limit-index;
+                    changed(i) => { root.set-limit(root.item.id, i); }
+                }
+            }
+            // Checksum.
+            Rectangle {
+                height: 40px;
+                Text {
+                    x: Ui.sx(parent.width, 0, self.width);
+                    width: 110px;
+                    height: 100%;
+                    text: Tr.checksum;
+                    font-size: Theme.fs-sm;
+                    color: Theme.text-3;
+                    vertical-alignment: center;
+                    horizontal-alignment: Ui.start;
+                }
+                if root.item.check == 0: HorizontalLayout {
+                    x: Ui.sx(parent.width, 110px, self.width);
+                    width: Math.min(420px, parent.width - 110px);
+                    y: 2px;
+                    height: 36px;
+                    spacing: 8px;
+                    ck := Field {
+                        h: 34px;
+                        placeholder: Tr.checksum-hint;
+                        icon: "shield";
+                        accepted(t) => { root.verify(root.item.id, t); }
+                    }
+                    Button {
+                        h: 34px;
+                        text: Tr.verify;
+                        enabled: ck.text != "";
+                        clicked => { root.verify(root.item.id, ck.text); }
+                    }
+                }
+                if root.item.check != 0: HorizontalLayout {
+                    x: Ui.sx(parent.width, 110px, self.width);
+                    width: parent.width - 110px;
+                    spacing: 8px;
+                    alignment: Ui.rtl ? end : start;
+                    if root.item.check == 3: Spinner { y: 12px; }
+                    if root.item.check == 1 || root.item.check == 2: Icon {
+                        y: 11px;
+                        name: root.item.check == 1 ? "shield" : "alert";
+                        size: 18px;
+                        color: root.item.check == 1 ? Theme.success : Theme.danger;
+                    }
+                    Text {
+                        text: root.item.check-text;
+                        font-size: Theme.fs-sm;
+                        color: root.item.check == 2 ? Theme.danger : root.item.check == 1 ? Theme.success : Theme.text-2;
+                        vertical-alignment: center;
+                    }
+                }
+            }
+        }
+
+        // Actions (mirrored in Persian).
+        if !root.asking-link && !Ui.rtl: HorizontalLayout {
+            y: parent.height - 34px;
+            height: 34px;
+            spacing: 8px;
+            if root.done: Button { text: Tr.open; kind: 0; icon: "play"; clicked => { root.open(root.item.id); } }
+            if root.done: Button { text: Tr.show-folder; icon: "folder"; clicked => { root.folder(root.item.id); } }
+            if !root.done && root.item.status != 1: Button {
+                text: root.failed ? Tr.retry : root.item.status == 0 ? Tr.start-now : Tr.resume;
+                kind: 0;
+                icon: root.failed ? "retry" : "play";
+                clicked => { root.primary(root.item.id); }
+            }
+            if root.item.status == 1: Button { text: Tr.pause; kind: 0; icon: "pause"; clicked => { root.primary(root.item.id); } }
+            if !root.done && root.item.status != 1: Button {
+                text: Tr.new-link;
+                icon: "link";
+                clicked => { root.asking-link = true; }
+            }
+            if !root.done: Button {
+                text: root.item.later ? Tr.move-now : Tr.move-later;
+                icon: root.item.later ? "down" : "moon";
+                kind: 2;
+                clicked => { root.switch-lane(root.item.id); }
+            }
+            Rectangle { horizontal-stretch: 1; }
+            Button { text: Tr.remove; kind: 2; clicked => { root.remove(root.item.id, false); } }
+            if root.done: Button { text: Tr.delete-file; kind: 3; icon: "trash"; clicked => { root.remove(root.item.id, true); } }
+        }
+        if !root.asking-link && Ui.rtl: HorizontalLayout {
+            y: parent.height - 34px;
+            height: 34px;
+            spacing: 8px;
+            if root.done: Button { text: Tr.delete-file; kind: 3; icon: "trash"; clicked => { root.remove(root.item.id, true); } }
+            Button { text: Tr.remove; kind: 2; clicked => { root.remove(root.item.id, false); } }
+            Rectangle { horizontal-stretch: 1; }
+            if !root.done: Button {
+                text: root.item.later ? Tr.move-now : Tr.move-later;
+                icon: root.item.later ? "down" : "moon";
+                kind: 2;
+                clicked => { root.switch-lane(root.item.id); }
+            }
+            if !root.done && root.item.status != 1: Button {
+                text: Tr.new-link;
+                icon: "link";
+                clicked => { root.asking-link = true; }
+            }
+            if root.item.status == 1: Button { text: Tr.pause; kind: 0; icon: "pause"; clicked => { root.primary(root.item.id); } }
+            if !root.done && root.item.status != 1: Button {
+                text: root.failed ? Tr.retry : root.item.status == 0 ? Tr.start-now : Tr.resume;
+                kind: 0;
+                icon: root.failed ? "retry" : "play";
+                clicked => { root.primary(root.item.id); }
+            }
+            if root.done: Button { text: Tr.show-folder; icon: "folder"; clicked => { root.folder(root.item.id); } }
+            if root.done: Button { text: Tr.open; kind: 0; icon: "play"; clicked => { root.open(root.item.id); } }
+        }
+        if root.asking-link: HorizontalLayout {
+            y: parent.height - 34px;
+            height: 34px;
+            spacing: 8px;
+            nl := Field {
+                h: 34px;
+                icon: "link";
+                placeholder: Tr.new-link-hint;
+                accepted(t) => { root.new-link(root.item.id, t); root.asking-link = false; }
+                init => { self.focus-input(); }
+            }
+            Button { text: Tr.save; kind: 0; enabled: nl.text != ""; clicked => { root.new-link(root.item.id, nl.text); root.asking-link = false; } }
+            Button { text: Tr.cancel; kind: 2; clicked => { root.asking-link = false; } }
+        }
+    }
+}

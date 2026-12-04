@@ -1,0 +1,49 @@
+[package]
+name = "rdm-app"
+description = "RDM: the download manager app"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+build = "build.rs"
+
+[[bin]]
+name = "rdm-app"
+path = "src/main.rs"
+
+[features]
+# Headless rendering of the UI to PNG files, for design checks.
+screenshots = ["dep:image"]
+
+[dependencies]
+rdm-core = { path = "../rdm-core" }
+rdm-ipc = { path = "../rdm-ipc" }
+slint = { version = "1.19", default-features = false, features = [
+    "std",
+    "compat-1-2",
+    "backend-winit",
+    "renderer-software",
+    "software-renderer-path",
+    "software-renderer-systemfonts",
+    "system-tray",
+    "unstable-winit-030",
+] }
+tokio = { version = "1.54", features = ["rt-multi-thread", "net", "io-util", "sync", "time", "macros"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+chrono = { version = "0.4", default-features = false, features = ["clock"] }
+image = { version = "0.25", default-features = false, features = ["png"], optional = true }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_System_Registry",
+    "Win32_System_DataExchange",
+    "Win32_System_Memory",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
+] }
+rfd = { version = "0.18", default-features = false }
+
+[build-dependencies]
+slint-build = "1.19"
+winresource = "0.1"

@@ -1,0 +1,442 @@
+import { Theme, Ui } from "theme.slint";
+import { Icon } from "icons.slint";
+
+// A round icon button with a soft hover.
+export component IconButton inherits Rectangle {
+    in property <string> icon;
+    in property <color> tint: Theme.text-2;
+    in property <color> hover-color: Theme.text;
+    in property <length> size: 32px;
+    in property <length> icon-size: 18px;
+    in property <bool> enabled: true;
+    in property <string> tip;
+    in property <bool> active: false;
+    callback clicked();
+    width: size;
+    height: size;
+    border-radius: size / 2;
+    background: !enabled ? transparent : ta.pressed ? Theme.surface-3 : ta.has-hover || active ? Theme.surface-2 : transparent;
+    opacity: enabled ? 1 : 0.4;
+    animate background { duration: 120ms; }
+    accessible-role: button;
+    accessible-label: tip;
+    Icon {
+        name: root.icon;
+        size: root.icon-size;
+        color: ta.has-hover || root.active ? root.hover-color : root.tint;
+    }
+    ta := TouchArea {
+        mouse-cursor: pointer;
+        clicked => { if (root.enabled) { root.clicked(); } }
+    }
+}
+
+// Text button. kind: 0 primary, 1 secondary, 2 quiet, 3 danger.
+export component Button inherits Rectangle {
+    in property <string> text;
+    in property <string> icon;
+    in property <int> kind: 1;
+    in property <bool> enabled: true;
+    in property <length> h: 34px;
+    callback clicked();
+    height: h;
+    width: label.preferred-width + (icon != "" ? 53px : 30px);
+    border-radius: h / 2;
+    property <color> base: kind == 0 ? Theme.accent : kind == 3 ? Theme.danger : kind == 1 ? Theme.surface-2 : transparent;
+    background: !enabled ? Theme.surface-2 : ta.pressed ? base.darker(0.15) : ta.has-hover ? (kind == 2 ? Theme.surface-2 : base.brighter(0.06)) : base;
+    border-width: kind == 1 ? 1px : 0;
+    border-color: Theme.border;
+    opacity: enabled ? 1 : 0.55;
+    animate background { duration: 120ms; }
+    accessible-role: button;
+    accessible-label: text;
+    HorizontalLayout {
+        alignment: center;
+        spacing: 7px;
+        padding-left: 15px;
+        padding-right: 15px;
+        if root.icon != "" && !Ui.rtl: Icon {
+            y: (parent.height - self.height) / 2;
+            name: root.icon;
+            size: 16px;
+            stroke: 2px;
+            color: label.color;
+        }
+        label := Text {
+            text: root.text;
+            vertical-alignment: center;
+            font-size: Theme.fs;
+            font-weight: 600;
+            color: (root.kind == 0 || root.kind == 3) && root.enabled ? Theme.on-accent : root.kind == 3 ? Theme.danger : Theme.text;
+        }
+        if root.icon != "" && Ui.rtl: Icon {
+            y: (parent.height - self.height) / 2;
+            name: root.icon;
+            size: 16px;
+            stroke: 2px;
+            color: label.color;
+        }
+    }
+    ta := TouchArea {
+        mouse-cursor: pointer;
+        clicked => { if (root.enabled) { root.clicked(); } }
+    }
+}
+
+// On/off switch with a springy knob.
+export component Toggle inherits Rectangle {
+    in-out property <bool> checked;
+    callback toggled(bool);
+    width: 38px;
+    height: 22px;
+    border-radius: 11px;
+    background: checked ? Theme.accent : Theme.surface-3;
+    animate background { duration: 160ms; }
+    accessible-role: checkbox;
+    accessible-checked: checked;
+    knob := Rectangle {
+        width: 16px;
+        height: 16px;
+        y: 3px;
+        border-radius: 8px;
+        background: white;
+        drop-shadow-blur: 3px;
+        drop-shadow-color: #0000003a;
+        drop-shadow-offset-y: 1px;
+        // On means "towards the end edge", which flips in Persian.
+        x: (root.checked != Ui.rtl) ? root.width - 19px : 3px;
+        animate x { duration: 220ms; easing: ease-out-back; }
+    }
+    TouchArea {
+        mouse-cursor: pointer;
+        clicked => {
+            root.checked = !root.checked;
+            root.toggled(root.checked);
+        }
+    }
+}
+
+// A label with a control at the other end (settings rows).
+export component SettingRow inherits Rectangle {
+    in property <string> label;
+    in property <string> hint;
+    in property <length> control-width: 40px;
+    min-height: hint != "" ? 52px : 40px;
+    VerticalLayout {
+        x: Ui.sx(root.width, 0, self.width);
+        width: root.width - root.control-width - 16px;
+        alignment: center;
+        spacing: 2px;
+        Text {
+            text: root.label;
+            font-size: Theme.fs;
+            color: Theme.text;
+            horizontal-alignment: Ui.start;
+            wrap: word-wrap;
+        }
+        if root.hint != "": Text {
+            text: root.hint;
+            font-size: Theme.fs-sm;
+            color: Theme.text-3;
+            horizontal-alignment: Ui.start;
+            wrap: word-wrap;
+        }
+    }
+    Rectangle {
+        x: Ui.ex(root.width, 0, self.width);
+        width: root.control-width;
+        @children
+    }
+}
+
+// One option of a segmented control.
+export struct SegOption { label: string, icon: string }
+
+// Pill-shaped segmented picker. Lays out in reading order.
+export component Segmented inherits Rectangle {
+    in property <[string]> options;
+    in-out property <int> selected;
+    in property <length> item-min: 60px;
+    callback changed(int);
+    height: 32px;
+    border-radius: 16px;
+    background: Theme.surface-2;
+    property <int> count: options.length;
+    property <length> item-w: (self.width - 6px) / max(1, count);
+    min-width: count * item-min;
+    // Sliding highlight.
+    Rectangle {
+        y: 3px;
+        height: parent.height - 6px;
+        width: root.item-w;
+        x: Ui.sx(root.width, 3px + root.selected * root.item-w, self.width);
+        border-radius: self.height / 2;
+        background: Theme.surface;
+        drop-shadow-blur: 4px;
+        drop-shadow-color: Theme.shadow;
+        drop-shadow-offset-y: 1px;
+        animate x { duration: 240ms; easing: ease-out-quart; }
+    }
+    for opt[i] in root.options: Rectangle {
+        y: 3px;
+        height: parent.height - 6px;
+        width: root.item-w;
+        x: Ui.sx(root.width, 3px + i * root.item-w, self.width);
+        Text {
+            text: opt;
+            font-size: Theme.fs-sm;
+            font-weight: i == root.selected ? 600 : 500;
+            color: i == root.selected ? Theme.text : Theme.text-2;
+            horizontal-alignment: center;
+            vertical-alignment: center;
+            overflow: elide;
+        }
+        TouchArea {
+            mouse-cursor: pointer;
+            clicked => {
+                root.selected = i;
+                root.changed(i);
+            }
+        }
+    }
+}
+
+// - [ n ] + stepper for small numbers.
+export component Stepper inherits Rectangle {
+    in-out property <int> value;
+    in property <int> min: 1;
+    in property <int> max: 16;
+    in property <string> text: value;
+    callback changed(int);
+    width: 112px;
+    height: 32px;
+    border-radius: 16px;
+    background: Theme.surface-2;
+    IconButton {
+        x: 2px;
+        y: 2px;
+        size: 28px;
+        icon-size: 14px;
+        icon: Ui.rtl ? "plus" : "minus";
+        enabled: Ui.rtl ? root.value < root.max : root.value > root.min;
+        clicked => {
+            root.value = Ui.rtl ? Math.min(root.max, root.value + 1) : Math.max(root.min, root.value - 1);
+            root.changed(root.value);
+        }
+    }
+    Text {
+        text: root.text;
+        font-size: Theme.fs;
+        font-weight: 600;
+        color: Theme.text;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+    }
+    IconButton {
+        x: parent.width - self.width - 2px;
+        y: 2px;
+        size: 28px;
+        icon-size: 14px;
+        icon: Ui.rtl ? "minus" : "plus";
+        enabled: Ui.rtl ? root.value > root.min : root.value < root.max;
+        clicked => {
+            root.value = Ui.rtl ? Math.max(root.min, root.value - 1) : Math.min(root.max, root.value + 1);
+            root.changed(root.value);
+        }
+    }
+}
+
+// A one-line text field with a soft focus ring.
+export component Field inherits Rectangle {
+    in-out property <string> text <=> input.text;
+    in property <string> placeholder;
+    in property <string> icon;
+    in property <length> h: 36px;
+    in property <bool> mono: false;
+    out property <bool> focused: input.has-focus;
+    callback accepted(string);
+    callback edited(string);
+    height: h;
+    border-radius: 10px;
+    background: Theme.surface-2;
+    border-width: 1px;
+    border-color: input.has-focus ? Theme.accent : transparent;
+    animate border-color { duration: 140ms; }
+    public function focus-input() { input.focus(); }
+    public function select-all() { input.select-all(); }
+    public function paste() { input.select-all(); input.paste(); }
+    public function drop-focus() { input.clear-focus(); }
+    property <length> pad-icon: icon != "" ? 34px : 12px;
+    if root.icon != "": Icon {
+        x: Ui.sx(root.width, 11px, self.width);
+        y: (parent.height - self.height) / 2;
+        name: root.icon;
+        size: 16px;
+        color: Theme.text-3;
+    }
+    input := TextInput {
+        x: Ui.rtl ? 12px : root.pad-icon;
+        width: root.width - root.pad-icon - 12px;
+        height: 100%;
+        vertical-alignment: center;
+        horizontal-alignment: Ui.start;
+        font-size: Theme.fs;
+        color: Theme.text;
+        selection-background-color: Theme.accent-soft;
+        selection-foreground-color: Theme.text;
+        single-line: true;
+        accepted => { root.accepted(self.text); }
+        edited => { root.edited(self.text); }
+    }
+    if input.text == "": Text {
+        x: input.x;
+        width: input.width;
+        height: 100%;
+        text: root.placeholder;
+        font-size: Theme.fs;
+        color: Theme.text-3;
+        vertical-alignment: center;
+        horizontal-alignment: Ui.start;
+        overflow: elide;
+    }
+}
+
+// One byte range still missing, as fractions of the file.
+export struct Gap { a: float, b: float, active: bool }
+
+// The progress strip: every connection fills its own part.
+export component Strip inherits Rectangle {
+    in property <float> progress;
+    in property <[Gap]> gaps;
+    in property <bool> indeterminate;
+    in property <bool> running;
+    in property <bool> paused;
+    in property <color> tint: Theme.accent;
+    in property <length> h: 4px;
+    height: h;
+    border-radius: h / 2;
+    background: Theme.track;
+    clip: true;
+    property <color> fill: paused ? Theme.text-3 : tint;
+    // Done = everything except the gaps (or the plain fraction when
+    // there is no part map).
+    if !root.indeterminate: Rectangle {
+        property <length> w: root.gaps.length > 0 ? root.width : root.width * Math.max(0, Math.min(1, root.progress));
+        width: w;
+        x: Ui.sx(root.width, 0, w);
+        height: 100%;
+        border-radius: root.h / 2;
+        background: @linear-gradient(90deg, root.fill 0%, (root.paused ? root.fill : Theme.accent-2) 100%);
+        animate width { duration: 450ms; }
+    }
+    for g in root.gaps: Rectangle {
+        property <length> gx: root.width * g.a;
+        property <length> gw: Math.max(0px, root.width * (g.b - g.a));
+        x: Ui.sx(root.width, gx, gw);
+        width: gw;
+        height: 100%;
+        background: Theme.track;
+        animate x, width { duration: 450ms; }
+        // A connection's write head glows.
+        if g.active && root.running: Rectangle {
+            width: 2px;
+            height: 100%;
+            x: Ui.rtl ? parent.width - 2px : 0;
+            background: root.tint;
+            opacity: Ui.live ? 0.55 + 0.45 * Math.sin(animation-tick() / 220ms * 1rad) : 1;
+        }
+    }
+    if root.indeterminate && root.running: Rectangle {
+        width: root.width * 0.3;
+        height: 100%;
+        border-radius: root.h / 2;
+        background: @linear-gradient(90deg, root.tint.transparentize(1) 0%, root.tint 50%, root.tint.transparentize(1) 100%);
+        x: Ui.live ? (root.width * 1.3) * (Math.mod(animation-tick() / 1ms, 1400) / 1400) - root.width * 0.3 : 0;
+    }
+}
+
+// A small tag.
+export component Badge inherits Rectangle {
+    in property <string> text;
+    in property <color> tint: Theme.text-2;
+    height: 20px;
+    width: t.preferred-width + 14px;
+    border-radius: 10px;
+    background: tint.transparentize(0.88);
+    t := Text {
+        text: root.text;
+        font-size: Theme.fs-xs;
+        font-weight: 600;
+        color: root.tint;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+    }
+}
+
+// Pill button in the footer.
+export component Pill inherits Rectangle {
+    in property <string> icon;
+    in property <string> text;
+    in property <bool> active;
+    in property <color> tint: Theme.accent;
+    callback clicked();
+    height: 30px;
+    width: t.preferred-width + 44px;
+    border-radius: 15px;
+    background: ta.has-hover || root.active ? Theme.surface-2 : transparent;
+    border-width: 1px;
+    border-color: root.active ? root.tint.transparentize(0.5) : Theme.border;
+    animate background, border-color { duration: 140ms; }
+    Icon {
+        x: Ui.sx(root.width, 11px, self.width);
+        y: (parent.height - self.height) / 2;
+        name: root.icon;
+        size: 15px;
+        stroke: 1.9px;
+        color: root.active ? root.tint : Theme.text-2;
+    }
+    t := Text {
+        x: Ui.sx(root.width, 32px, self.width);
+        text: root.text;
+        font-size: Theme.fs-sm;
+        font-weight: 500;
+        color: Theme.text;
+        vertical-alignment: center;
+        height: 100%;
+    }
+    ta := TouchArea {
+        mouse-cursor: pointer;
+        clicked => { root.clicked(); }
+    }
+}
+
+// A floating card with a shadow.
+export component Card inherits Rectangle {
+    background: Theme.surface;
+    border-radius: 16px;
+    border-width: 1px;
+    border-color: Theme.border;
+    drop-shadow-blur: 24px;
+    drop-shadow-offset-y: 8px;
+    drop-shadow-color: Theme.shadow;
+}
+
+// Spinner made of a rotating arc.
+export component Spinner {
+    in property <length> size: 16px;
+    in property <color> color: Theme.accent;
+    width: size;
+    height: size;
+    Path {
+        width: 100%;
+        height: 100%;
+        viewbox-width: 24;
+        viewbox-height: 24;
+        stroke: root.color;
+        stroke-width: 2.2px;
+        stroke-line-cap: round;
+        commands: "M12 3 A9 9 0 0 1 21 12";
+        transform-rotation: Math.mod(animation-tick() / 1ms, 900) / 900 * 360deg;
+        transform-origin: { x: self.width / 2, y: self.height / 2 };
+    }
+}
