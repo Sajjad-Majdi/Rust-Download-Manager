@@ -1,0 +1,26 @@
+[package]
+name = "rdm-core"
+description = "RDM download engine: segmented, resumable, rate-limited downloads"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+tokio = { version = "1.54", features = ["rt", "sync", "time", "fs", "macros"] }
+tokio-util = "0.7"
+reqwest = { version = "0.13", default-features = false, features = ["native-tls", "system-proxy", "socks"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+percent-encoding = "2"
+chrono = { version = "0.4", default-features = false, features = ["clock", "serde"] }
+dirs = "7"
+md-5 = "0.11"
+sha1 = "0.11"
+sha2 = "0.11"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_IO", "Win32_System_Ioctl"] }
+
+[dev-dependencies]
+tokio = { version = "1.54", features = ["rt-multi-thread", "net", "io-util", "macros", "time"] }
