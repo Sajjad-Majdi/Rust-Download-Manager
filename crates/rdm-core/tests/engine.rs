@@ -174,7 +174,9 @@ async fn pause_and_resume() {
     assert_eq!(still.downloaded, paused.downloaded, "no progress while paused");
     assert!(still.downloaded > 0 && still.downloaded < data.len() as u64);
 
-    srv.set_throttle(0);
+    // Keep a throttle: on loopback an unthrottled server pushes whole ranges
+    // into socket buffers, which would inflate the byte count.
+    srv.set_throttle(4_000_000);
     e.resume(id).unwrap();
     let info = wait_for(&e, id, 20, done).await;
     assert_eq!(info.status, Status::Completed, "{:?}", info.error);
@@ -194,9 +196,18 @@ async fn resumes_after_app_restart() {
     wait_for(&e, id, 10, |i| i.downloaded > 2 * MB as u64).await;
     e.shutdown().await;
     drop(e);
-    let sent_before = srv.sent();
+    // Let the old connections finish closing before counting.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while srv.active() > 0 && Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
     let saved = std::fs::read_to_string(root.join("data").join("downloads.json")).unwrap();
-    assert!(saved.contains("\"remaining\""), "{saved}");
+    let saved: serde_json::Value = serde_json::from_str(&saved).unwrap();
+    let remaining: Vec<(u64, u64)> = serde_json::from_value(saved["downloads"][0]["remaining"].clone()).unwrap();
+    assert!(!remaining.is_empty());
+    let left: u64 = remaining.iter().map(|(a, b)| b - a).sum();
+    assert!(left < data.len() as u64 - MB as u64, "saved progress too small: {remaining:?}");
+    let requests_before = srv.st.range_starts.lock().unwrap().len();
 
     // A new engine on the same folder picks it up by itself.
     srv.set_throttle(0);
@@ -205,8 +216,12 @@ async fn resumes_after_app_restart() {
     let info = wait_for(&e2, id, 20, done).await;
     assert_eq!(info.status, Status::Completed, "{:?}", info.error);
     assert_eq!(read(&info), data);
-    let after = srv.sent() - sent_before;
-    assert!(after < data.len() as u64 - MB as u64, "second run fetched {after} bytes: it started over");
+    // Every request of the second run asks only for bytes that were missing.
+    let starts = srv.st.range_starts.lock().unwrap()[requests_before..].to_vec();
+    assert!(!starts.is_empty());
+    for s in &starts {
+        assert!(remaining.iter().any(|(a, b)| a <= s && s < b), "request at {s} outside {remaining:?}");
+    }
     e2.shutdown().await;
 }
 
@@ -481,5 +496,45 @@ async fn events_are_sent() {
         }
     }
     assert!(got_added);
+    e.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn inspect_shows_name_and_size_without_downloading() {
+    let root = temp_dir("inspect");
+    let srv = TestServer::start(
+        body(5 * MB, 24),
+        Opts { disposition: Some("attachment; filename=\"movie.mkv\"".into()), ..Default::default() },
+    )
+    .await;
+    let e = engine(&root, |_| {});
+    let p = e.inspect(&AddRequest::new(srv.url("/watch?v=1"))).await.unwrap();
+    assert_eq!(p.file_name, "movie.mkv");
+    assert_eq!(p.size, Some(5 * MB as u64));
+    assert!(p.resumable);
+    assert_eq!(p.category, "video");
+    assert_eq!(p.folder, root.join("dl").join("Video"));
+    assert!(srv.sent() < 64 * 1024, "inspect downloaded {} bytes", srv.sent());
+    assert!(e.list().is_empty());
+    e.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn pause_closes_connections() {
+    let root = temp_dir("linger");
+    let srv = TestServer::start(body(8 * MB, 25), Opts { throttle_bps: 1_000_000, ..Default::default() }).await;
+    let e = engine(&root, |s| s.connections = 4);
+    let id = e.add(AddRequest::new(srv.url("/linger.bin"))).unwrap();
+    wait_for(&e, id, 10, |i| i.downloaded > MB as u64 && i.connections >= 3).await;
+    e.pause(id).unwrap();
+    wait_for(&e, id, 10, |i| i.status == Status::Paused).await;
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while srv.active() > 0 {
+        assert!(Instant::now() < deadline, "{} connections still open after pause", srv.active());
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let sent = srv.sent();
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(srv.sent(), sent, "server kept sending after pause");
     e.shutdown().await;
 }

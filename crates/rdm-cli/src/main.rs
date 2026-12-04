@@ -119,12 +119,11 @@ async fn get(engine: &Engine, args: &[String]) -> i32 {
         eprintln!("usage: rdm get <url> [options]");
         return 2;
     }
-    if settings_changed {
-        if let Err(e) = engine.update_settings(settings) {
+    if settings_changed
+        && let Err(e) = engine.update_settings(settings) {
             eprintln!("{e}");
             return 1;
         }
-    }
     match engine.add(req) {
         Ok(id) => follow(engine, id).await,
         Err(e) => {

@@ -140,3 +140,15 @@ pub enum Event {
     Progress,
     SettingsChanged,
 }
+
+/// What [`crate::Engine::inspect`] found out about a link.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FileProbe {
+    pub file_name: String,
+    pub size: Option<u64>,
+    pub resumable: bool,
+    pub category: String,
+    /// Folder it would be saved in by default.
+    pub folder: PathBuf,
+    pub mime: Option<String>,
+}

@@ -381,6 +381,62 @@ async fn probe(job: &Job) -> Result<Probe, Stop> {
     }
 }
 
+/// Looks at a link without downloading it: name, size, resume support.
+pub(crate) async fn inspect(
+    client: &Client,
+    settings: &Settings,
+    url: &str,
+    headers: &[(String, String)],
+    referrer: Option<&str>,
+    file_name: Option<&str>,
+) -> Result<crate::types::FileProbe, String> {
+    let req = http::request(client, url, headers, referrer, Some((0, Some(0))), None);
+    let resp = tokio::time::timeout(Duration::from_secs(20), req.send())
+        .await
+        .map_err(|_| "the server did not answer".to_string())?
+        .map_err(|e| describe(&e))?;
+    let code = resp.status().as_u16();
+    if !(code == 200 || code == 206) {
+        return Err(http::status_text(code));
+    }
+    let final_url = resp.url().to_string();
+    let h = resp.headers();
+    let mime = h.get(CONTENT_TYPE).and_then(|v| v.to_str().ok()).map(str::to_string);
+    let (size, resumable) = if code == 206 {
+        match h.get(CONTENT_RANGE).and_then(|v| v.to_str().ok()).and_then(http::parse_content_range) {
+            Some((0, _, t)) => (t, t.is_some()),
+            _ => (None, false),
+        }
+    } else {
+        (resp.content_length(), false)
+    };
+    let detected = h
+        .get(CONTENT_DISPOSITION)
+        .and_then(|v| filename::from_content_disposition(v.as_bytes()))
+        .or_else(|| filename::from_url(&final_url))
+        .or_else(|| filename::from_url(url));
+    drop(resp);
+    let raw = file_name.map(str::to_string).or(detected).unwrap_or_else(|| "download".into());
+    let mut name = filename::sanitize_file_name(&raw);
+    if filename::split_ext(&name).1.is_empty()
+        && let Some(ext) = mime.as_deref().and_then(filename::ext_for_mime) {
+            name = format!("{name}.{ext}");
+        }
+    let cat = category_for(&settings.categories, &name);
+    let folder = match cat {
+        Some(c) if settings.sort_by_type => settings.download_dir.join(&c.folder),
+        _ => settings.download_dir.clone(),
+    };
+    Ok(crate::types::FileProbe {
+        file_name: name,
+        size,
+        resumable,
+        category: cat.map(|c| c.key.clone()).unwrap_or_else(|| OTHER.into()),
+        folder,
+        mime,
+    })
+}
+
 fn probe_from(resp: Response) -> Probe {
     let h = resp.headers();
     let text = |n| h.get(n).and_then(|v: &reqwest::header::HeaderValue| v.to_str().ok()).map(str::to_string);

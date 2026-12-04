@@ -35,6 +35,9 @@ pub struct Engine {
 
 struct Inner {
     store: Store,
+    /// One save at a time, so a newer snapshot is never overwritten by an
+    /// older one that was slower to reach the disk.
+    save_lock: Mutex<()>,
     state: Mutex<State>,
     events: broadcast::Sender<Event>,
     wake: Notify,
@@ -114,6 +117,7 @@ impl Engine {
         let (events, _) = broadcast::channel(1024);
         let inner = Arc::new(Inner {
             store,
+            save_lock: Mutex::new(()),
             global_limiter: Arc::new(RateLimiter::new(settings.speed_limit)),
             state: Mutex::new(State {
                 settings: Arc::new(settings),
@@ -372,6 +376,23 @@ impl Engine {
         Ok(())
     }
 
+    /// Asks the server about a link (name, size, resume support) without
+    /// downloading it. For showing details before the user commits.
+    pub async fn inspect(&self, req: &AddRequest) -> Result<crate::types::FileProbe> {
+        let url = reqwest::Url::parse(req.url.trim()).map_err(|_| Error::InvalidUrl(req.url.clone()))?;
+        if !matches!(url.scheme(), "http" | "https") {
+            return Err(Error::InvalidUrl(req.url.clone()));
+        }
+        let (client, settings) = {
+            let st = self.inner.state.lock().unwrap();
+            (st.client.clone(), st.settings.clone())
+        };
+        let name = req.file_name.as_deref().map(str::trim).filter(|s| !s.is_empty());
+        download::inspect(&client, &settings, url.as_str(), &req.headers, req.referrer.as_deref(), name)
+            .await
+            .map_err(Error::Http)
+    }
+
     /// Runs the Later list now.
     pub fn start_later(&self) {
         self.inner.state.lock().unwrap().later_open = true;
@@ -420,7 +441,7 @@ impl Engine {
             let _ = tokio::time::timeout(Duration::from_secs(10), h).await;
         }
         self.inner.shutdown.cancel();
-        self.inner.save_now();
+        self.inner.persist(true);
     }
 }
 
@@ -715,8 +736,12 @@ impl Inner {
         })
     }
 
-    fn save_now(&self) {
-        self.state.lock().unwrap().dirty = true;
+    /// Writes the download list if it changed (or always, with `force`).
+    fn persist(&self, force: bool) {
+        let _one_at_a_time = self.save_lock.lock().unwrap();
+        if force {
+            self.state.lock().unwrap().dirty = true;
+        }
         if let Some(s) = self.snapshot() {
             let _ = self.store.save(DOWNLOADS_FILE, &s);
         }
@@ -756,10 +781,8 @@ async fn pump(inner: Arc<Inner>) {
         };
         inner.step(is_tick);
         if last_save.elapsed() >= Duration::from_secs(1) {
-            if let Some(snap) = inner.snapshot() {
-                let store = inner.store.clone();
-                let _ = tokio::task::spawn_blocking(move || store.save(DOWNLOADS_FILE, &snap)).await;
-            }
+            let inner = inner.clone();
+            let _ = tokio::task::spawn_blocking(move || inner.persist(false)).await;
             last_save = Instant::now();
         }
     }

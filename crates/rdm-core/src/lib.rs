@@ -26,7 +26,7 @@ pub use filename::sanitize_file_name;
 pub use limiter::RateLimiter;
 pub use schedule::{Schedule, Weekday};
 pub use types::{
-    AddRequest, DownloadId, DownloadInfo, Event, Lane, SegmentView, StartMode, Status,
+    AddRequest, DownloadId, DownloadInfo, Event, FileProbe, Lane, SegmentView, StartMode, Status,
 };
 
 /// Errors returned by the engine API.

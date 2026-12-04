@@ -120,6 +120,10 @@ impl TestServer {
         self.st.bytes_sent.load(Ordering::Relaxed)
     }
 
+    pub fn active(&self) -> usize {
+        self.st.active.load(Ordering::Relaxed)
+    }
+
     pub fn max_active(&self) -> usize {
         self.st.max_active.load(Ordering::Relaxed)
     }
@@ -200,8 +204,8 @@ async fn handle(mut sock: TcpStream, st: Arc<St>) {
     let (mut from, mut to) = (0u64, len);
     let mut headers = String::new();
     let range_ok = opts.ranges && if_range.as_deref().is_none_or(|v| v == etag);
-    if let (true, Some(r)) = (range_ok, range.as_deref()) {
-        if let Some(spec) = r.strip_prefix("bytes=") {
+    if let (true, Some(r)) = (range_ok, range.as_deref())
+        && let Some(spec) = r.strip_prefix("bytes=") {
             let (a, b) = spec.split_once('-').unwrap_or((spec, ""));
             let a: u64 = a.parse().unwrap_or(0);
             st.range_starts.lock().unwrap().push(a);
@@ -216,7 +220,6 @@ async fn handle(mut sock: TcpStream, st: Arc<St>) {
             to = b;
             headers += &format!("Content-Range: bytes {a}-{}/{len}\r\n", b - 1);
         }
-    }
     if opts.ranges {
         headers += "Accept-Ranges: bytes\r\n";
     }
