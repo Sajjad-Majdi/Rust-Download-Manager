@@ -27,6 +27,32 @@ fn main() {
         return;
     }
 
+    // Used by the installer.
+    match args.first().map(String::as_str) {
+        Some("--register") => {
+            os::register_browser_host(&rdm_core::default_data_dir());
+            return;
+        }
+        Some("--unregister") => {
+            os::unregister_browser_host();
+            os::set_autostart(false);
+            return;
+        }
+        Some("--quit") => {
+            // Ask a running RDM to save and exit, and wait until it has.
+            if rdm_ipc::send(&Request::Quit, Duration::from_secs(5)).is_ok() {
+                let until = std::time::Instant::now() + Duration::from_secs(10);
+                while std::time::Instant::now() < until
+                    && rdm_ipc::send(&Request::Ping, Duration::from_millis(500)).is_ok()
+                {
+                    std::thread::sleep(Duration::from_millis(200));
+                }
+            }
+            return;
+        }
+        _ => {}
+    }
+
     let background = args.iter().any(|a| a == "--background");
     let urls: Vec<String> = args.iter().filter(|a| !a.starts_with("--")).cloned().collect();
     let hello = if !urls.is_empty() {

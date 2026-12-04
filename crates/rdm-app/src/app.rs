@@ -903,6 +903,11 @@ impl App {
                 self.show_window();
                 Reply::ok()
             }
+            Request::Quit => {
+                // Answer first, then leave.
+                Timer::single_shot(Duration::from_millis(50), || with_app(|a| a.quit()));
+                Reply::ok()
+            }
             Request::Add { items, ask } => {
                 let reqs: Vec<AddRequest> = items
                     .into_iter()

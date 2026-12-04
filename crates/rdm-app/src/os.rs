@@ -166,6 +166,32 @@ pub fn register_browser_host(data_dir: &Path) -> bool {
     ok
 }
 
+/// Removes what [`register_browser_host`] added (for the uninstaller).
+pub fn unregister_browser_host() {
+    #[cfg(windows)]
+    for key in [
+        r"Software\Google\Chrome\NativeMessagingHosts",
+        r"Software\Microsoft\Edge\NativeMessagingHosts",
+        r"Software\Chromium\NativeMessagingHosts",
+        r"Software\BraveSoftware\Brave-Browser\NativeMessagingHosts",
+        r"Software\Mozilla\NativeMessagingHosts",
+    ] {
+        win::delete_key(&format!(r"{key}\{HOST_NAME}"));
+    }
+    #[cfg(target_os = "linux")]
+    if let Some(home) = std::env::var_os("HOME").map(PathBuf::from) {
+        for d in [
+            ".config/google-chrome",
+            ".config/chromium",
+            ".config/microsoft-edge",
+            ".config/BraveSoftware/Brave-Browser",
+        ] {
+            let _ = std::fs::remove_file(home.join(d).join("NativeMessagingHosts").join(format!("{HOST_NAME}.json")));
+        }
+        let _ = std::fs::remove_file(home.join(".mozilla/native-messaging-hosts").join(format!("{HOST_NAME}.json")));
+    }
+}
+
 #[cfg(windows)]
 mod win {
     use std::ffi::OsStr;
@@ -180,7 +206,7 @@ mod win {
     use windows_sys::Win32::System::Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalUnlock};
     use windows_sys::Win32::System::Registry::{
         HKEY, HKEY_CURRENT_USER, KEY_READ, KEY_WRITE, REG_DWORD, REG_OPTION_NON_VOLATILE, REG_SZ, RegCloseKey,
-        RegCreateKeyExW, RegDeleteValueW, RegOpenKeyExW, RegQueryValueExW, RegSetValueExW,
+        RegCreateKeyExW, RegDeleteKeyW, RegDeleteValueW, RegOpenKeyExW, RegQueryValueExW, RegSetValueExW,
     };
     use windows_sys::Win32::UI::Shell::ShellExecuteW;
     use windows_sys::Win32::UI::WindowsAndMessaging::{MB_ICONERROR, MB_OK, MessageBoxW, SW_SHOWNORMAL};
@@ -291,6 +317,14 @@ mod win {
         unsafe {
             RegDeleteValueW(h, n.as_ptr());
             RegCloseKey(h);
+        }
+    }
+
+    pub fn delete_key(key: &str) {
+        let k = wide(OsStr::new(key));
+        // SAFETY: valid null-terminated key path under HKCU.
+        unsafe {
+            RegDeleteKeyW(HKEY_CURRENT_USER, k.as_ptr());
         }
     }
 

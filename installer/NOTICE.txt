@@ -1,0 +1,18 @@
+RDM - a fast, small download manager
+====================================
+
+RDM is built with these open-source components:
+
+Slint (https://slint.dev)
+  The user interface toolkit. Used under the Slint Royalty-free
+  Desktop, Mobile, and Web Applications License 2.0.
+
+Vazirmatn font (https://github.com/rastikerdar/vazirmatn)
+  Copyright 2015 The Vazirmatn Project Authors.
+  Licensed under the SIL Open Font License 1.1 (see OFL.txt).
+
+Rust crates: tokio, reqwest, rustls, serde, chrono and others,
+  licensed under MIT and/or Apache-2.0.
+
+Your downloads, history and settings are kept in %LOCALAPPDATA%\RDM.
+Uninstalling RDM does not delete them.

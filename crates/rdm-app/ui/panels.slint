@@ -560,7 +560,7 @@ export component LaterMenu inherits Rectangle {
             Text {
                 x: Ui.sx(parent.width, 0, self.width);
                 height: 100%;
-                text: Tr.later-list + (Ui.fa ? " • " : " · ") + Fmt.int(root.count, Ui.fa);
+                text: Tr.later-list + (Ui.fa ? "، " : " · ") + Fmt.int(root.count, Ui.fa);
                 font-size: Theme.fs-md;
                 font-weight: 600;
                 color: Theme.text;

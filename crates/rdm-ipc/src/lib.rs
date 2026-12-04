@@ -29,6 +29,8 @@ pub enum Request {
     Ping,
     /// Bring the window to the front.
     Show,
+    /// Save and exit (the installer asks this before replacing files).
+    Quit,
     /// Download these. `ask`: show the add card instead of starting.
     Add {
         items: Vec<Item>,

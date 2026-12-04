@@ -12,9 +12,10 @@ pub fn tr(lang: Lang, en: &'static str, fa: &'static str) -> &'static str {
 }
 
 /// Separator between bits of a status line. Persian zero (۰) looks like a
-/// middle dot, so Persian uses a bullet.
+/// dot, so a dot or bullet next to a number reads as a digit; Persian uses
+/// its own comma instead.
 pub fn sep(lang: Lang) -> &'static str {
-    tr(lang, " · ", " • ")
+    tr(lang, " · ", "، ")
 }
 
 /// Speed limits offered for one download (must match row.slint).
