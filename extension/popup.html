@@ -1,0 +1,33 @@
+<!doctype html>
+<html>
+<head>
+  <meta charset="utf-8">
+  <link rel="stylesheet" href="popup.css">
+</head>
+<body>
+  <header>
+    <img src="icons/icon-32.png" alt="" width="24" height="24">
+    <strong>RDM</strong>
+    <span id="status" class="status"><i></i><span id="status-text"></span></span>
+  </header>
+
+  <section id="media-section">
+    <h2 data-i18n="mediaTitle"></h2>
+    <ul id="media"></ul>
+    <p id="media-empty" class="muted" data-i18n="mediaEmpty"></p>
+  </section>
+
+  <label class="row">
+    <span>
+      <span data-i18n="catchDownloads"></span>
+      <small class="muted" data-i18n="catchHint"></small>
+    </span>
+    <input type="checkbox" id="catch" role="switch">
+  </label>
+
+  <footer>
+    <button id="open" type="button" data-i18n="openRdm"></button>
+  </footer>
+  <script src="popup.js"></script>
+</body>
+</html>

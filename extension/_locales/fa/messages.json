@@ -1,0 +1,18 @@
+{
+  "extName": { "message": "RDM – دانلود منیجر" },
+  "extDesc": { "message": "دانلودها و ویدیوهای صفحه را با یک کلیک به RDM، دانلود منیجر سریع، می‌فرستد." },
+  "menuDownload": { "message": "دانلود با RDM" },
+  "pillTitle": { "message": "دانلود با RDM" },
+  "sent": { "message": "به RDM رفت" },
+  "failed": { "message": "نشد" },
+  "noDirectLink": { "message": "لینک مستقیم ندارد" },
+  "connected": { "message": "متصل" },
+  "notRunning": { "message": "RDM باز نیست" },
+  "notInstalled": { "message": "RDM نصب نیست" },
+  "mediaTitle": { "message": "ویدیو و صدای این صفحه" },
+  "mediaEmpty": { "message": "یک ویدیو یا صدا را پخش کنید تا اینجا بیاید." },
+  "download": { "message": "دانلود" },
+  "catchDownloads": { "message": "گرفتن دانلودهای مرورگر" },
+  "catchHint": { "message": "دانلودها به‌جای مرورگر با RDM انجام می‌شوند." },
+  "openRdm": { "message": "باز کردن RDM" }
+}

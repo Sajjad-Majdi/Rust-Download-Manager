@@ -3625,6 +3625,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "rdm-host"
+version = "0.1.0"
+dependencies = [
+ "rdm-ipc",
+ "serde_json",
+]
+
+[[package]]
 name = "rdm-ipc"
 version = "0.1.0"
 dependencies = [

@@ -1,0 +1,18 @@
+{
+  "extName": { "message": "RDM – download manager" },
+  "extDesc": { "message": "Sends downloads and page videos to RDM, the fast download manager, in one click." },
+  "menuDownload": { "message": "Download with RDM" },
+  "pillTitle": { "message": "Download with RDM" },
+  "sent": { "message": "Sent to RDM" },
+  "failed": { "message": "Didn't work" },
+  "noDirectLink": { "message": "No direct link" },
+  "connected": { "message": "Connected" },
+  "notRunning": { "message": "RDM isn't running" },
+  "notInstalled": { "message": "RDM isn't installed" },
+  "mediaTitle": { "message": "Media on this page" },
+  "mediaEmpty": { "message": "Play a video or audio and it shows up here." },
+  "download": { "message": "Download" },
+  "catchDownloads": { "message": "Catch browser downloads" },
+  "catchHint": { "message": "Downloads go to RDM instead of the browser." },
+  "openRdm": { "message": "Open RDM" }
+}

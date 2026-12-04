@@ -45,7 +45,27 @@ pub fn name_from_url(url: &str) -> String {
     let no_query = url.split(['?', '#']).next().unwrap_or(url);
     let after_scheme = no_query.split_once("://").map(|(_, r)| r).unwrap_or(no_query);
     let last = after_scheme.trim_end_matches('/').rsplit('/').next().unwrap_or(after_scheme);
-    if last.is_empty() { after_scheme.to_string() } else { last.to_string() }
+    if last.is_empty() { after_scheme.to_string() } else { percent_decode(last) }
+}
+
+/// `Holiday%20Video.mp4` → `Holiday Video.mp4`.
+fn percent_decode(s: &str) -> String {
+    let b = s.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'%' && i + 2 < b.len() {
+            let hex = |c: u8| (c as char).to_digit(16);
+            if let (Some(h), Some(l)) = (hex(b[i + 1]), hex(b[i + 2])) {
+                out.push((h * 16 + l) as u8);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(b[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
 }
 
 /// 0 waiting, 1 downloading, 2 paused, 3 checking, 4 done, 5 failed.
@@ -287,6 +307,10 @@ mod tests {
     fn names_and_links() {
         assert_eq!(name_from_url("https://a.com/x/file.zip?t=1"), "file.zip");
         assert_eq!(name_from_url("https://a.com/"), "a.com");
+        assert_eq!(name_from_url("https://a.com/Holiday%20Video.mp4"), "Holiday Video.mp4");
+        assert_eq!(name_from_url("https://a.com/%D9%81%DB%8C%D9%84%D9%85.mkv"), "فیلم.mkv");
+        assert_eq!(name_from_url("https://a.com/100%"), "100%");
+        assert_eq!(name_from_url("https://a.com/%éé.zip"), "%éé.zip");
         assert_eq!(links_in("get https://a.com/f.zip, and\nhttps://b.org/g.iso"), vec!["https://a.com/f.zip", "https://b.org/g.iso"]);
         assert!(links_in("hello world").is_empty());
     }

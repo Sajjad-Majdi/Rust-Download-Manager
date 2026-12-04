@@ -1,0 +1,10 @@
+[package]
+name = "rdm-host"
+description = "Bridge between the RDM browser extension and the RDM app (native messaging host)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+rdm-ipc = { path = "../rdm-ipc" }
+serde_json = "1"

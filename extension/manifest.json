@@ -1,0 +1,43 @@
+{
+  "manifest_version": 3,
+  "name": "__MSG_extName__",
+  "short_name": "RDM",
+  "description": "__MSG_extDesc__",
+  "version": "0.1.0",
+  "default_locale": "en",
+  "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAs4UTiRRy6puoX0v3Xh+ZLWMIeBW/MZjYoVLWi15dCnSrWoZhrrcS4Ud6JZqKK5d2Vxgd3lBRspocRBgIpeBS+BSH+m+zbuxVfSG+LRhbAxDXHH3djh9xdXBjnZIV7XLDEyioGXkkZePjzKq0WbFl8BlDy+I3DqlXYPLBCIt5FsCVYrSk62hycOhoL16z2H44Z6hkDh9IEruTLeq+IQsup/LsE076N+utTuLqPfJh5edP0ScVEx+DTksxDgl6DJx1Qn0UQ/cqq6pX40EA/wvOOl89zqXVVzgUgajFsUnXDAipwQSiPpukyC04RBm9vegQj5euXXCVAD16b3KMuDS0KwIDAQAB",
+  "icons": {
+    "16": "icons/icon-16.png",
+    "32": "icons/icon-32.png",
+    "48": "icons/icon-48.png",
+    "128": "icons/icon-128.png"
+  },
+  "permissions": ["downloads", "nativeMessaging", "contextMenus", "storage", "cookies", "webRequest"],
+  "host_permissions": ["<all_urls>"],
+  "background": {
+    "service_worker": "background.js",
+    "scripts": ["background.js"]
+  },
+  "action": {
+    "default_popup": "popup.html",
+    "default_title": "RDM",
+    "default_icon": {
+      "16": "icons/icon-16.png",
+      "32": "icons/icon-32.png"
+    }
+  },
+  "content_scripts": [
+    {
+      "matches": ["http://*/*", "https://*/*"],
+      "js": ["content.js"],
+      "run_at": "document_idle"
+    }
+  ],
+  "browser_specific_settings": {
+    "gecko": {
+      "id": "rdm@rdm-app.org",
+      "strict_min_version": "128.0",
+      "data_collection_permissions": { "required": ["none"] }
+    }
+  }
+}
