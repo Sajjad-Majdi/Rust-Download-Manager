@@ -1,10 +1,18 @@
 [package]
 name = "rdm-ipc"
-description = "How RDM processes talk to each other: pipe names, messages, a blocking client"
+description = "How RDM processes talk to each other: pipe names, messages, a blocking client, an async server"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[features]
+# The app side: an async pipe / socket server on tokio.
+server = ["dep:tokio"]
+
 [dependencies]
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+tokio = { version = "1.54", optional = true, default-features = false, features = ["net", "io-util", "sync", "time", "rt", "macros"] }
+
+[dev-dependencies]
+tokio = { version = "1.54", default-features = false, features = ["rt-multi-thread", "macros", "time"] }

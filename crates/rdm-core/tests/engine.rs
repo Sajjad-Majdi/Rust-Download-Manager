@@ -201,7 +201,7 @@ async fn resumes_after_app_restart() {
     while srv.active() > 0 && Instant::now() < deadline {
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
-    let saved = std::fs::read_to_string(root.join("data").join("downloads.json")).unwrap();
+    let saved = std::fs::read_to_string(root.join("data").join("active.json")).unwrap();
     let saved: serde_json::Value = serde_json::from_str(&saved).unwrap();
     let remaining: Vec<(u64, u64)> = serde_json::from_value(saved["downloads"][0]["remaining"].clone()).unwrap();
     assert!(!remaining.is_empty());
@@ -464,8 +464,13 @@ async fn remove_running_deletes_part_file() {
         assert!(Instant::now() < deadline);
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
-    assert!(no_part_files(&root.join("dl")));
     assert!(e.list().is_empty());
+    // The part file stays for the Undo time, then goes.
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while !no_part_files(&root.join("dl")) {
+        assert!(Instant::now() < deadline, "part file still there");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
     e.shutdown().await;
 }
 

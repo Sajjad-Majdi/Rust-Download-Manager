@@ -12,10 +12,11 @@ use std::fs::{File, OpenOptions};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::sync::atomic::AtomicBool;
+use std::time::{Duration, Instant};
 
 use reqwest::header::{CONTENT_DISPOSITION, CONTENT_RANGE, CONTENT_TYPE, ETAG, LAST_MODIFIED};
-use reqwest::{Client, Response};
+use reqwest::{Client, RequestBuilder, Response};
 use serde::{Deserialize, Serialize};
 use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
@@ -26,13 +27,39 @@ use crate::config::Settings;
 use crate::filename;
 use crate::http;
 use crate::limiter::RateLimiter;
-use crate::types::{DownloadId, Lane, SegmentView, Status};
+use crate::sys;
+use crate::types::{DownloadId, ErrorKind, Lane, RetryInfo, Route, SegmentView, Status};
 
 /// Data written to disk in blocks of this size.
 const WRITE_BUF: usize = 512 * 1024;
-/// How often progress is made durable.
-const CHECKPOINT_EVERY: Duration = Duration::from_secs(2);
+/// Bookkeeping tick of the connection loop (speeds, recovery).
+const TICK: Duration = Duration::from_secs(1);
+/// Progress is made durable after this many bytes, even before the timer
+/// (a fast line then loses at most this much on a crash). High enough that
+/// a fast disk never syncs more than about once a second.
+const CHECKPOINT_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 const MAX_BACKOFF: Duration = Duration::from_secs(30);
+/// Connections a download starts with; more are added while speed rises.
+const START_CONNS: usize = 4;
+/// The connection count is decided over this window.
+const ADAPT_EVERY: Duration = Duration::from_secs(3);
+/// One more connection must raise the speed by this share to keep growing.
+const GROWTH: f64 = 1.08;
+/// After a plateau or a cap, try one more connection after this long.
+const PROBE_AGAIN: Duration = Duration::from_secs(20);
+/// Endgame: the line counts as quiet below this share of the peak speed.
+const ENDGAME_QUIET: f64 = 0.4;
+/// Endgame races only tails of this size.
+const ENDGAME_MIN: u64 = 64 * 1024;
+const ENDGAME_MAX: u64 = 8 * 1024 * 1024;
+/// Most bytes one download may fetch twice in endgame races.
+const ENDGAME_BUDGET: u64 = 16 * 1024 * 1024;
+/// Never cut off a piece that the current connections finish this fast.
+const MIN_PIECE_SECS: f64 = 3.0;
+/// How often connections are compared for the slow-connection rule.
+const SLOW_CHECK: Duration = Duration::from_secs(10);
+/// A connection slower than this share of the average is "slow".
+const SLOW_SHARE: f64 = 0.2;
 
 /// Everything saved about a download.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -41,8 +68,13 @@ pub(crate) struct Record {
     pub url: String,
     #[serde(default)]
     pub referrer: Option<String>,
-    #[serde(default)]
+    /// Browser headers (cookies, ...). Sealed on disk; dropped once finished.
+    #[serde(default, with = "crate::secret::headers")]
     pub headers: Vec<(String, String)>,
+    /// Address after redirects, used for the parts (a mirror redirector may
+    /// pick another server each time). Falls back to `url` if it stops working.
+    #[serde(default)]
+    pub final_url: Option<String>,
     pub file_name: Option<String>,
     #[serde(default)]
     pub name_from_user: bool,
@@ -64,9 +96,26 @@ pub(crate) struct Record {
     #[serde(default)]
     pub lane: Lane,
     pub error: Option<String>,
+    #[serde(default)]
+    pub error_kind: Option<ErrorKind>,
     pub checksum: Option<Checksum>,
     pub checksum_ok: Option<bool>,
     pub connections: Option<usize>,
+    #[serde(default)]
+    pub route: Route,
+    /// The part file lives in this folder instead of next to the target
+    /// (a disk without sparse files, such as a USB stick).
+    #[serde(default)]
+    pub part_dir: Option<PathBuf>,
+    /// Automatic retries of the whole download so far.
+    #[serde(default)]
+    pub auto_retries: u32,
+    /// Who added it.
+    #[serde(default)]
+    pub source: crate::types::Source,
+    /// A video stream (HLS): which pieces are in the file.
+    #[serde(default)]
+    pub stream: Option<crate::hls::StreamState>,
     #[serde(default)]
     pub speed_limit: u64,
     pub added_at: i64,
@@ -86,6 +135,18 @@ impl Record {
         self.started = o.started;
         self.remaining = o.remaining.clone();
         self.downloaded = o.downloaded;
+        self.final_url = o.final_url.clone();
+        self.part_dir = o.part_dir.clone();
+        self.stream = o.stream.clone();
+    }
+
+    /// Where the unfinished data is.
+    pub fn part_file(&self) -> Option<PathBuf> {
+        let path = self.path.as_ref()?;
+        Some(match &self.part_dir {
+            Some(d) => d.join(format!("{}-{}.rdmpart", self.id.0, path.file_name()?.to_string_lossy())),
+            None => part_path(path),
+        })
     }
 
     pub fn segment_views(&self) -> Vec<SegmentView> {
@@ -108,6 +169,10 @@ pub(crate) trait Sink: Send + Sync + 'static {
     fn save(&self, rec: &Record, notify: bool);
     /// True if another download already uses this path.
     fn path_taken(&self, id: DownloadId, path: &Path) -> bool;
+    /// A line for the engine log.
+    fn log(&self, line: String);
+    /// Smart route: this site works directly (`false`) or needs the proxy.
+    fn learned_route(&self, host: &str, proxy: bool);
 }
 
 /// Live numbers the engine reads for the UI.
@@ -116,6 +181,8 @@ pub(crate) struct Live {
     pub downloaded: AtomicU64,
     pub conns: AtomicUsize,
     pub segs: Mutex<Vec<Arc<Seg>>>,
+    /// A retry is waiting: (attempt, of, when).
+    pub retry: Mutex<Option<(u32, u32, Instant)>>,
 }
 
 impl Live {
@@ -124,6 +191,27 @@ impl Live {
         let mut v: Vec<SegmentView> = segs.iter().map(|s| s.view()).collect();
         v.sort_by_key(|s| s.start);
         v
+    }
+
+    pub fn retry_info(&self) -> Option<RetryInfo> {
+        let r = *self.retry.lock().unwrap();
+        r.map(|(attempt, of, at)| RetryInfo {
+            attempt,
+            of,
+            in_secs: at.saturating_duration_since(Instant::now()).as_secs_f64().ceil() as u64,
+            whole: false,
+        })
+    }
+
+    fn set_retry(&self, attempt: u32, of: u32, wait: Duration) {
+        *self.retry.lock().unwrap() = Some((attempt, of, Instant::now() + wait));
+    }
+
+    fn clear_retry(&self) {
+        let mut r = self.retry.lock().unwrap();
+        if r.is_some() {
+            *r = None;
+        }
     }
 }
 
@@ -143,12 +231,14 @@ struct SegState {
     /// Exclusive end. `u64::MAX`: size unknown.
     end: u64,
     active: bool,
+    /// Part of an endgame race: never cut.
+    keep_whole: bool,
 }
 
 impl Seg {
     fn new(start: u64, end: u64) -> Arc<Seg> {
         Arc::new(Seg {
-            st: Mutex::new(SegState { start, claimed: start, written: start, end, active: false }),
+            st: Mutex::new(SegState { start, claimed: start, written: start, end, active: false, keep_whole: false }),
         })
     }
 
@@ -218,9 +308,17 @@ impl Seg {
 
     /// Cuts this part in half if at least `min * 2` is left. Returns the new
     /// second half.
+    fn no_split(&self) {
+        self.st.lock().unwrap().keep_whole = true;
+    }
+
+    fn can_split(&self) -> bool {
+        !self.st.lock().unwrap().keep_whole
+    }
+
     fn split(&self, min: u64) -> Option<Arc<Seg>> {
         let mut s = self.st.lock().unwrap();
-        if s.end == u64::MAX {
+        if s.end == u64::MAX || s.keep_whole {
             return None;
         }
         let left = s.end.saturating_sub(s.claimed);
@@ -249,20 +347,64 @@ pub(crate) struct Job {
     pub cancel: CancellationToken,
     pub live: Arc<Live>,
     pub sink: Arc<dyn Sink>,
+    /// Where a part file may go when the target disk has no sparse files.
+    pub staging_dir: Option<PathBuf>,
+    /// Smart route: the proxy client to switch to when the direct way is
+    /// filtered (`client` is the direct one then).
+    pub alt_client: Option<Client>,
+    /// Host of the link (for the smart route memory).
+    pub host: String,
+}
+
+/// Why a download failed, for the user and for the retry rules.
+#[derive(Debug, Clone)]
+pub(crate) struct Failure {
+    pub msg: String,
+    pub kind: ErrorKind,
+}
+
+impl Failure {
+    pub fn new(kind: ErrorKind, msg: impl Into<String>) -> Failure {
+        Failure { msg: msg.into(), kind }
+    }
+
+    fn status(code: u16) -> Failure {
+        let kind = match code {
+            401 | 407 => ErrorKind::Login,
+            403 | 410 => ErrorKind::LinkExpired,
+            404 => ErrorKind::NotFound,
+            c if http::retryable_status(c) => ErrorKind::Server,
+            _ => ErrorKind::Other,
+        };
+        Failure::new(kind, http::status_text(code))
+    }
+
+    fn net(msg: impl Into<String>) -> Failure {
+        Failure::new(ErrorKind::Network, msg)
+    }
+
+    fn disk(e: &std::io::Error) -> Failure {
+        let full = e.kind() == std::io::ErrorKind::StorageFull || e.raw_os_error() == Some(112);
+        if full {
+            Failure::new(ErrorKind::DiskFull, "the disk is full")
+        } else {
+            Failure::new(ErrorKind::Disk, format!("disk error: {e}"))
+        }
+    }
 }
 
 #[derive(Debug)]
 pub(crate) enum Outcome {
     Completed,
     Stopped,
-    Failed(String),
+    Failed(Failure),
 }
 
 /// Why a download stopped early.
 #[derive(Debug)]
 enum Stop {
     Cancelled,
-    Fatal(String),
+    Fatal(Failure),
     /// The file changed on the server: start over.
     Restart(String),
 }
@@ -277,7 +419,7 @@ pub(crate) async fn run(mut job: Job) -> Outcome {
             Err(Stop::Restart(why)) => {
                 restarts += 1;
                 if restarts > 2 {
-                    return Outcome::Failed(why);
+                    return Outcome::Failed(Failure::new(ErrorKind::FileChanged, why));
                 }
                 reset_for_restart(&mut job);
             }
@@ -287,11 +429,14 @@ pub(crate) async fn run(mut job: Job) -> Outcome {
 
 fn reset_for_restart(job: &mut Job) {
     let rec = &mut job.rec;
-    if let Some(p) = &rec.path {
-        let _ = std::fs::remove_file(part_path(p));
+    if let Some(p) = rec.part_file() {
+        let _ = std::fs::remove_file(p);
     }
     rec.started = false;
     rec.path = None;
+    rec.part_dir = None;
+    rec.final_url = None;
+    rec.stream = None;
     rec.total = None;
     rec.remaining.clear();
     rec.downloaded = 0;
@@ -306,17 +451,79 @@ fn reset_for_restart(job: &mut Job) {
 }
 
 async fn run_once(job: &mut Job) -> Result<(), Stop> {
+    if job.rec.stream.is_some() {
+        return run_stream(job, None).await;
+    }
     let mut first = None;
     if !job.rec.started {
-        let probe = probe(job).await?;
+        let mut probe = probe(job).await?;
+        if crate::hls::is_playlist(&probe.final_url, probe.mime.as_deref()) {
+            // A video playlist: the pieces are fetched and joined.
+            let text = match probe.response.take() {
+                Some(r) => read_text(r).await,
+                None => None,
+            };
+            if probe.final_url != job.rec.url {
+                job.rec.final_url = Some(probe.final_url.clone());
+            }
+            return run_stream(job, text).await;
+        }
         prepare_file(job, &probe)?;
         if job.rec.total == Some(0) {
             return finish(job).await;
         }
         first = probe.response;
+    } else if finished_before_crash(&job.rec) {
+        // The app stopped right after the final rename, before saving.
+        let total = job.rec.total.unwrap_or(0);
+        job.rec.remaining.clear();
+        job.rec.downloaded = total;
+        job.live.downloaded.store(total, Ordering::Relaxed);
+        job.sink.save(&job.rec, true);
+        return Ok(());
     }
     transfer(job, first).await?;
     finish(job).await
+}
+
+async fn run_stream(job: &mut Job, first_text: Option<String>) -> Result<(), Stop> {
+    match crate::hls::run(job, first_text).await {
+        Ok(true) => finish(job).await,
+        Ok(false) => Err(Stop::Cancelled),
+        Err(_) if job.cancel.is_cancelled() => Err(Stop::Cancelled),
+        Err(f) => Err(Stop::Fatal(f)),
+    }
+}
+
+/// A small text body (a playlist), at most 8 MB.
+async fn read_text(mut r: Response) -> Option<String> {
+    let mut body = Vec::new();
+    while let Ok(Ok(Some(c))) = tokio::time::timeout(Duration::from_secs(30), r.chunk()).await {
+        body.extend_from_slice(&c);
+        if body.len() > 8 * 1024 * 1024 {
+            return None;
+        }
+    }
+    String::from_utf8(body).ok()
+}
+
+/// The part file is gone but the finished file is there with the right size.
+fn finished_before_crash(rec: &Record) -> bool {
+    let (Some(path), Some(total), Some(part)) = (&rec.path, rec.total, rec.part_file()) else { return false };
+    !part.exists() && std::fs::metadata(path).is_ok_and(|m| m.is_file() && m.len() == total)
+}
+
+/// Sends a request, giving up when no answer arrives in `limit` (a server
+/// or proxy can accept the connection and never answer). `Ok(None)`: cancelled.
+async fn send(req: RequestBuilder, limit: Duration, cancel: &CancellationToken) -> Result<Option<Response>, Failure> {
+    tokio::select! {
+        _ = cancel.cancelled() => Ok(None),
+        r = tokio::time::timeout(limit, req.send()) => match r {
+            Err(_) => Err(Failure::net("the server did not answer (timed out)")),
+            Ok(Err(e)) => Err(Failure::net(describe(&e))),
+            Ok(Ok(resp)) => Ok(Some(resp)),
+        },
+    }
 }
 
 struct Probe {
@@ -327,13 +534,24 @@ struct Probe {
     last_modified: Option<String>,
     name: Option<String>,
     mime: Option<String>,
+    final_url: String,
 }
 
 /// Sends the first request: `Range: bytes=0-`. Its answer tells the size,
 /// whether parts work, and the name. The body becomes the first part.
-async fn probe(job: &Job) -> Result<Probe, Stop> {
+///
+/// Smart route: while trying a site directly, a timeout, a reset or a filter
+/// page switches this download to the proxy (and the site is remembered).
+/// A web page that comes back instead of the file is never saved as it.
+async fn probe(job: &mut Job) -> Result<Probe, Stop> {
     let mut attempt = 0;
     loop {
+        // A filtered site hangs: decide quickly while a proxy is waiting.
+        let limit = if job.alt_client.is_some() {
+            Duration::from_secs(job.settings.read_timeout_secs.min(10))
+        } else {
+            Duration::from_secs(job.settings.read_timeout_secs)
+        };
         let req = http::request(
             &job.client,
             &job.rec.url,
@@ -342,14 +560,27 @@ async fn probe(job: &Job) -> Result<Probe, Stop> {
             Some((0, None)),
             None,
         );
-        let res = tokio::select! {
-            _ = job.cancel.cancelled() => return Err(Stop::Cancelled),
-            r = req.send() => r,
-        };
-        let err = match res {
-            Ok(resp) => {
+        let err = match send(req, limit, &job.cancel).await {
+            Ok(None) => return Err(Stop::Cancelled),
+            Ok(Some(resp)) => {
+                if is_filter_page(&resp) {
+                    if switch_to_proxy(job, "a filter page came back") {
+                        continue;
+                    }
+                    return Err(Stop::Fatal(Failure::new(
+                        ErrorKind::WebPage,
+                        "the site is blocked on this network (a filter page came back): set a proxy",
+                    )));
+                }
                 let code = resp.status().as_u16();
                 if code == 200 || code == 206 {
+                    if let Some(f) = web_page_instead_of_file(&resp, &job.rec) {
+                        return Err(Stop::Fatal(f));
+                    }
+                    job.live.clear_retry();
+                    if job.alt_client.is_some() {
+                        job.sink.learned_route(&job.host, false);
+                    }
                     return Ok(probe_from(resp));
                 }
                 if code == 416 {
@@ -366,19 +597,97 @@ async fn probe(job: &Job) -> Result<Probe, Stop> {
                         return Ok(p);
                     }
                 }
+                let f = Failure::status(code);
                 if !http::retryable_status(code) {
-                    return Err(Stop::Fatal(http::status_text(code)));
+                    return Err(Stop::Fatal(f));
                 }
-                http::status_text(code)
+                f
             }
-            Err(e) => describe(&e),
+            Err(f) => {
+                if switch_to_proxy(job, &f.msg) {
+                    continue;
+                }
+                f
+            }
         };
         attempt += 1;
         if attempt > job.settings.max_retries {
+            job.live.clear_retry();
             return Err(Stop::Fatal(err));
         }
-        backoff(job, attempt, &job.cancel).await?;
+        let wait = backoff_time(Duration::from_millis(job.settings.retry_delay_ms), attempt);
+        job.live.set_retry(attempt + 1, job.settings.max_retries + 1, wait);
+        tokio::select! {
+            _ = job.cancel.cancelled() => return Err(Stop::Cancelled),
+            _ = tokio::time::sleep(wait) => {}
+        }
     }
+}
+
+/// Smart route: the direct way failed; continue through the proxy.
+fn switch_to_proxy(job: &mut Job, why: &str) -> bool {
+    let Some(proxy) = job.alt_client.take() else { return false };
+    job.client = proxy;
+    job.sink.learned_route(&job.host, true);
+    job.sink.log(format!("#{} {}: direct failed ({why}); using the proxy for this site", job.rec.id.0, job.host));
+    true
+}
+
+/// The national filter answers with its own page (a redirect to 10.10.34.x
+/// or peyvandha.ir) instead of the site.
+fn is_filter_page(resp: &Response) -> bool {
+    match resp.url().host_str() {
+        Some(h) => h.starts_with("10.10.34.") || h == "peyvandha.ir" || h.ends_with(".peyvandha.ir"),
+        None => false,
+    }
+}
+
+const HTML_EXTS: [&str; 7] = ["htm", "html", "xhtml", "shtml", "mht", "mhtml", "php"];
+
+/// The user asked for a web page (an .html file or similar).
+fn wants_html(rec: &Record) -> bool {
+    let name = rec.file_name.clone().or_else(|| filename::from_url(&rec.url)).unwrap_or_default();
+    let ext = filename::split_ext(&name).1.trim_start_matches('.').to_ascii_lowercase();
+    HTML_EXTS.contains(&ext.as_str())
+}
+
+fn is_html(resp: &Response) -> bool {
+    resp.headers()
+        .get(CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .map(|t| {
+            let t = t.trim().to_ascii_lowercase();
+            t.starts_with("text/html") || t.starts_with("application/xhtml")
+        })
+        .unwrap_or(false)
+}
+
+/// A login, error or expired-link page in place of the file. A real file
+/// that only has a wrong type (an attachment, or a big body) still passes.
+fn web_page_instead_of_file(resp: &Response, rec: &Record) -> Option<Failure> {
+    if !is_html(resp) || wants_html(rec) {
+        return None;
+    }
+    let attachment = resp
+        .headers()
+        .get(CONTENT_DISPOSITION)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v.to_ascii_lowercase().contains("attachment"));
+    let big = resp.content_length().is_some_and(|n| n > 20 * 1024 * 1024)
+        || resp
+            .headers()
+            .get(CONTENT_RANGE)
+            .and_then(|v| v.to_str().ok())
+            .and_then(http::parse_content_range)
+            .and_then(|(_, _, t)| t)
+            .is_some_and(|t| t > 20 * 1024 * 1024);
+    if attachment || big {
+        return None;
+    }
+    Some(Failure::new(
+        ErrorKind::WebPage,
+        "the link gave a web page, not the file (it may need a login, or it expired)",
+    ))
 }
 
 /// Looks at a link without downloading it: name, size, resume support.
@@ -465,7 +774,8 @@ fn probe_from(resp: Response) -> Probe {
         .get(CONTENT_DISPOSITION)
         .and_then(|v| filename::from_content_disposition(v.as_bytes()))
         .or_else(|| filename::from_url(resp.url().as_str()));
-    Probe { total, resumable, etag, last_modified, name, mime, response: usable.then_some(resp) }
+    let final_url = resp.url().to_string();
+    Probe { total, resumable, etag, last_modified, name, mime, final_url, response: usable.then_some(resp) }
 }
 
 /// Picks the final name and folder and creates the part file.
@@ -491,7 +801,37 @@ fn prepare_file(job: &mut Job, p: &Probe) -> Result<(), Stop> {
             _ => s.download_dir.clone(),
         },
     };
-    std::fs::create_dir_all(&dir).map_err(|e| Stop::Fatal(format!("can't create folder {}: {e}", dir.display())))?;
+    std::fs::create_dir_all(&dir).map_err(|e| {
+        Stop::Fatal(Failure::new(ErrorKind::Disk, format!("can't create folder {}: {e}", dir.display())))
+    })?;
+
+    // Will it fit, and can this disk take it?
+    let disk = sys::disk_info(&dir);
+    if let Some(t) = p.total {
+        if let Some(max) = disk.max_file().filter(|m| t > *m) {
+            return Err(Stop::Fatal(Failure::new(
+                ErrorKind::Disk,
+                format!("{} can't hold files over {} (this one is {})", disk.fs, human(max), human(t)),
+            )));
+        }
+        if let Some(free) = disk.free.filter(|f| t > *f) {
+            return Err(Stop::Fatal(Failure::new(
+                ErrorKind::DiskFull,
+                format!("not enough free space: needs {}, {} free", human(t), human(free)),
+            )));
+        }
+    }
+    // A disk without sparse files (exFAT, FAT32) fills the gap with zeros
+    // before any write far into the file, which stalls a multi-part download.
+    // Download onto a disk that has them, and move the file at the end.
+    let staged = match (&job.staging_dir, p.total) {
+        (Some(st), Some(t)) if p.resumable && !disk.sparse() && t > 4 * 1024 * 1024 => {
+            let sd = sys::disk_info(st);
+            (sd.sparse() && sd.free.is_some_and(|f| f > t.saturating_add(t / 10)) && std::fs::create_dir_all(st).is_ok())
+                .then(|| st.clone())
+        }
+        _ => None,
+    };
 
     let id = rec.id;
     let sink = job.sink.clone();
@@ -500,22 +840,37 @@ fn prepare_file(job: &mut Job, p: &Probe) -> Result<(), Stop> {
         let path = filename::unique_path(&dir, &name, |c| {
             c.exists() || part_path(c).exists() || sink.path_taken(id, c)
         });
-        match OpenOptions::new().write(true).create_new(true).open(part_path(&path)) {
+        let mut probe_rec = Record { path: Some(path.clone()), part_dir: staged.clone(), ..rec.clone() };
+        probe_rec.id = id;
+        let part = probe_rec.part_file().expect("path set");
+        match OpenOptions::new().write(true).create_new(true).open(&part) {
             Ok(f) => break (path, f),
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && tries < 100 => tries += 1,
-            Err(e) => return Err(Stop::Fatal(format!("can't create file in {}: {e}", dir.display()))),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && tries < 100 => {
+                tries += 1;
+                if staged.is_some() {
+                    let _ = std::fs::remove_file(&part);
+                }
+            }
+            Err(e) => {
+                return Err(Stop::Fatal(Failure::new(
+                    ErrorKind::Disk,
+                    format!("can't create file in {}: {e}", dir.display()),
+                )));
+            }
         }
     };
     if let Some(t) = p.total {
         if p.resumable {
-            sys::set_sparse(&file, true);
+            sys_io::set_sparse(&file, true);
         }
-        file.set_len(t).map_err(|e| Stop::Fatal(disk_error(&e)))?;
+        file.set_len(t).map_err(|e| Stop::Fatal(Failure::disk(&e)))?;
     }
 
     rec.file_name = Some(path.file_name().unwrap().to_string_lossy().into_owned());
     rec.category = cat.map(|c| c.key.clone()).unwrap_or_else(|| OTHER.into());
     rec.path = Some(path);
+    rec.part_dir = staged;
+    rec.final_url = (p.final_url != rec.url).then(|| p.final_url.clone());
     rec.total = p.total;
     rec.resumable = p.resumable;
     rec.etag = p.etag.clone();
@@ -531,16 +886,27 @@ fn prepare_file(job: &mut Job, p: &Probe) -> Result<(), Stop> {
     Ok(())
 }
 
+/// A finished durable checkpoint: what to save once the sync is done.
+struct Synced {
+    remaining: Vec<(u64, u64)>,
+    downloaded: u64,
+}
+
 /// Runs the connections until every part is done.
+///
+/// The connection count adapts: a download starts with a few connections and
+/// adds one every few seconds while the total speed still rises; it stops at
+/// a plateau and drops to what works when the server refuses more. Near the
+/// end, when the line has gone quiet and nothing can be split any more, a
+/// second connection races the slowest tail (endgame).
 async fn transfer(job: &mut Job, mut first: Option<Response>) -> Result<(), Stop> {
-    let path = job.rec.path.clone().expect("started download has a path");
-    let part = part_path(&path);
+    let part = job.rec.part_file().expect("started download has a path");
     let file = match OpenOptions::new().write(true).open(&part) {
         Ok(f) => Arc::new(f),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
             return Err(Stop::Restart("the unfinished file was deleted".into()));
         }
-        Err(e) => return Err(Stop::Fatal(disk_error(&e))),
+        Err(e) => return Err(Stop::Fatal(Failure::disk(&e))),
     };
 
     let resumable = job.rec.resumable;
@@ -561,9 +927,14 @@ async fn transfer(job: &mut Job, mut first: Option<Response>) -> Result<(), Stop
     let ctx = Arc::new(WorkerCtx {
         client: job.client.clone(),
         url: job.rec.url.clone(),
+        final_url: job.rec.final_url.clone(),
+        fell_back: AtomicBool::new(false),
         headers: job.rec.headers.clone(),
         referrer: job.rec.referrer.clone(),
         if_range: http::if_range_value(job.rec.etag.as_deref(), job.rec.last_modified.as_deref()),
+        etag: job.rec.etag.clone(),
+        last_modified: job.rec.last_modified.clone(),
+        html_ok: wants_html(&job.rec),
         total: job.rec.total,
         resumable,
         file: file.clone(),
@@ -575,36 +946,58 @@ async fn transfer(job: &mut Job, mut first: Option<Response>) -> Result<(), Stop
         read_timeout: Duration::from_secs(job.settings.read_timeout_secs),
     });
 
+    let id = job.rec.id.0;
     let stop = job.cancel.child_token();
     let mut pending: VecDeque<Arc<Seg>> = segs.into_iter().filter(|s| !s.is_done()).collect();
-    let mut target = if resumable { job.rec.connections.unwrap_or(job.settings.connections).max(1) } else { 1 };
+    let max_conns = if resumable { job.rec.connections.unwrap_or(job.settings.connections).max(1) } else { 1 };
+    // A download the user pinned to N connections uses N at once.
+    let mut target = if job.rec.connections.is_some() { max_conns } else { max_conns.min(START_CONNS) };
     let min_split = job.settings.min_segment_size;
     let mut set: JoinSet<(Arc<Seg>, WorkerEnd)> = JoinSet::new();
-    let mut active: Vec<Arc<Seg>> = Vec::new();
+    let mut workers = Workers::default();
 
     // The first answer carries the start of the file.
     if let Some(resp) = first.take()
         && let Some(i) = pending.iter().position(|s| s.written() == 0) {
             let seg = pending.remove(i).unwrap();
-            spawn_worker(&mut set, &mut active, ctx.clone(), seg, Some(resp), stop.clone());
+            workers.spawn(&mut set, ctx.clone(), seg, Some(resp), &stop);
         }
 
-    let mut tick = tokio::time::interval(CHECKPOINT_EVERY);
+    let checkpoint_every = Duration::from_secs(job.settings.checkpoint_secs);
+    let mut tick = tokio::time::interval(TICK);
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     tick.tick().await;
+    let mut last_durable = Instant::now();
+    let mut durable_bytes = done;
+    let mut syncing: Option<tokio::task::JoinHandle<Synced>> = None;
+    // Speed per connection, for not cutting off pieces that end in seconds.
+    let (mut last_bytes, mut last_at, mut conn_speed) = (done, Instant::now(), 0.0f64);
+    // Adaptive connection count.
+    let mut grow = true;
+    let mut base_speed = 0.0f64;
+    let mut held_since: Option<Instant> = None;
+    let (mut win_at, mut win_bytes, mut win_speed, mut peak) = (Instant::now(), done, 0.0f64, 0.0f64);
+    // Slow-connection rule: written bytes of each part at the last check.
+    let mut slow_marks: Vec<(Arc<Seg>, u64)> = vec![];
+    let mut slow_checked = Instant::now();
+    // Endgame races.
+    let mut twins: Vec<Twin> = vec![];
+    let mut dup_budget = ENDGAME_BUDGET;
     let mut failure: Option<Stop> = None;
     loop {
         // Fill free slots: waiting parts first, then cut the biggest one.
         if failure.is_none() && !job.cancel.is_cancelled() {
+            let min_piece = min_split.max((conn_speed * MIN_PIECE_SECS) as u64);
             while set.len() < target {
                 if let Some(seg) = pending.pop_front() {
-                    spawn_worker(&mut set, &mut active, ctx.clone(), seg, None, stop.clone());
+                    workers.spawn(&mut set, ctx.clone(), seg, None, &stop);
                     continue;
                 }
-                let biggest = active.iter().filter(|s| !s.is_done()).max_by_key(|s| s.left()).cloned();
-                match biggest.and_then(|b| b.split(min_split)) {
+                let biggest = workers.active.iter().filter(|s| !s.is_done()).max_by_key(|s| s.left()).cloned();
+                match biggest.and_then(|b| b.split(min_piece)) {
                     Some(new) => {
                         job.live.segs.lock().unwrap().push(new.clone());
-                        spawn_worker(&mut set, &mut active, ctx.clone(), new, None, stop.clone());
+                        workers.spawn(&mut set, ctx.clone(), new, None, &stop);
                     }
                     None => break,
                 }
@@ -615,7 +1008,108 @@ async fn transfer(job: &mut Job, mut first: Option<Response>) -> Result<(), Stop
         }
         tokio::select! {
             _ = tick.tick() => {
-                checkpoint(job, &file).await;
+                let now = Instant::now();
+                let bytes = job.live.downloaded.load(Ordering::Relaxed);
+                let dt = now.duration_since(last_at).as_secs_f64();
+                if dt > 0.2 {
+                    let per = bytes.saturating_sub(last_bytes) as f64 / dt / set.len().max(1) as f64;
+                    conn_speed = if conn_speed == 0.0 { per } else { conn_speed * 0.7 + per * 0.3 };
+                    (last_bytes, last_at) = (bytes, now);
+                }
+                let min_piece = min_split.max((conn_speed * MIN_PIECE_SECS) as u64);
+
+                // Adaptive connection count, decided over a few seconds.
+                if win_at.elapsed() >= ADAPT_EVERY {
+                    win_speed = bytes.saturating_sub(win_bytes) as f64 / win_at.elapsed().as_secs_f64();
+                    peak = peak.max(win_speed);
+                    (win_at, win_bytes) = (now, bytes);
+                    if resumable && target < max_conns && failure.is_none() {
+                        if grow {
+                            // Decide only while every allowed slot works.
+                            if set.len() >= target {
+                                if base_speed == 0.0 || win_speed > base_speed * GROWTH {
+                                    base_speed = win_speed;
+                                    target += 1;
+                                } else {
+                                    // Plateau: more connections do not help.
+                                    grow = false;
+                                    held_since = Some(now);
+                                }
+                            }
+                        } else if held_since.is_none_or(|t| t.elapsed() >= PROBE_AGAIN) {
+                            // Things change (a cap may have been a hiccup): try one more.
+                            grow = true;
+                            base_speed = win_speed;
+                            target += 1;
+                        }
+                    }
+                }
+
+                // A crawling connection keeps a big part to itself: give
+                // half of it to a new connection (the fast ones take more).
+                if resumable && slow_checked.elapsed() >= SLOW_CHECK {
+                    let secs = slow_checked.elapsed().as_secs_f64();
+                    slow_checked = now;
+                    let slow = workers
+                        .active
+                        .iter()
+                        .filter(|s| !s.is_done())
+                        .filter_map(|s| {
+                            let before = slow_marks.iter().find(|(m, _)| Arc::ptr_eq(m, s)).map(|(_, w)| *w)?;
+                            let rate = s.written().saturating_sub(before) as f64 / secs;
+                            (conn_speed > 64.0 * 1024.0 && rate < conn_speed * SLOW_SHARE).then(|| s.clone())
+                        })
+                        .max_by_key(|s| s.left());
+                    if let Some(new) = slow.and_then(|s| s.split(min_piece)) {
+                        job.live.segs.lock().unwrap().push(new.clone());
+                        workers.spawn(&mut set, ctx.clone(), new, None, &stop);
+                    }
+                    slow_marks = workers.active.iter().map(|s| (s.clone(), s.written())).collect();
+                }
+
+                // Endgame: nothing left to split, the line has gone quiet
+                // (never while it is full), a small tail is still running.
+                // A second connection races it; the first to finish wins.
+                if resumable
+                    && failure.is_none()
+                    && pending.is_empty()
+                    && twins.len() < 2
+                    && peak > 0.0
+                    && win_speed < peak * ENDGAME_QUIET
+                    && !workers.active.iter().any(|s| !s.is_done() && s.left() >= 2 * min_piece && s.can_split())
+                    && let Some(orig) = workers
+                        .active
+                        .iter()
+                        .filter(|s| !s.is_done() && s.can_split())
+                        .filter(|s| (ENDGAME_MIN..=ENDGAME_MAX.min(dup_budget)).contains(&s.left()))
+                        .max_by_key(|s| s.left())
+                        .cloned()
+                {
+                    let (from, to) = (orig.written(), orig.end());
+                    let twin = Seg::new(from, to);
+                    orig.no_split();
+                    twin.no_split();
+                    dup_budget = dup_budget.saturating_sub(to - from);
+                    let per_conn = (win_speed / set.len().max(1) as f64).max(1.0);
+                    job.live.segs.lock().unwrap().push(twin.clone());
+                    workers.spawn(&mut set, ctx.clone(), twin.clone(), None, &stop);
+                    job.sink.log(format!("#{id} endgame: a second connection races the last {} KB", (to - from) / 1024));
+                    twins.push(Twin { orig, twin, started: now, est_secs: (to - from) as f64 / per_conn });
+                }
+
+                let due = last_durable.elapsed() >= checkpoint_every
+                    || bytes.saturating_sub(durable_bytes) >= CHECKPOINT_BYTES;
+                if due && syncing.is_none() {
+                    syncing = Some(start_checkpoint(job, &file));
+                    last_durable = now;
+                    durable_bytes = bytes;
+                }
+            }
+            synced = async { syncing.as_mut().unwrap().await }, if syncing.is_some() => {
+                syncing = None;
+                if let Ok(s) = synced {
+                    save_synced(job, s, &ctx);
+                }
             }
             joined = set.join_next() => {
                 let Some(joined) = joined else { break };
@@ -623,25 +1117,53 @@ async fn transfer(job: &mut Job, mut first: Option<Response>) -> Result<(), Stop
                     Ok(v) => v,
                     Err(e) => {
                         // A worker panicked: nothing sane to do but stop.
-                        failure.get_or_insert(Stop::Fatal(format!("internal error: {e}")));
+                        failure.get_or_insert(Stop::Fatal(Failure::new(ErrorKind::Other, format!("internal error: {e}"))));
                         stop.cancel();
                         continue;
                     }
                 };
-                active.retain(|s| !Arc::ptr_eq(s, &seg));
+                workers.finished(&seg);
+                // One side of an endgame race ended.
+                if let Some(i) = twins.iter().position(|t| Arc::ptr_eq(&t.orig, &seg) || Arc::ptr_eq(&t.twin, &seg)) {
+                    let t = twins.remove(i);
+                    let won_by_twin = Arc::ptr_eq(&t.twin, &seg);
+                    let other = if won_by_twin { &t.orig } else { &t.twin };
+                    if matches!(end, WorkerEnd::Done) {
+                        other.close_at_written();
+                        workers.cancel(other);
+                        let took = t.started.elapsed().as_secs_f64();
+                        if won_by_twin {
+                            job.sink.log(format!(
+                                "#{id} endgame: the second connection won in {took:.1} s (the first needed about {:.1} s more)",
+                                (t.est_secs - took).max(0.0)
+                            ));
+                        } else {
+                            job.sink.log(format!("#{id} endgame: the first connection won in {took:.1} s"));
+                        }
+                        continue;
+                    }
+                    if won_by_twin {
+                        // The racer failed: the first connection still has it.
+                        continue;
+                    }
+                }
                 match end {
                     WorkerEnd::Done | WorkerEnd::Cancelled => {}
-                    WorkerEnd::GaveUp { error } => {
-                        if !set.is_empty() && resumable {
-                            // Server may limit connections: use fewer.
-                            target = set.len().max(1);
-                            pending.push_back(seg);
-                        } else if failure.is_none() {
-                            failure = Some(Stop::Fatal(error));
+                    // The server limits connections (or refused an extra
+                    // one while the others work): use fewer, keep going.
+                    WorkerEnd::GaveUp(_) | WorkerEnd::Fatal(_) if !set.is_empty() && resumable => {
+                        target = set.len().max(1);
+                        grow = false;
+                        held_since = Some(Instant::now());
+                        pending.push_back(seg);
+                    }
+                    WorkerEnd::GaveUp(e) | WorkerEnd::Fatal(e) => {
+                        if failure.is_none() {
+                            failure = Some(Stop::Fatal(e));
                             stop.cancel();
                         }
                     }
-                    WorkerEnd::Fatal(e) => {
+                    WorkerEnd::Disk(e) => {
                         if failure.is_none() {
                             failure = Some(Stop::Fatal(e));
                             stop.cancel();
@@ -658,12 +1180,16 @@ async fn transfer(job: &mut Job, mut first: Option<Response>) -> Result<(), Stop
         }
     }
 
+    if let Some(h) = syncing.take()
+        && let Ok(s) = h.await {
+            save_synced(job, s, &ctx);
+        }
     if let Some(f) = failure {
-        checkpoint(job, &file).await;
+        checkpoint_now(job, &file, &ctx).await;
         return Err(f);
     }
     if job.cancel.is_cancelled() {
-        checkpoint(job, &file).await;
+        checkpoint_now(job, &file, &ctx).await;
         return Err(Stop::Cancelled);
     }
     // Every part is written.
@@ -677,43 +1203,103 @@ async fn transfer(job: &mut Job, mut first: Option<Response>) -> Result<(), Stop
     Ok(())
 }
 
-fn spawn_worker(
-    set: &mut JoinSet<(Arc<Seg>, WorkerEnd)>,
-    active: &mut Vec<Arc<Seg>>,
-    ctx: Arc<WorkerCtx>,
-    seg: Arc<Seg>,
-    resp: Option<Response>,
-    stop: CancellationToken,
-) {
-    active.push(seg.clone());
-    set.spawn(async move {
-        let end = worker(ctx, &seg, resp, stop).await;
-        (seg, end)
-    });
+/// Two connections on the same tail of the file (endgame).
+struct Twin {
+    orig: Arc<Seg>,
+    twin: Arc<Seg>,
+    started: Instant,
+    /// Seconds the first connection was expected to need.
+    est_secs: f64,
 }
 
-/// Saves which ranges are left. Reads the numbers first, then syncs the
-/// file, so everything saved as done is really on disk.
-async fn checkpoint(job: &mut Job, file: &Arc<File>) {
+/// The running connections, each with its own stop switch.
+#[derive(Default)]
+struct Workers {
+    active: Vec<Arc<Seg>>,
+    stops: Vec<(Arc<Seg>, CancellationToken)>,
+}
+
+impl Workers {
+    fn spawn(
+        &mut self,
+        set: &mut JoinSet<(Arc<Seg>, WorkerEnd)>,
+        ctx: Arc<WorkerCtx>,
+        seg: Arc<Seg>,
+        resp: Option<Response>,
+        stop: &CancellationToken,
+    ) {
+        let own = stop.child_token();
+        self.active.push(seg.clone());
+        self.stops.push((seg.clone(), own.clone()));
+        set.spawn(async move {
+            let end = worker(ctx, &seg, resp, own).await;
+            (seg, end)
+        });
+    }
+
+    fn finished(&mut self, seg: &Arc<Seg>) {
+        self.active.retain(|s| !Arc::ptr_eq(s, seg));
+        self.stops.retain(|(s, _)| !Arc::ptr_eq(s, seg));
+    }
+
+    fn cancel(&self, seg: &Arc<Seg>) {
+        if let Some((_, t)) = self.stops.iter().find(|(s, _)| Arc::ptr_eq(s, seg)) {
+            t.cancel();
+        }
+    }
+}
+
+/// Reads which ranges are left, then syncs the file in the background. The
+/// numbers are read first, so everything saved as done is really on disk.
+/// The connection loop keeps running meanwhile.
+fn start_checkpoint(job: &Job, file: &Arc<File>) -> tokio::task::JoinHandle<Synced> {
     let segs = job.live.segs.lock().unwrap().clone();
-    let mut remaining: Vec<(u64, u64)> = segs.iter().filter_map(|s| s.remaining_range()).collect();
-    remaining.sort_unstable();
+    let mut ranges: Vec<(u64, u64)> = segs.iter().filter_map(|s| s.remaining_range()).collect();
+    ranges.sort_unstable();
+    // Endgame racers cover the same bytes: keep each range once.
+    let mut remaining: Vec<(u64, u64)> = Vec::with_capacity(ranges.len());
+    for (s, e) in ranges {
+        match remaining.last_mut() {
+            Some(last) if s <= last.1 => last.1 = last.1.max(e),
+            _ => remaining.push((s, e)),
+        }
+    }
+    let resumable = job.rec.resumable;
+    let total = job.rec.total;
+    let live_bytes = job.live.downloaded.load(Ordering::Relaxed);
+    let f = file.clone();
+    tokio::task::spawn_blocking(move || {
+        if resumable {
+            let _ = f.sync_data();
+            let left: u64 = remaining.iter().map(|(s, e)| e - s).sum();
+            Synced { downloaded: total.map(|t| t.saturating_sub(left)).unwrap_or(0), remaining }
+        } else {
+            Synced { downloaded: live_bytes, remaining }
+        }
+    })
+}
+
+fn save_synced(job: &mut Job, s: Synced, ctx: &WorkerCtx) {
     if job.rec.resumable {
-        let f = file.clone();
-        let _ = tokio::task::spawn_blocking(move || f.sync_data()).await;
-        let left: u64 = remaining.iter().map(|(s, e)| e - s).sum();
-        job.rec.downloaded = job.rec.total.map(|t| t.saturating_sub(left)).unwrap_or(0);
-        job.rec.remaining = remaining;
-    } else {
-        job.rec.downloaded = job.live.downloaded.load(Ordering::Relaxed);
+        job.rec.remaining = s.remaining;
+    }
+    job.rec.downloaded = s.downloaded;
+    if ctx.fell_back.load(Ordering::Relaxed) {
+        job.rec.final_url = None;
     }
     job.sink.save(&job.rec, false);
+}
+
+async fn checkpoint_now(job: &mut Job, file: &Arc<File>, ctx: &WorkerCtx) {
+    if let Ok(s) = start_checkpoint(job, file).await {
+        save_synced(job, s, ctx);
+    }
 }
 
 /// Makes the part file the real file.
 async fn finish(job: &mut Job) -> Result<(), Stop> {
     let path = job.rec.path.clone().expect("path");
-    let part = part_path(&path);
+    let part = job.rec.part_file().expect("path");
     let total = job.rec.total.unwrap_or(0);
     let sink = job.sink.clone();
     let id = job.rec.id;
@@ -723,7 +1309,7 @@ async fn finish(job: &mut Job) -> Result<(), Stop> {
             if f.metadata()?.len() != total {
                 f.set_len(total)?;
             }
-            sys::set_sparse(&f, false);
+            sys_io::set_sparse(&f, false);
             f.sync_all()?;
         }
         let target = if path.exists() {
@@ -733,15 +1319,17 @@ async fn finish(job: &mut Job) -> Result<(), Stop> {
         } else {
             path
         };
-        std::fs::rename(&part, &target)?;
+        move_file(&part, &target)?;
         Ok(target)
     })
     .await
-    .map_err(|e| Stop::Fatal(e.to_string()))?
-    .map_err(|e| Stop::Fatal(disk_error(&e)))?;
+    .map_err(|e| Stop::Fatal(Failure::new(ErrorKind::Other, e.to_string())))?
+    .map_err(|e| Stop::Fatal(Failure::disk(&e)))?;
 
+    sys::mark_of_the_web(&final_path, &job.rec.url, job.rec.referrer.as_deref());
     job.rec.file_name = Some(final_path.file_name().unwrap().to_string_lossy().into_owned());
     job.rec.path = Some(final_path);
+    job.rec.part_dir = None;
     job.rec.remaining.clear();
     job.rec.downloaded = total;
     job.live.downloaded.store(total, Ordering::Relaxed);
@@ -749,12 +1337,46 @@ async fn finish(job: &mut Job) -> Result<(), Stop> {
     Ok(())
 }
 
+/// Rename, or copy and delete when the part file is on another disk.
+pub(crate) fn move_file(from: &Path, to: &Path) -> std::io::Result<()> {
+    match std::fs::rename(from, to) {
+        Ok(()) => Ok(()),
+        // ERROR_NOT_SAME_DEVICE / EXDEV
+        Err(e) if e.raw_os_error() == Some(17) || e.raw_os_error() == Some(18) => {
+            let tmp = part_path(to);
+            std::fs::copy(from, &tmp)?;
+            std::fs::File::open(&tmp)?.sync_all()?;
+            std::fs::rename(&tmp, to)?;
+            std::fs::remove_file(from)
+        }
+        Err(e) => Err(e),
+    }
+}
+
+fn human(b: u64) -> String {
+    const U: [&str; 5] = ["B", "KB", "MB", "GB", "TB"];
+    let mut v = b as f64;
+    let mut i = 0;
+    while v >= 1024.0 && i < U.len() - 1 {
+        v /= 1024.0;
+        i += 1;
+    }
+    if i == 0 { format!("{b} B") } else { format!("{v:.1} {}", U[i]) }
+}
+
 struct WorkerCtx {
     client: Client,
     url: String,
+    /// Pinned address after redirects; `fell_back` once it stopped working.
+    final_url: Option<String>,
+    fell_back: AtomicBool,
     headers: Vec<(String, String)>,
     referrer: Option<String>,
     if_range: Option<String>,
+    etag: Option<String>,
+    last_modified: Option<String>,
+    /// The user wants a web page (an .html file): no web-page check.
+    html_ok: bool,
     total: Option<u64>,
     resumable: bool,
     file: Arc<File>,
@@ -766,12 +1388,35 @@ struct WorkerCtx {
     read_timeout: Duration,
 }
 
+impl WorkerCtx {
+    fn current_url(&self) -> (&str, bool) {
+        match &self.final_url {
+            Some(f) if !self.fell_back.load(Ordering::Relaxed) => (f, true),
+            _ => (&self.url, false),
+        }
+    }
+
+    /// The answer has the same file identity as the first one.
+    fn same_file(&self, resp: &Response) -> bool {
+        let h = resp.headers();
+        let get = |n| h.get(n).and_then(|v: &reqwest::header::HeaderValue| v.to_str().ok());
+        match (&self.etag, &self.last_modified) {
+            (Some(e), _) => get(ETAG) == Some(e.as_str()),
+            (None, Some(lm)) => get(LAST_MODIFIED) == Some(lm.as_str()),
+            _ => false,
+        }
+    }
+}
+
 enum WorkerEnd {
     Done,
     Cancelled,
     /// Network kept failing; the part is handed back.
-    GaveUp { error: String },
-    Fatal(String),
+    GaveUp(Failure),
+    /// The server refused this part.
+    Fatal(Failure),
+    /// The disk refused: no point in other connections.
+    Disk(Failure),
     Restart(String),
 }
 
@@ -785,7 +1430,7 @@ enum StreamEnd {
 
 enum StreamErr {
     Net(String),
-    Disk(String),
+    Disk(Failure),
 }
 
 struct ActiveGuard<'a>(&'a Seg, &'a Live);
@@ -832,9 +1477,9 @@ async fn worker(ctx: Arc<WorkerCtx>, seg: &Seg, mut resp: Option<Response>, stop
                 Err(RangeErr::Retry(e)) => {
                     attempt += 1;
                     if attempt > ctx.max_retries {
-                        return WorkerEnd::GaveUp { error: e };
+                        return WorkerEnd::GaveUp(e);
                     }
-                    if wait_backoff(ctx.retry_delay, attempt, &stop).await.is_err() {
+                    if wait_backoff(&ctx, attempt, &stop).await.is_err() {
                         return WorkerEnd::Cancelled;
                     }
                     continue;
@@ -860,24 +1505,24 @@ async fn worker(ctx: Arc<WorkerCtx>, seg: &Seg, mut resp: Option<Response>, stop
                 if seg.is_done() {
                     return WorkerEnd::Done;
                 }
-                "the server closed the connection early".to_string()
+                Failure::net("the server closed the connection early")
             }
-            Err(StreamErr::Disk(e)) => return WorkerEnd::Fatal(e),
-            Err(StreamErr::Net(e)) => e,
+            Err(StreamErr::Disk(e)) => return WorkerEnd::Disk(e),
+            Err(StreamErr::Net(e)) => Failure::net(e),
         };
         attempt += 1;
         if attempt > ctx.max_retries {
-            return WorkerEnd::GaveUp { error: err };
+            return WorkerEnd::GaveUp(err);
         }
-        if wait_backoff(ctx.retry_delay, attempt, &stop).await.is_err() {
+        if wait_backoff(&ctx, attempt, &stop).await.is_err() {
             return WorkerEnd::Cancelled;
         }
     }
 }
 
 enum RangeErr {
-    Retry(String),
-    Fatal(String),
+    Retry(Failure),
+    Fatal(Failure),
     Restart(String),
 }
 
@@ -886,19 +1531,26 @@ async fn open_range(ctx: &WorkerCtx, seg: &Seg, stop: &CancellationToken) -> Res
     let pos = seg.written();
     let end = seg.end();
     let range = ctx.resumable.then(|| (pos, (end != u64::MAX).then(|| end - 1)));
-    let req = http::request(
-        &ctx.client,
-        &ctx.url,
-        &ctx.headers,
-        ctx.referrer.as_deref(),
-        range,
-        ctx.if_range.as_deref(),
-    );
-    let resp = tokio::select! {
-        _ = stop.cancelled() => return Ok(None),
-        r = req.send() => r.map_err(|e| RangeErr::Retry(describe(&e)))?,
+    let (url, pinned) = ctx.current_url();
+    let req = http::request(&ctx.client, url, &ctx.headers, ctx.referrer.as_deref(), range, ctx.if_range.as_deref());
+    let resp = match send(req, ctx.read_timeout, stop).await {
+        Ok(None) => return Ok(None),
+        Ok(Some(r)) => r,
+        Err(f) => return Err(RangeErr::Retry(f)),
     };
     let code = resp.status().as_u16();
+    // A filter or login page in place of a part: never written into the file.
+    if is_filter_page(&resp) || ((code == 200 || code == 206) && !ctx.html_ok && is_html(&resp)) {
+        return Err(RangeErr::Retry(Failure::new(
+            ErrorKind::WebPage,
+            "the server sent a web page instead of the file",
+        )));
+    }
+    // The pinned mirror address expired: go back to the link the user gave.
+    if pinned && matches!(code, 401 | 403 | 404 | 410) {
+        ctx.fell_back.store(true, Ordering::Relaxed);
+        return Err(RangeErr::Retry(Failure::status(code)));
+    }
     match code {
         206 if ctx.resumable => {
             let cr = resp.headers().get(CONTENT_RANGE).and_then(|v| v.to_str().ok()).and_then(http::parse_content_range);
@@ -907,21 +1559,18 @@ async fn open_range(ctx: &WorkerCtx, seg: &Seg, stop: &CancellationToken) -> Res
                 Some((_, _, t)) if t.is_some() && t != ctx.total => {
                     Err(RangeErr::Restart("the file changed on the server".into()))
                 }
-                _ => Err(RangeErr::Retry("the server sent the wrong part".into())),
+                _ => Err(RangeErr::Retry(Failure::net("the server sent the wrong part"))),
             }
         }
         200 if !ctx.resumable => Ok(Some(resp)),
-        200 => {
-            if pos == 0 && resp.content_length() == ctx.total {
-                Ok(Some(resp))
-            } else {
-                Err(RangeErr::Restart("the file changed on the server".into()))
-            }
-        }
-        206 => Err(RangeErr::Retry("unexpected partial answer".into())),
+        // The whole file instead of a part: usable only for a part at byte 0
+        // of the very same file (same validators), never a silent mix.
+        200 if pos == 0 && resp.content_length() == ctx.total && ctx.same_file(&resp) => Ok(Some(resp)),
+        200 => Err(RangeErr::Restart("the file changed on the server".into())),
+        206 => Err(RangeErr::Retry(Failure::net("unexpected partial answer"))),
         416 => Err(RangeErr::Restart("the file changed on the server".into())),
-        c if http::retryable_status(c) => Err(RangeErr::Retry(http::status_text(c))),
-        c => Err(RangeErr::Fatal(http::status_text(c))),
+        c if http::retryable_status(c) => Err(RangeErr::Retry(Failure::status(c))),
+        c => Err(RangeErr::Fatal(Failure::status(c))),
     }
 }
 
@@ -929,7 +1578,22 @@ async fn open_range(ctx: &WorkerCtx, seg: &Seg, stop: &CancellationToken) -> Res
 async fn stream(ctx: &WorkerCtx, seg: &Seg, mut resp: Response, stop: &CancellationToken) -> Result<StreamEnd, StreamErr> {
     let mut buf: Vec<u8> = Vec::with_capacity(WRITE_BUF);
     let mut off = seg.written();
+    let limited = || ctx.dl_limiter.is_limited() || ctx.global_limiter.is_limited();
     let end = loop {
+        // Wait until both limits are out of debt (short slices, so a new
+        // rate or a pause is seen at once), then read and pay.
+        if limited() {
+            loop {
+                let w = ctx.dl_limiter.wait_time().max(ctx.global_limiter.wait_time());
+                if w.is_zero() {
+                    break;
+                }
+                tokio::select! {
+                    _ = stop.cancelled() => break,
+                    _ = tokio::time::sleep(w.min(crate::limiter::SLICE)) => {}
+                }
+            }
+        }
         let next = tokio::select! {
             biased;
             _ = stop.cancelled() => break Ok(StreamEnd::Cancelled),
@@ -941,18 +1605,16 @@ async fn stream(ctx: &WorkerCtx, seg: &Seg, mut resp: Response, stop: &Cancellat
             Ok(Ok(None)) => break Ok(StreamEnd::Eof),
             Ok(Ok(Some(c))) => c,
         };
-        let wait = ctx.dl_limiter.reserve(chunk.len()).max(ctx.global_limiter.reserve(chunk.len()));
-        if !wait.is_zero() {
-            tokio::select! {
-                _ = stop.cancelled() => {},
-                _ = tokio::time::sleep(wait) => {},
-            }
+        if limited() {
+            ctx.dl_limiter.charge(chunk.len());
+            ctx.global_limiter.charge(chunk.len());
         }
         let take = seg.claim(chunk.len());
         buf.extend_from_slice(&chunk[..take]);
         ctx.live.downloaded.fetch_add(take as u64, Ordering::Relaxed);
         if buf.len() >= WRITE_BUF {
             flush(ctx, seg, &mut buf, &mut off).await?;
+            ctx.live.clear_retry();
         }
         if take < chunk.len() || seg.left() == 0 {
             break Ok(StreamEnd::Done);
@@ -970,12 +1632,12 @@ async fn flush(ctx: &WorkerCtx, seg: &Seg, buf: &mut Vec<u8>, off: &mut u64) -> 
     let file = ctx.file.clone();
     let at = *off;
     let (data, res) = tokio::task::spawn_blocking(move || {
-        let r = sys::write_all_at(&file, &data, at);
+        let r = sys_io::write_all_at(&file, &data, at);
         (data, r)
     })
     .await
-    .map_err(|e| StreamErr::Disk(e.to_string()))?;
-    res.map_err(|e| StreamErr::Disk(disk_error(&e)))?;
+    .map_err(|e| StreamErr::Disk(Failure::new(ErrorKind::Other, e.to_string())))?;
+    res.map_err(|e| StreamErr::Disk(Failure::disk(&e)))?;
     *off += data.len() as u64;
     seg.set_written(*off);
     *buf = data;
@@ -983,15 +1645,14 @@ async fn flush(ctx: &WorkerCtx, seg: &Seg, buf: &mut Vec<u8>, off: &mut u64) -> 
     Ok(())
 }
 
-async fn backoff(job: &Job, attempt: u32, cancel: &CancellationToken) -> Result<(), Stop> {
-    wait_backoff(Duration::from_millis(job.settings.retry_delay_ms), attempt, cancel)
-        .await
-        .map_err(|_| Stop::Cancelled)
+fn backoff_time(base: Duration, attempt: u32) -> Duration {
+    let factor = 1u32 << attempt.saturating_sub(1).min(10);
+    base.saturating_mul(factor).min(MAX_BACKOFF)
 }
 
-async fn wait_backoff(base: Duration, attempt: u32, cancel: &CancellationToken) -> Result<(), ()> {
-    let factor = 1u32 << attempt.saturating_sub(1).min(10);
-    let wait = base.saturating_mul(factor).min(MAX_BACKOFF);
+async fn wait_backoff(ctx: &WorkerCtx, attempt: u32, cancel: &CancellationToken) -> Result<(), ()> {
+    let wait = backoff_time(ctx.retry_delay, attempt);
+    ctx.live.set_retry(attempt + 1, ctx.max_retries + 1, wait);
     tokio::select! {
         _ = cancel.cancelled() => Err(()),
         _ = tokio::time::sleep(wait) => Ok(()),
@@ -1018,15 +1679,7 @@ fn describe(e: &reqwest::Error) -> String {
     }
 }
 
-fn disk_error(e: &std::io::Error) -> String {
-    if e.kind() == std::io::ErrorKind::StorageFull || e.raw_os_error() == Some(112) {
-        "the disk is full".into()
-    } else {
-        format!("disk error: {e}")
-    }
-}
-
-mod sys {
+mod sys_io {
     use std::fs::File;
 
     #[cfg(unix)]
@@ -1050,7 +1703,8 @@ mod sys {
     }
 
     /// NTFS fills skipped space with zeros before a far write, which stalls
-    /// big multi-part downloads. A sparse file skips that.
+    /// big multi-part downloads. A sparse file skips that. Disks without
+    /// sparse files refuse; those downloads are staged elsewhere.
     #[cfg(windows)]
     pub fn set_sparse(f: &File, on: bool) {
         use std::os::windows::io::AsRawHandle;
@@ -1075,4 +1729,31 @@ mod sys {
 
     #[cfg(not(windows))]
     pub fn set_sparse(_f: &File, _on: bool) {}
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn failure_kinds() {
+        assert_eq!(Failure::status(403).kind, ErrorKind::LinkExpired);
+        assert_eq!(Failure::status(404).kind, ErrorKind::NotFound);
+        assert_eq!(Failure::status(401).kind, ErrorKind::Login);
+        assert_eq!(Failure::status(503).kind, ErrorKind::Server);
+        assert!(ErrorKind::Server.retryable() && !ErrorKind::NotFound.retryable());
+    }
+
+    #[test]
+    fn human_sizes() {
+        assert_eq!(human(512), "512 B");
+        assert_eq!(human(4 * 1024 * 1024 * 1024 - 1), "4.0 GB");
+    }
+
+    #[test]
+    fn split_keeps_last_pieces_whole() {
+        let s = Seg::new(0, 10_000_000);
+        assert!(s.split(6_000_000).is_none());
+        assert!(s.split(1_000_000).is_some());
+    }
 }

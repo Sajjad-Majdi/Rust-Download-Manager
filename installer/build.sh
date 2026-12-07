@@ -6,7 +6,7 @@ cd "$(dirname "$0")/.."
 TARGET=x86_64-pc-windows-gnu
 VERSION=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n1)
 
-cargo build --release --target "$TARGET" -p rdm-app -p rdm-host
+cargo build --release --target "$TARGET" -p rdm-app -p rdm-host -p rdm-cli
 makensis -V2 -DVERSION="$VERSION" "-DBIN=../target/$TARGET/release" installer/rdm.nsi
 
 OUT="target/RDM-Setup-$VERSION.exe"

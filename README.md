@@ -2,11 +2,6 @@
 
 A fast, tiny download manager for Windows, written in Rust, to replace Internet Download Manager (IDM). It has only the features people really use, a browser extension that downloads anything in one click, and a much better UI/UX than IDM.
 
-<p>
-  <img src="docs/screenshots/list-en-light.png" width="49%" alt="RDM, English, light">
-  <img src="docs/screenshots/list-fa-dark.png" width="49%" alt="RDM, Persian, dark">
-</p>
-
 ## What it does
 
 - **Fast downloads.** Up to 32 connections per file (8 by default); when one finishes its part it takes half of the biggest part left. Pause and resume, also after a restart or a crash. Retries by itself when the network drops.
@@ -18,11 +13,6 @@ A fast, tiny download manager for Windows, written in Rust, to replace Internet 
 - **Checksum:** paste a SHA-256, SHA-512, SHA-1 or MD5 and RDM checks the file when it finishes.
 - **Persian and English**, right-to-left done properly, Persian digits and dates. Light and dark follow Windows.
 - **Small:** the installer is about 4.3 MB, the app starts in a blink and uses little memory. Native UI (Slint), no Electron, no web view, no ads.
-
-<p>
-  <img src="docs/screenshots/expanded-en.png" width="49%" alt="A download opened">
-  <img src="docs/screenshots/add-fa.png" width="49%" alt="Adding a download, Persian">
-</p>
 
 ## Browser extension (Chrome, Edge, Firefox)
 
@@ -90,3 +80,50 @@ Build RDM from zero in this repo.
 6. **Design.** RDM must have the best UI/UX of any download manager ever made, and better than any app the user has seen. Unleash your creativity: do not copy IDM or any other tool; invent the cleanest, most beautiful and most effortless way to download things. Every screen, animation and interaction should feel delightful.
 
 Before you write code, write the plan and the UI design and get the owner's OK on the design. The download engine can be built and tested at once.
+
+## Command line (people, scripts and AI agents)
+
+`rdm` talks to the one RDM engine in the app, so everything it adds shows in
+the app at once. If the app is not running, `rdm` starts it hidden in the
+tray (no window); without the app installed it starts a windowless
+`rdm daemon`. It never asks a question and never prints colour.
+
+```
+rdm add <url>... [-o DIR] [-n NAME] [-c N] [-l 2M] [-k sha256:..] [-H 'Name: value'] [-r REFERRER]
+                 [--later | --paused] [--by AGENT] [--wait [--timeout SECS]]
+rdm probe <url>
+rdm list [--state downloading]... [--search TEXT] [--by AGENT]
+rdm info <id>
+rdm pause|resume|start|retry|later <id>...
+rdm remove <id>... [--delete-file]        # files go to the Recycle Bin
+rdm set-url <id> <url>                    # fresh link, keeps the data
+rdm limit <SPEED|0> [--id ID]
+rdm schedule [--set JSON]
+rdm settings [--set JSON]                 # only the given keys change
+rdm wait [<id>...] [--timeout SECS]
+rdm watch [<id>...]                       # one JSON event per line
+rdm ping | rdm quit
+```
+
+For agents: add `--json` to any command. stdout is then one JSON line:
+`{"ok":bool,"v":1,"ids":[..],"outcome":"taken|declined|failed"?,"reason":".."?,"error":".."?,"data":..?}`.
+`data` holds download records: the engine's fields (`id`, `url`, `file_name`,
+`path`, `status`, `total`, `downloaded`, `speed`, `eta`, `connections`,
+`error`, `error_kind`, `retry`, `source`, `added_at`, `completed_at`, ...)
+plus `state`: `queued`, `later`, `downloading`, `retrying`, `paused`,
+`verifying`, `done` or `failed`. `--by NAME` tags downloads with the agent's
+name; the app shows it.
+
+Exit codes: `0` ok, `1` a download failed or another error, `2` bad command
+line, `3` no such download, `4` timed out, `5` RDM unreachable, `6` refused
+(declined or invalid request).
+
+Typical agent use:
+
+```
+id=$(rdm add https://example.com/file.zip --by my-agent --json | jq '.ids[0]')
+rdm wait $id --timeout 3600 --json        # exit 0 = done, 1 = failed, 4 = still running
+```
+
+`RDM_PIPE` picks another pipe and `RDM_DATA` another data folder (tests, a
+second engine).

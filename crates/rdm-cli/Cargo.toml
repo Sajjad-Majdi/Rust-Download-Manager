@@ -11,4 +11,13 @@ path = "src/main.rs"
 
 [dependencies]
 rdm-core = { path = "../rdm-core" }
-tokio = { version = "1.54", features = ["rt-multi-thread", "macros", "signal", "time"] }
+rdm-control = { path = "../rdm-control" }
+rdm-ipc = { path = "../rdm-ipc", features = ["server"] }
+serde_json = "1"
+tokio = { version = "1.54", features = ["rt-multi-thread", "macros", "signal", "time", "sync"] }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_Console"] }
+
+[dev-dependencies]
+serde_json = "1"

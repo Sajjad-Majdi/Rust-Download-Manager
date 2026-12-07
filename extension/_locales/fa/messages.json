@@ -1,18 +1,104 @@
 {
-  "extName": { "message": "RDM – دانلود منیجر" },
-  "extDesc": { "message": "دانلودها و ویدیوهای صفحه را با یک کلیک به RDM، دانلود منیجر سریع، می‌فرستد." },
-  "menuDownload": { "message": "دانلود با RDM" },
-  "pillTitle": { "message": "دانلود با RDM" },
-  "sent": { "message": "به RDM رفت" },
-  "failed": { "message": "نشد" },
-  "noDirectLink": { "message": "لینک مستقیم ندارد" },
-  "connected": { "message": "متصل" },
-  "notRunning": { "message": "RDM باز نیست" },
-  "notInstalled": { "message": "RDM نصب نیست" },
-  "mediaTitle": { "message": "ویدیو و صدای این صفحه" },
-  "mediaEmpty": { "message": "یک ویدیو یا صدا را پخش کنید تا اینجا بیاید." },
-  "download": { "message": "دانلود" },
-  "catchDownloads": { "message": "گرفتن دانلودهای مرورگر" },
-  "catchHint": { "message": "دانلودها به‌جای مرورگر با RDM انجام می‌شوند." },
-  "openRdm": { "message": "باز کردن RDM" }
+  "extName": {
+    "message": "RDM – دانلود منیجر"
+  },
+  "extDesc": {
+    "message": "دانلودها و ویدیوهای صفحه را با یک کلیک به RDM، دانلود منیجر سریع، می‌فرستد."
+  },
+  "menuDownload": {
+    "message": "دانلود با RDM"
+  },
+  "pillTitle": {
+    "message": "دانلود با RDM"
+  },
+  "sent": {
+    "message": "به RDM رفت"
+  },
+  "failed": {
+    "message": "نشد"
+  },
+  "noDirectLink": {
+    "message": "لینک مستقیم ندارد"
+  },
+  "connected": {
+    "message": "متصل"
+  },
+  "notRunning": {
+    "message": "RDM باز نیست"
+  },
+  "notInstalled": {
+    "message": "RDM نصب نیست"
+  },
+  "mediaTitle": {
+    "message": "ویدیو و صدای این صفحه"
+  },
+  "mediaEmpty": {
+    "message": "یک ویدیو یا صدا را پخش کنید تا اینجا بیاید."
+  },
+  "download": {
+    "message": "دانلود"
+  },
+  "catchDownloads": {
+    "message": "گرفتن دانلودهای مرورگر"
+  },
+  "catchHint": {
+    "message": "دانلودها به RDM می‌روند. اگر RDM نگیرد، در مرورگر می‌مانند."
+  },
+  "openRdm": {
+    "message": "باز کردن RDM"
+  },
+  "waiting": {
+    "message": "منتظر RDM…"
+  },
+  "cancelled": {
+    "message": "لغو شد"
+  },
+  "updateRdm": {
+    "message": "RDM را به‌روز کنید"
+  },
+  "notMedia": {
+    "message": "فایل ویدیو یا صدا نیست"
+  },
+  "noAnswer": {
+    "message": "RDM جواب نداد"
+  },
+  "filtersTitle": {
+    "message": "فیلترها"
+  },
+  "minSize": {
+    "message": "کوچک‌ترین فایلی که گرفته شود"
+  },
+  "minSizeUnit": {
+    "message": "مگابایت"
+  },
+  "minSizeHint": {
+    "message": "فایل‌های کوچک‌تر در مرورگر می‌مانند."
+  },
+  "minSizeError": {
+    "message": "عددی از ۰ تا ۱۰۰۰۰۰ بنویسید."
+  },
+  "fileTypes": {
+    "message": "نوع فایل‌هایی که گرفته شود"
+  },
+  "fileTypesHint": {
+    "message": "پسوندها، با فاصله از هم. خالی یعنی همه."
+  },
+  "excludeSites": {
+    "message": "در این سایت‌ها هرگز نگیر"
+  },
+  "excludeSitesHint": {
+    "message": "هر سایت در یک خط. زیردامنه‌هایش هم حساب است."
+  },
+  "excludePlaceholder": {
+    "message": "example.com"
+  },
+  "resetDefaults": {
+    "message": "پیش‌فرض"
+  },
+  "clear": {
+    "message": "پاک کردن"
+  },
+  "saved": {
+    "message": "ذخیره شد"
+  }
 }

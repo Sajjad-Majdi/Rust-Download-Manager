@@ -83,6 +83,17 @@ impl Schedule {
         self.enabled && minute_of(now.time()) == self.start_minute && self.day_ok(now.weekday())
     }
 
+    /// For a schedule without a stop time: the start time of today has
+    /// passed (within `catch_up` minutes) and the list has not run today yet.
+    /// So a PC that was asleep, or an app that started late, still runs it.
+    pub fn due_today(&self, now: NaiveDateTime, last_run: Option<chrono::NaiveDate>, catch_up: u16) -> bool {
+        if !self.enabled || self.stop_minute.is_some() || last_run == Some(now.date()) {
+            return false;
+        }
+        let m = minute_of(now.time());
+        m >= self.start_minute && m - self.start_minute <= catch_up && self.day_ok(now.weekday())
+    }
+
     /// Whether the Later list should open now, given whether it was open at
     /// the last check. Returns `Some(open)` on a change.
     pub fn transition(&self, prev_in_window: bool, now: NaiveDateTime) -> (bool, Option<bool>) {
@@ -154,5 +165,17 @@ mod tests {
         assert_eq!(open_end.transition(true, at(5, 2, 0)), (true, None));
         // Leaving the start minute never closes an open-ended run.
         assert_eq!(open_end.transition(true, at(5, 2, 1)), (false, None));
+    }
+
+    #[test]
+    fn open_ended_catches_up_once_a_day() {
+        let s = Schedule { enabled: true, start_minute: 120, stop_minute: None, days: vec![] };
+        assert!(!s.due_today(at(5, 1, 59), None, 360));
+        assert!(s.due_today(at(5, 2, 0), None, 360));
+        // The PC woke at 07:30: still runs.
+        assert!(s.due_today(at(5, 7, 30), None, 360));
+        assert!(!s.due_today(at(5, 7, 30), Some(at(5, 2, 0).date()), 360));
+        // Too long after the start: wait for tomorrow.
+        assert!(!s.due_today(at(5, 9, 0), None, 360));
     }
 }

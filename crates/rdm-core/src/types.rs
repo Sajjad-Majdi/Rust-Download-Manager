@@ -53,6 +53,96 @@ pub enum StartMode {
     Paused,
 }
 
+/// Why a download stopped with an error. The UI picks its fix from this:
+/// network trouble gets "Retry", a dead link gets "New link".
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ErrorKind {
+    /// No connection, timeouts, dropped connections.
+    Network,
+    /// The server had a temporary problem (5xx, 429).
+    Server,
+    /// 403 / 410: the link expired or access was refused.
+    LinkExpired,
+    /// 404: no such file.
+    NotFound,
+    /// 401 / 407: the site or proxy wants a login.
+    Login,
+    /// The disk refused a write (other than full).
+    Disk,
+    DiskFull,
+    /// The file on the server changed while downloading.
+    FileChanged,
+    /// The finished file does not match the checksum.
+    Checksum,
+    /// The server sent a web page (a login, an error or a filter page)
+    /// instead of the file. Never saved as the file.
+    WebPage,
+    #[default]
+    Other,
+}
+
+impl ErrorKind {
+    /// Worth trying again by itself later (the network may come back).
+    pub fn retryable(self) -> bool {
+        matches!(self, ErrorKind::Network | ErrorKind::Server | ErrorKind::FileChanged)
+    }
+
+    /// Only a fresh link (or a login) can fix it.
+    pub fn needs_new_link(self) -> bool {
+        matches!(self, ErrorKind::LinkExpired | ErrorKind::NotFound | ErrorKind::Login | ErrorKind::WebPage)
+    }
+}
+
+/// A retry that is waiting, for "Try 3 of 8 in 8 s".
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RetryInfo {
+    /// This try (1-based).
+    pub attempt: u32,
+    /// Last try before giving up. 0 = never gives up.
+    pub of: u32,
+    /// Seconds until the try, 0 = trying now.
+    pub in_secs: u64,
+    /// The whole download is waiting (engine retry), not one connection.
+    pub whole: bool,
+}
+
+/// Which network route one download takes.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum Route {
+    /// The proxy from the settings.
+    #[default]
+    Default,
+    /// No proxy for this download.
+    Direct,
+    /// Its own proxy.
+    Proxy { proxy: crate::ProxyConfig },
+}
+
+/// Who added a download (shown in the UI, so the user sees what an agent did).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SourceKind {
+    /// Added by hand in the app.
+    #[default]
+    User,
+    /// Caught from the browser.
+    Browser,
+    /// The `rdm` command line.
+    Cli,
+    /// A program or AI agent (through the command line with `--by`).
+    Agent,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Source {
+    pub kind: SourceKind,
+    /// Name of the agent or program, when it gave one.
+    pub by: Option<String>,
+}
+
 /// A request to download something. Also the payload the browser extension sends.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
@@ -72,6 +162,10 @@ pub struct AddRequest {
     pub connections: Option<usize>,
     /// Bytes per second for this download, 0 or empty = no own limit.
     pub speed_limit: Option<u64>,
+    /// Network route for this download.
+    pub route: Route,
+    /// Who adds it.
+    pub source: Source,
 }
 
 impl AddRequest {
@@ -113,6 +207,15 @@ pub struct DownloadInfo {
     /// Byte ranges still to download, plus active ones.
     pub segments: Vec<SegmentView>,
     pub error: Option<String>,
+    /// What kind of error `error` is.
+    pub error_kind: Option<ErrorKind>,
+    /// A retry is waiting (a connection or the whole download).
+    pub retry: Option<RetryInfo>,
+    /// Finished, but the file is no longer where it was saved.
+    pub file_missing: bool,
+    pub route: Route,
+    pub source: Source,
+    pub referrer: Option<String>,
     pub checksum: Option<Checksum>,
     /// `Some(true)` once the checksum matched, `Some(false)` on mismatch.
     pub checksum_ok: Option<bool>,
@@ -139,6 +242,11 @@ pub enum Event {
     /// Periodic tick while something is downloading (speeds changed).
     Progress,
     SettingsChanged,
+    /// The Later list ran out (or its window closed). The app performs
+    /// `action` (sleep, shut down, exit) if it is not `Nothing`.
+    LaterFinished { finished: usize, failed: usize, action: crate::LaterEndAction },
+    /// A finished file was moved or deleted outside RDM (or came back).
+    FilesChecked,
 }
 
 /// What [`crate::Engine::inspect`] found out about a link.

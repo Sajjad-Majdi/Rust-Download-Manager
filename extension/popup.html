@@ -14,7 +14,7 @@
   <section id="media-section">
     <h2 data-i18n="mediaTitle"></h2>
     <ul id="media"></ul>
-    <p id="media-empty" class="muted" data-i18n="mediaEmpty"></p>
+    <p id="media-empty" class="muted fade" data-i18n="mediaEmpty"></p>
   </section>
 
   <label class="row">
@@ -25,9 +25,53 @@
     <input type="checkbox" id="catch" role="switch">
   </label>
 
+  <section id="filters" class="filters">
+    <button type="button" id="filters-toggle" class="disclosure" aria-expanded="false" aria-controls="filters-body">
+      <span data-i18n="filtersTitle"></span>
+      <span id="saved" class="saved" data-i18n="saved" aria-live="polite"></span>
+      <svg viewBox="0 0 24 24" width="16" height="16" aria-hidden="true"><path d="M6 9l6 6 6-6" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/></svg>
+    </button>
+    <div id="filters-body" class="collapse">
+      <div class="collapse-inner">
+        <div class="field" id="f-min">
+          <label for="min-size" data-i18n="minSize"></label>
+          <div class="box">
+            <input id="min-size" type="text" inputmode="decimal" dir="ltr" maxlength="9" autocomplete="off" spellcheck="false">
+            <span class="unit" data-i18n="minSizeUnit"></span>
+            <button type="button" class="clear" data-for="min-size" tabindex="-1" data-i18n-title="clear">×</button>
+          </div>
+          <small class="hint muted" data-i18n="minSizeHint"></small>
+          <small class="error" data-i18n="minSizeError" role="alert"></small>
+        </div>
+
+        <div class="field" id="f-types">
+          <div class="label-row">
+            <label for="file-types" data-i18n="fileTypes"></label>
+            <button type="button" class="link" id="reset-types" data-i18n="resetDefaults"></button>
+          </div>
+          <div class="box area">
+            <textarea id="file-types" rows="3" dir="ltr" maxlength="2000" spellcheck="false" autocomplete="off"></textarea>
+            <button type="button" class="clear" data-for="file-types" tabindex="-1" data-i18n-title="clear">×</button>
+          </div>
+          <small class="hint muted" data-i18n="fileTypesHint"></small>
+        </div>
+
+        <div class="field" id="f-sites">
+          <label for="exclude-sites" data-i18n="excludeSites"></label>
+          <div class="box area">
+            <textarea id="exclude-sites" rows="2" dir="ltr" maxlength="4000" spellcheck="false" autocomplete="off" data-i18n-placeholder="excludePlaceholder"></textarea>
+            <button type="button" class="clear" data-for="exclude-sites" tabindex="-1" data-i18n-title="clear">×</button>
+          </div>
+          <small class="hint muted" data-i18n="excludeSitesHint"></small>
+        </div>
+      </div>
+    </div>
+  </section>
+
   <footer>
     <button id="open" type="button" data-i18n="openRdm"></button>
   </footer>
+  <script src="settings.js"></script>
   <script src="popup.js"></script>
 </body>
 </html>

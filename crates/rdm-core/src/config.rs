@@ -20,10 +20,39 @@ pub enum ProxyConfig {
     System,
     /// Connect directly.
     None,
-    /// `http://host:port`, optionally with `user:pass@`.
-    Http { url: String },
+    /// `http://host:port`, optionally with `user:pass@` (saved sealed).
+    Http {
+        #[serde(with = "crate::secret::text")]
+        url: String,
+    },
     /// `socks5://host:port` (or `socks5h://` to resolve names on the proxy).
-    Socks5 { url: String },
+    Socks5 {
+        #[serde(with = "crate::secret::text")]
+        url: String,
+    },
+}
+
+/// App colours. The engine only stores it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Theme {
+    /// Follow Windows.
+    #[default]
+    System,
+    Light,
+    Dark,
+}
+
+/// What happens when the Later list has finished.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LaterEndAction {
+    #[default]
+    Nothing,
+    Sleep,
+    Shutdown,
+    /// Close RDM.
+    Exit,
 }
 
 /// Engine settings. Saved as `settings.json` in the data folder.
@@ -37,7 +66,8 @@ pub struct Settings {
     pub categories: Vec<Category>,
     /// How many downloads run at the same time.
     pub max_concurrent: usize,
-    /// Connections per download.
+    /// Most connections per download. A download starts with a few and adds
+    /// more while the speed still rises.
     pub connections: usize,
     /// Never split a part smaller than this (bytes).
     pub min_segment_size: u64,
@@ -52,8 +82,26 @@ pub struct Settings {
     pub schedule: Schedule,
     /// Continue downloads that were running when the app closed.
     pub resume_on_start: bool,
-    /// Seconds without data before a connection is dropped and retried.
+    /// Seconds without data (or without an answer) before a connection is
+    /// dropped and retried.
     pub read_timeout_secs: u64,
+    /// Try failed downloads again by themselves when the error may pass
+    /// (network down, server busy).
+    pub auto_retry: bool,
+    /// How many times. 0 = never give up.
+    pub auto_retry_max: u32,
+    /// Keep the PC from sleeping while something downloads.
+    pub keep_awake: bool,
+    pub later_end_action: LaterEndAction,
+    pub theme: Theme,
+    /// App language code ("en", "fa"). The engine only stores it.
+    pub language: String,
+    /// Seconds between durable progress saves (a crash loses at most this
+    /// much). Also after every 256 MB.
+    pub checkpoint_secs: u64,
+    /// With a proxy set: try each site directly first, and use the proxy
+    /// only for sites that are filtered (remembered per site).
+    pub smart_route: bool,
 }
 
 impl Default for Settings {
@@ -65,7 +113,7 @@ impl Default for Settings {
             sort_by_type: true,
             categories: default_categories(),
             max_concurrent: 3,
-            connections: 8,
+            connections: 16,
             min_segment_size: 1024 * 1024,
             speed_limit: 0,
             max_retries: 8,
@@ -80,6 +128,14 @@ impl Default for Settings {
             schedule: Schedule::default(),
             resume_on_start: true,
             read_timeout_secs: 30,
+            auto_retry: true,
+            auto_retry_max: 30,
+            keep_awake: true,
+            later_end_action: LaterEndAction::Nothing,
+            theme: Theme::System,
+            language: String::new(),
+            checkpoint_secs: 15,
+            smart_route: true,
         }
     }
 }
@@ -90,6 +146,7 @@ impl Settings {
         self.connections = self.connections.clamp(1, 32);
         self.min_segment_size = self.min_segment_size.max(64 * 1024);
         self.read_timeout_secs = self.read_timeout_secs.clamp(5, 600);
+        self.checkpoint_secs = self.checkpoint_secs.clamp(1, 300);
         self
     }
 }

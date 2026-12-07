@@ -1,18 +1,104 @@
 {
-  "extName": { "message": "RDM – download manager" },
-  "extDesc": { "message": "Sends downloads and page videos to RDM, the fast download manager, in one click." },
-  "menuDownload": { "message": "Download with RDM" },
-  "pillTitle": { "message": "Download with RDM" },
-  "sent": { "message": "Sent to RDM" },
-  "failed": { "message": "Didn't work" },
-  "noDirectLink": { "message": "No direct link" },
-  "connected": { "message": "Connected" },
-  "notRunning": { "message": "RDM isn't running" },
-  "notInstalled": { "message": "RDM isn't installed" },
-  "mediaTitle": { "message": "Media on this page" },
-  "mediaEmpty": { "message": "Play a video or audio and it shows up here." },
-  "download": { "message": "Download" },
-  "catchDownloads": { "message": "Catch browser downloads" },
-  "catchHint": { "message": "Downloads go to RDM instead of the browser." },
-  "openRdm": { "message": "Open RDM" }
+  "extName": {
+    "message": "RDM – download manager"
+  },
+  "extDesc": {
+    "message": "Sends downloads and page videos to RDM, the fast download manager, in one click."
+  },
+  "menuDownload": {
+    "message": "Download with RDM"
+  },
+  "pillTitle": {
+    "message": "Download with RDM"
+  },
+  "sent": {
+    "message": "Sent to RDM"
+  },
+  "failed": {
+    "message": "Didn't work"
+  },
+  "noDirectLink": {
+    "message": "No direct link"
+  },
+  "connected": {
+    "message": "Connected"
+  },
+  "notRunning": {
+    "message": "RDM isn't running"
+  },
+  "notInstalled": {
+    "message": "RDM isn't installed"
+  },
+  "mediaTitle": {
+    "message": "Media on this page"
+  },
+  "mediaEmpty": {
+    "message": "Play a video or audio and it shows up here."
+  },
+  "download": {
+    "message": "Download"
+  },
+  "catchDownloads": {
+    "message": "Catch browser downloads"
+  },
+  "catchHint": {
+    "message": "Downloads go to RDM. If RDM says no, the browser keeps them."
+  },
+  "openRdm": {
+    "message": "Open RDM"
+  },
+  "waiting": {
+    "message": "Waiting for RDM…"
+  },
+  "cancelled": {
+    "message": "Cancelled"
+  },
+  "updateRdm": {
+    "message": "Update RDM"
+  },
+  "notMedia": {
+    "message": "Not a video or audio file"
+  },
+  "noAnswer": {
+    "message": "RDM didn't answer"
+  },
+  "filtersTitle": {
+    "message": "Filters"
+  },
+  "minSize": {
+    "message": "Smallest file to catch"
+  },
+  "minSizeUnit": {
+    "message": "MB"
+  },
+  "minSizeHint": {
+    "message": "Smaller files stay in the browser."
+  },
+  "minSizeError": {
+    "message": "Enter a number from 0 to 100000."
+  },
+  "fileTypes": {
+    "message": "File types to catch"
+  },
+  "fileTypesHint": {
+    "message": "Extensions, separated by spaces. Empty means every type."
+  },
+  "excludeSites": {
+    "message": "Never catch on these sites"
+  },
+  "excludeSitesHint": {
+    "message": "One site per line. Its subdomains count too."
+  },
+  "excludePlaceholder": {
+    "message": "example.com"
+  },
+  "resetDefaults": {
+    "message": "Reset"
+  },
+  "clear": {
+    "message": "Clear"
+  },
+  "saved": {
+    "message": "Saved"
+  }
 }

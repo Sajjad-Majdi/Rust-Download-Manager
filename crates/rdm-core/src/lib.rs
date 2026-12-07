@@ -9,25 +9,49 @@
 mod category;
 mod checksum;
 mod config;
+mod dash;
 mod download;
 mod engine;
 mod filename;
+mod hls;
 mod http;
 mod limiter;
+mod log;
+mod mp4;
 mod schedule;
+mod secret;
 mod store;
+mod sys;
 mod types;
 
 pub use category::{Category, category_for, default_categories};
 pub use checksum::{Checksum, ChecksumKind, compute_file_checksum};
-pub use config::{ProxyConfig, Settings, default_data_dir};
+pub use config::{LaterEndAction, ProxyConfig, Settings, Theme, default_data_dir};
 pub use engine::Engine;
 pub use filename::sanitize_file_name;
 pub use limiter::RateLimiter;
 pub use schedule::{Schedule, Weekday};
+pub use sys::{power_off, sleep_now};
 pub use types::{
-    AddRequest, DownloadId, DownloadInfo, Event, FileProbe, Lane, SegmentView, StartMode, Status,
+    AddRequest, DownloadId, DownloadInfo, ErrorKind, Event, FileProbe, Lane, RetryInfo, Route, SegmentView,
+    Source, SourceKind, StartMode, Status,
 };
+
+/// Test helpers (not part of the API).
+#[doc(hidden)]
+pub mod testing {
+    /// AES-128-CBC with PKCS#7, for building encrypted HLS test streams.
+    #[cfg(windows)]
+    pub fn aes128_cbc_encrypt(key: &[u8; 16], iv: &[u8; 16], pt: &[u8]) -> Vec<u8> {
+        crate::hls::encrypt(key, iv, pt)
+    }
+    /// MP4 box builders for DASH test streams.
+    pub use crate::mp4::build as mp4;
+    /// A joined MP4's structure, e.g. `ftyp moov[trak1][trak2]... moof(1,t1) mdat`.
+    pub fn mp4_describe(d: &[u8]) -> Result<String, String> {
+        crate::mp4::describe(d)
+    }
+}
 
 /// Errors returned by the engine API.
 #[derive(Debug)]
@@ -37,6 +61,12 @@ pub enum Error {
     InvalidChecksum(String),
     Io(std::io::Error),
     Http(String),
+    /// Another RDM process already uses this data folder.
+    Locked(std::path::PathBuf),
+    /// The saved list could not be read; nothing was changed on disk.
+    StateUnreadable(String),
+    /// A file operation on a finished download failed.
+    File(String),
 }
 
 impl std::fmt::Display for Error {
@@ -47,6 +77,9 @@ impl std::fmt::Display for Error {
             Error::InvalidChecksum(c) => write!(f, "invalid checksum: {c}"),
             Error::Io(e) => write!(f, "{e}"),
             Error::Http(e) => write!(f, "{e}"),
+            Error::Locked(p) => write!(f, "another RDM is already using {}", p.display()),
+            Error::StateUnreadable(e) => write!(f, "can't read the download list: {e}"),
+            Error::File(e) => write!(f, "{e}"),
         }
     }
 }

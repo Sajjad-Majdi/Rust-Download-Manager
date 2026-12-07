@@ -1,0 +1,12 @@
+[package]
+name = "rdm-control"
+description = "Answers RDM pipe requests (CLI, browser, agents) with the one RDM engine"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+rdm-core = { path = "../rdm-core" }
+rdm-ipc = { path = "../rdm-ipc", features = ["server"] }
+serde_json = "1"
+tokio = { version = "1.54", features = ["rt", "sync", "time", "macros"] }

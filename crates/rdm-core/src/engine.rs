@@ -1,33 +1,59 @@
 use std::collections::HashMap;
+use std::fs::File;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use reqwest::Client;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use tokio::sync::{Notify, broadcast};
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
 use crate::category::{OTHER, category_for};
 use crate::checksum::{Checksum, compute_file_checksum};
-use crate::config::Settings;
-use crate::download::{self, Job, Live, Outcome, Record, Sink, part_path};
+use crate::config::{LaterEndAction, Settings};
+use crate::download::{self, Failure, Job, Live, Outcome, Record, Sink, move_file, part_path};
 use crate::filename;
 use crate::http;
 use crate::limiter::RateLimiter;
-use crate::store::Store;
-use crate::types::{AddRequest, DownloadId, DownloadInfo, Event, Lane, StartMode, Status};
+use crate::log::{Log, short_url};
+use crate::store::{Read, Store};
+use crate::sys;
+use crate::types::{
+    AddRequest, DownloadId, DownloadInfo, ErrorKind, Event, Lane, RetryInfo, Route, StartMode, Status,
+};
 use crate::{Error, Result};
 
 const SETTINGS_FILE: &str = "settings.json";
-const DOWNLOADS_FILE: &str = "downloads.json";
+/// Before version 2 everything was in one file.
+const LEGACY_FILE: &str = "downloads.json";
+/// Unfinished downloads: small, saved often.
+const ACTIVE_FILE: &str = "active.json";
+/// Finished downloads: saved only when they change.
+const HISTORY_FILE: &str = "history.json";
+const LOCK_FILE: &str = "rdm.lock";
+/// Smart route memory: which sites need the proxy.
+const HOSTS_FILE: &str = "hosts.json";
+/// A download waiting for the network checks this often whether it is back.
+const NET_CHECK_EVERY: Duration = Duration::from_secs(10);
+const FORMAT_VERSION: u64 = 2;
 const TICK: Duration = Duration::from_millis(500);
+/// A removed download can be brought back this long; its file goes to the
+/// Recycle Bin only after that.
+const UNDO_TIME: Duration = Duration::from_secs(8);
+const FILE_CHECK_EVERY: Duration = Duration::from_secs(30);
+const PROXY_CHECK_EVERY: Duration = Duration::from_secs(10);
+/// An open-ended Later schedule still starts this many minutes late.
+const CATCH_UP_MINUTES: u16 = 6 * 60;
 
 /// The download manager. Cheap to clone; all clones share one engine.
 ///
 /// Needs a running Tokio runtime. Call [`Engine::shutdown`] before exit so
-/// running downloads save their progress and continue next time.
+/// running downloads save their progress and continue next time. Only one
+/// engine (in any process) can use a data folder at a time.
 #[derive(Clone)]
 pub struct Engine {
     inner: Arc<Inner>,
@@ -43,19 +69,50 @@ struct Inner {
     wake: Notify,
     global_limiter: Arc<RateLimiter>,
     shutdown: CancellationToken,
+    log: Log,
+    /// Smart route memory: host -> needs the proxy.
+    routes: Mutex<HashMap<String, bool>>,
+    /// Held until shutdown: a second process gets `Error::Locked`.
+    lock: Mutex<Option<File>>,
 }
 
 struct State {
     settings: Arc<Settings>,
+    /// Client for the default route.
     client: Client,
+    /// Clients for other routes (direct, own proxy), built on first use.
+    route_clients: HashMap<String, Client>,
+    proxy_fp: String,
+    proxy_checked: Instant,
     order: Vec<DownloadId>,
     items: HashMap<DownloadId, Item>,
     next_id: u64,
     /// The Later list is running.
     later_open: bool,
+    /// Day the open-ended schedule last started the Later list.
+    later_last_run: Option<chrono::NaiveDate>,
+    /// Finished and failed downloads of the current Later run.
+    later_counts: (usize, usize),
+    /// A Later download started in the current run (the end action is due
+    /// once the list runs out, also inside a schedule window).
+    later_had_work: bool,
     sched_in_window: bool,
+    /// Unfinished list changed.
     dirty: bool,
+    /// Finished list changed.
+    history_dirty: bool,
     closing: bool,
+    awake: Option<sys::KeepAwake>,
+    /// Removed downloads that can still be undone.
+    undo: Vec<Removed>,
+    files_checked: Instant,
+}
+
+struct Removed {
+    at: Instant,
+    rec: Record,
+    index: usize,
+    delete_file: bool,
 }
 
 struct Item {
@@ -64,6 +121,14 @@ struct Item {
     speed: f64,
     last_bytes: u64,
     last_at: Instant,
+    /// Automatic retry of the whole download is due at this time.
+    retry_at: Option<Instant>,
+    /// Most automatic retries (0 = never gives up), for "try 3 of 30".
+    retry_of: u32,
+    /// Last check whether the network is back (while a retry waits).
+    net_check_at: Instant,
+    net_checking: bool,
+    file_missing: bool,
 }
 
 struct Running {
@@ -76,44 +141,198 @@ struct Running {
     handle: Option<JoinHandle<()>>,
 }
 
-#[derive(serde::Serialize, serde::Deserialize, Default)]
-struct SavedDownloads {
+#[derive(Serialize, Deserialize, Default)]
+struct SavedActive {
+    version: u64,
     next_id: u64,
     later_open: bool,
+    #[serde(default)]
+    later_last_run: Option<chrono::NaiveDate>,
+    /// Queue order of every download (finished ones too).
+    #[serde(default)]
+    order: Vec<DownloadId>,
     downloads: Vec<Record>,
+}
+
+#[derive(Serialize, Deserialize, Default)]
+struct SavedHistory {
+    version: u64,
+    downloads: Vec<Record>,
+}
+
+/// One saved list, read record by record.
+struct Loaded {
+    meta: Value,
+    records: Vec<Record>,
 }
 
 fn now_ts() -> i64 {
     chrono::Utc::now().timestamp()
 }
 
+/// Wait before the n-th automatic retry: 15 s, 30 s, 1, 2, 5, then 10 min
+/// (scaled by the retry delay setting, 1 s by default).
+fn auto_retry_wait(n: u32, retry_delay_ms: u64) -> Duration {
+    const STEPS: [u64; 6] = [15, 30, 60, 120, 300, 600];
+    Duration::from_millis(STEPS[(n as usize).min(STEPS.len() - 1)] * retry_delay_ms.max(1))
+}
+
+/// Reads a saved list. A read error stops the engine (the good file must not
+/// be overwritten with an empty list). One bad record is skipped, not the
+/// whole list, and a copy of the file is kept. A file that is not JSON at all
+/// falls back to the backup copy.
+fn load_list(store: &Store, log: &Log, name: &str) -> Result<Option<Loaded>> {
+    let bytes = match store.read(name) {
+        Ok(Read::Missing) => return Ok(None),
+        Ok(Read::Bytes(b)) => b,
+        Err(e) => return Err(Error::StateUnreadable(format!("{name}: {e}"))),
+    };
+    match parse_list(&bytes) {
+        Ok((loaded, bad)) => {
+            if bad > 0 {
+                store.keep_broken(name, &bytes);
+                log.write(format!("{name}: skipped {bad} unreadable record(s); a copy of the file was kept"));
+            }
+            Ok(Some(loaded))
+        }
+        Err(ParseErr::Newer(v)) => Err(Error::StateUnreadable(format!(
+            "{name} was written by a newer RDM (format {v}); update RDM"
+        ))),
+        Err(ParseErr::Garbage(why)) => {
+            store.keep_broken(name, &bytes);
+            log.write(format!("{name} is damaged ({why}); a copy was kept"));
+            if let Some(b) = store.read_backup(name)
+                && let Ok((loaded, _)) = parse_list(&b)
+            {
+                log.write(format!("{name}: restored from the backup copy"));
+                return Ok(Some(loaded));
+            }
+            Ok(Some(Loaded { meta: Value::Null, records: vec![] }))
+        }
+    }
+}
+
+enum ParseErr {
+    Newer(u64),
+    Garbage(String),
+}
+
+fn parse_list(bytes: &[u8]) -> std::result::Result<(Loaded, usize), ParseErr> {
+    let v: Value = serde_json::from_slice(bytes).map_err(|e| ParseErr::Garbage(e.to_string()))?;
+    if !v.is_object() {
+        return Err(ParseErr::Garbage("not a list".into()));
+    }
+    let version = v.get("version").and_then(Value::as_u64).unwrap_or(1);
+    if version > FORMAT_VERSION {
+        return Err(ParseErr::Newer(version));
+    }
+    let mut records = vec![];
+    let mut bad = 0;
+    if let Some(list) = v.get("downloads").and_then(Value::as_array) {
+        for x in list {
+            match serde_json::from_value::<Record>(x.clone()) {
+                Ok(r) => records.push(r),
+                Err(_) => bad += 1,
+            }
+        }
+    }
+    Ok((Loaded { meta: v, records }, bad))
+}
+
 impl Engine {
     /// Opens the engine with its data folder (settings and download list).
+    ///
+    /// Fails with [`Error::Locked`] when another RDM uses the folder, and
+    /// with [`Error::StateUnreadable`] when the saved list exists but cannot
+    /// be read (nothing is overwritten then).
     pub fn start(data_dir: impl Into<PathBuf>) -> Result<Engine> {
         let store = Store::new(data_dir)?;
+        let lock = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(store.path(LOCK_FILE))?;
+        if lock.try_lock().is_err() {
+            return Err(Error::Locked(store.dir().to_path_buf()));
+        }
+        let log = Log::new(store.dir());
+
         let settings: Settings = store.load::<Settings>(SETTINGS_FILE).unwrap_or_default().normalized();
-        let saved: SavedDownloads = store.load(DOWNLOADS_FILE).unwrap_or_default();
+
+        // The download list: two files since format 2, one before.
+        let active = load_list(&store, &log, ACTIVE_FILE)?;
+        let history = load_list(&store, &log, HISTORY_FILE)?;
+        let migrating = active.is_none() && history.is_none();
+        let (meta, mut records) = match (active, history) {
+            (None, None) => match load_list(&store, &log, LEGACY_FILE)? {
+                Some(l) => (l.meta, l.records),
+                None => (Value::Null, vec![]),
+            },
+            (a, h) => {
+                let mut recs = vec![];
+                let mut meta = Value::Null;
+                if let Some(a) = a {
+                    meta = a.meta;
+                    recs.extend(a.records);
+                }
+                if let Some(h) = h {
+                    recs.extend(h.records);
+                }
+                (meta, recs)
+            }
+        };
+        if !migrating {
+            store.backup(ACTIVE_FILE);
+            store.backup(HISTORY_FILE);
+        }
+        let saved_order: Vec<DownloadId> =
+            meta.get("order").and_then(|o| serde_json::from_value(o.clone()).ok()).unwrap_or_default();
+        let later_open = meta.get("later_open").and_then(Value::as_bool).unwrap_or(false);
+        let later_last_run = meta.get("later_last_run").and_then(|v| serde_json::from_value(v.clone()).ok());
+        let mut next_id = meta.get("next_id").and_then(Value::as_u64).unwrap_or(1);
+
         let client = http::build_client(&settings).or_else(|_| {
             // A broken proxy setting must not lock the user out.
             http::build_client(&Settings { proxy: crate::ProxyConfig::None, ..settings.clone() })
         });
         let client = client.map_err(Error::Http)?;
 
+        // Queue order: the saved order first, then anything it missed.
+        let pos: HashMap<DownloadId, usize> = saved_order.iter().enumerate().map(|(i, id)| (*id, i)).collect();
+        records.sort_by_key(|r| (pos.get(&r.id).copied().unwrap_or(usize::MAX), r.added_at, r.id.0));
         let mut items = HashMap::new();
         let mut order = Vec::new();
-        let mut next_id = saved.next_id;
-        for mut rec in saved.downloads {
+        let mut reverify = vec![];
+        let mut retry_ids = vec![];
+        for mut rec in records {
+            if items.contains_key(&rec.id) {
+                continue;
+            }
             rec.status = match rec.status {
                 Status::Running | Status::Queued if settings.resume_on_start => Status::Queued,
                 Status::Running | Status::Queued => Status::Paused,
-                Status::Verifying => Status::Completed,
+                Status::Verifying => {
+                    reverify.push(rec.id);
+                    Status::Completed
+                }
                 s => s,
             };
+            if rec.status == Status::Failed && rec.error_kind.is_some_and(|k| k.retryable()) && settings.auto_retry {
+                retry_ids.push(rec.id);
+            }
             next_id = next_id.max(rec.id.0 + 1);
             order.push(rec.id);
             items.insert(rec.id, Item::new(rec));
         }
+        for id in retry_ids {
+            if let Some(i) = items.get_mut(&id) {
+                i.retry_at = Some(Instant::now() + auto_retry_wait(0, settings.retry_delay_ms));
+                i.retry_of = settings.auto_retry_max;
+            }
+        }
+        log.write(format!("engine started, {} download(s)", order.len()));
 
+        let routes = store.load::<HashMap<String, bool>>(HOSTS_FILE).unwrap_or_default();
         let (events, _) = broadcast::channel(1024);
         let inner = Arc::new(Inner {
             store,
@@ -122,18 +341,40 @@ impl Engine {
             state: Mutex::new(State {
                 settings: Arc::new(settings),
                 client,
+                route_clients: HashMap::new(),
+                proxy_fp: sys::proxy_fingerprint(),
+                proxy_checked: Instant::now(),
                 order,
                 items,
                 next_id: next_id.max(1),
-                later_open: saved.later_open,
+                later_open,
+                later_last_run,
+                later_counts: (0, 0),
+                later_had_work: false,
                 sched_in_window: false,
-                dirty: false,
+                dirty: migrating,
+                history_dirty: migrating,
                 closing: false,
+                awake: None,
+                undo: vec![],
+                files_checked: Instant::now() - FILE_CHECK_EVERY,
             }),
             events,
             wake: Notify::new(),
             shutdown: CancellationToken::new(),
+            routes: Mutex::new(routes),
+            log,
+            lock: Mutex::new(Some(lock)),
         });
+        if migrating {
+            inner.persist(true);
+        }
+        {
+            let mut st = inner.state.lock().unwrap();
+            for id in reverify {
+                inner.clone().verify_item(&mut st, id);
+            }
+        }
         tokio::spawn(pump(inner.clone()));
         Ok(Engine { inner })
     }
@@ -155,8 +396,12 @@ impl Engine {
         self.inner.global_limiter.set_rate(settings.speed_limit);
         {
             let mut st = self.inner.state.lock().unwrap();
+            if !settings.keep_awake {
+                st.awake = None;
+            }
             st.settings = Arc::new(settings);
             st.client = client;
+            st.route_clients.clear();
         }
         self.inner.emit(Event::SettingsChanged);
         self.inner.wake.notify_one();
@@ -171,10 +416,7 @@ impl Engine {
     }
 
     pub fn add(&self, req: AddRequest) -> Result<DownloadId> {
-        let url = reqwest::Url::parse(req.url.trim()).map_err(|_| Error::InvalidUrl(req.url.clone()))?;
-        if !matches!(url.scheme(), "http" | "https") {
-            return Err(Error::InvalidUrl(req.url.clone()));
-        }
+        let url = parse_link(&req.url)?;
         let checksum = match req.checksum.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
             Some(c) => Some(Checksum::parse(c).ok_or_else(|| Error::InvalidChecksum(c.into()))?),
             None => None,
@@ -196,6 +438,7 @@ impl Engine {
             url: url.to_string(),
             referrer: req.referrer.filter(|r| !r.is_empty()),
             headers: req.headers,
+            final_url: None,
             name_from_user: file_name.is_some(),
             file_name,
             dir: req.dir,
@@ -211,13 +454,20 @@ impl Engine {
             status: if req.start == StartMode::Paused { Status::Paused } else { Status::Queued },
             lane: if req.start == StartMode::Later { Lane::Later } else { Lane::Now },
             error: None,
+            error_kind: None,
             checksum,
             checksum_ok: None,
             connections: req.connections.map(|c| c.clamp(1, 32)),
             speed_limit: req.speed_limit.unwrap_or(0),
+            route: req.route,
+            part_dir: None,
+            auto_retries: 0,
+            source: req.source,
+            stream: None,
             added_at: now_ts(),
             completed_at: None,
         };
+        self.inner.log.write(format!("#{} added {}", id.0, short_url(&rec.url)));
         st.order.push(id);
         st.items.insert(id, Item::new(rec));
         st.dirty = true;
@@ -233,12 +483,25 @@ impl Engine {
         st.order.iter().filter_map(|id| st.items.get(id)).map(Item::info).collect()
     }
 
+    /// Unfinished downloads only (cheap to call on every UI tick; the
+    /// finished list changes only on events).
+    pub fn list_active(&self) -> Vec<DownloadInfo> {
+        let st = self.inner.state.lock().unwrap();
+        st.order
+            .iter()
+            .filter_map(|id| st.items.get(id))
+            .filter(|i| i.rec.status != Status::Completed)
+            .map(Item::info)
+            .collect()
+    }
+
     pub fn get(&self, id: DownloadId) -> Option<DownloadInfo> {
         self.inner.state.lock().unwrap().items.get(&id).map(Item::info)
     }
 
     pub fn pause(&self, id: DownloadId) -> Result<()> {
         self.inner.with_item(id, |st, item| {
+            item.retry_at = None;
             match (&mut item.run, item.rec.status) {
                 (Some(run), _) => {
                     run.after_stop = Status::Paused;
@@ -267,6 +530,9 @@ impl Engine {
                 item.rec.status = Status::Queued;
                 item.rec.lane = Lane::Now;
                 item.rec.error = None;
+                item.rec.error_kind = None;
+                item.rec.auto_retries = 0;
+                item.retry_at = None;
                 st.dirty = true;
             }
         })?;
@@ -283,6 +549,7 @@ impl Engine {
             return Ok(());
         }
         item.rec.lane = Lane::Now;
+        item.retry_at = None;
         inner.start_item(&mut st, id);
         Ok(())
     }
@@ -301,6 +568,8 @@ impl Engine {
                 if item.run.is_none() && matches!(item.rec.status, Status::Paused | Status::Failed) {
                     item.rec.status = Status::Queued;
                     item.rec.error = None;
+                    item.rec.error_kind = None;
+                    item.retry_at = None;
                     st.dirty = true;
                 }
             });
@@ -308,7 +577,9 @@ impl Engine {
         self.inner.wake.notify_one();
     }
 
-    /// Removes a download from the list, optionally deleting its file.
+    /// Removes a download from the list. With `delete_file`, its file goes to
+    /// the Recycle Bin (never deleted for good). For a few seconds
+    /// [`Engine::undo_remove`] brings it back; the file is touched only after.
     pub fn remove(&self, id: DownloadId, delete_file: bool) -> Result<()> {
         let mut st = self.inner.state.lock().unwrap();
         let item = st.items.get_mut(&id).ok_or(Error::NotFound(id))?;
@@ -318,25 +589,89 @@ impl Engine {
             run.cancel.cancel();
             return Ok(());
         }
-        let item = st.items.remove(&id).unwrap();
-        st.order.retain(|x| *x != id);
-        st.dirty = true;
+        self.inner.take_out(&mut st, id, delete_file);
         drop(st);
-        delete_files(&item.rec, delete_file);
         self.inner.emit(Event::Removed(id));
         Ok(())
     }
 
+    /// Brings back a download removed in the last few seconds.
+    pub fn undo_remove(&self, id: DownloadId) -> Result<()> {
+        let mut st = self.inner.state.lock().unwrap();
+        let i = st.undo.iter().position(|r| r.rec.id == id).ok_or(Error::NotFound(id))?;
+        let r = st.undo.remove(i);
+        let mut rec = r.rec;
+        if matches!(rec.status, Status::Running | Status::Verifying) {
+            rec.status = Status::Paused;
+        }
+        let at = r.index.min(st.order.len());
+        st.order.insert(at, id);
+        let done = rec.status == Status::Completed;
+        st.items.insert(id, Item::new(rec));
+        st.dirty = true;
+        st.history_dirty |= done;
+        drop(st);
+        self.inner.emit(Event::Added(id));
+        Ok(())
+    }
+
     /// Gives a download a new address and keeps what is already downloaded
-    /// (for links that expired).
-    pub fn set_url(&self, id: DownloadId, url: &str) -> Result<()> {
-        let parsed = reqwest::Url::parse(url.trim()).map_err(|_| Error::InvalidUrl(url.into()))?;
+    /// (for links that expired). New cookies or referrer from the browser
+    /// replace the old ones when given.
+    pub fn set_link(
+        &self,
+        id: DownloadId,
+        url: &str,
+        referrer: Option<String>,
+        headers: Option<Vec<(String, String)>>,
+    ) -> Result<()> {
+        let parsed = parse_link(url)?;
         self.inner.with_item(id, |st, item| {
             if item.run.is_none() {
                 item.rec.url = parsed.to_string();
+                item.rec.final_url = None;
+                if let Some(r) = referrer.filter(|r| !r.is_empty()) {
+                    item.rec.referrer = Some(r);
+                }
+                if let Some(h) = headers {
+                    item.rec.headers = h;
+                }
                 st.dirty = true;
             }
         })
+    }
+
+    /// Same as [`Engine::set_link`] with the old cookies and referrer.
+    pub fn set_url(&self, id: DownloadId, url: &str) -> Result<()> {
+        self.set_link(id, url, None, None)
+    }
+
+    /// An unfinished download that a fresh link from the browser can
+    /// continue: same file name (and same size when both are known), and it
+    /// failed for want of a new link or is paused. The app asks this when the
+    /// browser hands over a file, before it adds a new download.
+    pub fn find_link_target(&self, file_name: &str, size: Option<u64>) -> Option<DownloadId> {
+        let name = filename::sanitize_file_name(file_name.trim()).to_lowercase();
+        let st = self.inner.state.lock().unwrap();
+        st.order.iter().filter_map(|id| st.items.get(id)).find_map(|i| {
+            let r = &i.rec;
+            let waiting = i.run.is_none()
+                && (r.status == Status::Paused
+                    || (r.status == Status::Failed && r.error_kind.is_some_and(|k| k.needs_new_link())));
+            let same_name = r.file_name.as_deref().map(str::to_lowercase).as_deref() == Some(name.as_str());
+            let same_size = match (size, r.total) {
+                (Some(a), Some(b)) => a == b,
+                _ => true,
+            };
+            (waiting && r.started && same_name && same_size).then_some(r.id)
+        })
+    }
+
+    /// Continues a download with a fresh link (new cookies and referrer
+    /// from the browser) and keeps what is already downloaded.
+    pub fn refresh_link(&self, id: DownloadId, req: AddRequest) -> Result<()> {
+        self.set_link(id, &req.url, req.referrer, Some(req.headers))?;
+        self.resume(id)
     }
 
     /// Speed limit of one download in bytes per second, 0 = none.
@@ -346,6 +681,14 @@ impl Engine {
             if let Some(run) = &item.run {
                 run.limiter.set_rate(bytes_per_sec);
             }
+            st.dirty = true;
+        })
+    }
+
+    /// Network route of one download (applies from its next start).
+    pub fn set_route(&self, id: DownloadId, route: Route) -> Result<()> {
+        self.inner.with_item(id, |st, item| {
+            item.rec.route = route;
             st.dirty = true;
         })
     }
@@ -376,16 +719,115 @@ impl Engine {
         Ok(())
     }
 
+    /// Renames a download. A finished file is renamed on disk; an unfinished
+    /// one keeps the new name for the end. Not while it runs.
+    pub fn rename(&self, id: DownloadId, new_name: &str) -> Result<()> {
+        let name = filename::sanitize_file_name(new_name.trim());
+        if name.is_empty() {
+            return Err(Error::File("the name is empty".into()));
+        }
+        self.relocate(id, None, Some(name))
+    }
+
+    /// Moves a download to another folder. A finished file is moved on disk
+    /// (also to another drive); an unfinished one moves its part file. Not
+    /// while it runs.
+    pub fn move_to_folder(&self, id: DownloadId, dir: impl Into<PathBuf>) -> Result<()> {
+        self.relocate(id, Some(dir.into()), None)
+    }
+
+    fn relocate(&self, id: DownloadId, dir: Option<PathBuf>, name: Option<String>) -> Result<()> {
+        let mut st = self.inner.state.lock().unwrap();
+        let item = st.items.get_mut(&id).ok_or(Error::NotFound(id))?;
+        if item.run.is_some() || item.rec.status == Status::Verifying {
+            return Err(Error::File("pause the download first".into()));
+        }
+        let rec = &mut item.rec;
+        let Some(old) = rec.path.clone() else {
+            // Not started yet: just remember the wishes.
+            if let Some(d) = dir {
+                rec.dir = Some(d);
+            }
+            if let Some(n) = name {
+                rec.file_name = Some(n);
+                rec.name_from_user = true;
+            }
+            st.dirty = true;
+            drop(st);
+            self.inner.emit(Event::Changed(id));
+            return Ok(());
+        };
+        let new_dir = dir.clone().unwrap_or_else(|| old.parent().unwrap_or(Path::new(".")).to_path_buf());
+        let new_name = name.clone().unwrap_or_else(|| old.file_name().unwrap_or_default().to_string_lossy().into());
+        let target = new_dir.join(&new_name);
+        if target == old {
+            return Ok(());
+        }
+        if target.exists() || part_path(&target).exists() {
+            return Err(Error::File(format!("{} already exists", target.display())));
+        }
+        std::fs::create_dir_all(&new_dir).map_err(|e| Error::File(format!("can't create {}: {e}", new_dir.display())))?;
+        let done = rec.status == Status::Completed;
+        let from = if done { old.clone() } else { rec.part_file().expect("has a path") };
+        let moved = Record { path: Some(target.clone()), ..rec.clone() };
+        let to = if done { target.clone() } else { moved.part_file().expect("has a path") };
+        if from.exists() {
+            move_file(&from, &to).map_err(|e| Error::File(format!("can't move the file: {e}")))?;
+        } else if done {
+            return Err(Error::File("the file is no longer there".into()));
+        }
+        rec.path = Some(target);
+        rec.file_name = Some(new_name);
+        if name.is_some() {
+            rec.name_from_user = true;
+        }
+        if dir.is_some() {
+            rec.dir = Some(new_dir);
+        }
+        item.file_missing = false;
+        st.dirty = true;
+        st.history_dirty |= done;
+        drop(st);
+        self.inner.log.write(format!("#{} moved or renamed", id.0));
+        self.inner.emit(Event::Changed(id));
+        Ok(())
+    }
+
+    /// Downloads with the same link, or a finished file with the same name.
+    /// For "Already downloaded on ... Open / Download again".
+    pub fn find_duplicates(&self, url: &str, file_name: Option<&str>) -> Vec<DownloadInfo> {
+        let key = link_key(url);
+        let name = file_name.map(|n| filename::sanitize_file_name(n.trim()).to_lowercase());
+        let st = self.inner.state.lock().unwrap();
+        st.order
+            .iter()
+            .filter_map(|id| st.items.get(id))
+            .filter(|i| {
+                let r = &i.rec;
+                link_key(&r.url) == key
+                    || r.final_url.as_deref().map(link_key).as_deref() == Some(key.as_str())
+                    || (name.is_some()
+                        && r.status == Status::Completed
+                        && r.file_name.as_deref().map(str::to_lowercase) == name)
+            })
+            .map(Item::info)
+            .collect()
+    }
+
+    /// Checks now whether finished files are still where they were saved.
+    /// (It also runs by itself every 30 s.)
+    pub fn check_files(&self) {
+        let inner = self.inner.clone();
+        tokio::task::spawn_blocking(move || inner.check_files());
+    }
+
     /// Asks the server about a link (name, size, resume support) without
     /// downloading it. For showing details before the user commits.
     pub async fn inspect(&self, req: &AddRequest) -> Result<crate::types::FileProbe> {
-        let url = reqwest::Url::parse(req.url.trim()).map_err(|_| Error::InvalidUrl(req.url.clone()))?;
-        if !matches!(url.scheme(), "http" | "https") {
-            return Err(Error::InvalidUrl(req.url.clone()));
-        }
+        let url = parse_link(&req.url)?;
         let (client, settings) = {
-            let st = self.inner.state.lock().unwrap();
-            (st.client.clone(), st.settings.clone())
+            let mut st = self.inner.state.lock().unwrap();
+            (st.client_for(&req.route), st.settings.clone())
         };
         let name = req.file_name.as_deref().map(str::trim).filter(|s| !s.is_empty());
         download::inspect(&client, &settings, url.as_str(), &req.headers, req.referrer.as_deref(), name)
@@ -395,7 +837,13 @@ impl Engine {
 
     /// Runs the Later list now.
     pub fn start_later(&self) {
-        self.inner.state.lock().unwrap().later_open = true;
+        let mut st = self.inner.state.lock().unwrap();
+        if !st.later_open {
+            st.later_counts = (0, 0);
+        }
+        st.later_open = true;
+        st.dirty = true;
+        drop(st);
         self.inner.wake.notify_one();
     }
 
@@ -422,6 +870,11 @@ impl Engine {
         Ok(())
     }
 
+    /// The engine's log file (for "send a report").
+    pub fn log_path(&self) -> PathBuf {
+        self.inner.store.path("engine.log")
+    }
+
     /// Stops everything, saving progress so it continues on the next start.
     pub async fn shutdown(&self) {
         let handles: Vec<JoinHandle<()>> = {
@@ -441,29 +894,77 @@ impl Engine {
             let _ = tokio::time::timeout(Duration::from_secs(10), h).await;
         }
         self.inner.shutdown.cancel();
+        let undo: Vec<Removed> = {
+            let mut st = self.inner.state.lock().unwrap();
+            st.awake = None;
+            std::mem::take(&mut st.undo)
+        };
+        for r in undo {
+            delete_files(&r.rec, r.delete_file);
+        }
         self.inner.persist(true);
+        self.inner.log.write("engine stopped");
+        // The folder is free for the next engine as soon as this one is done.
+        self.inner.lock.lock().unwrap().take();
     }
 }
 
-fn delete_files(rec: &Record, delete_file: bool) {
-    if let Some(p) = &rec.path {
-        let _ = std::fs::remove_file(part_path(p));
-        if delete_file && rec.status == Status::Completed {
-            let _ = std::fs::remove_file(p);
+fn parse_link(raw: &str) -> Result<reqwest::Url> {
+    let url = reqwest::Url::parse(raw.trim()).map_err(|_| Error::InvalidUrl(raw.into()))?;
+    if !matches!(url.scheme(), "http" | "https") || url.host_str().is_none() {
+        return Err(Error::InvalidUrl(raw.into()));
+    }
+    Ok(url)
+}
+
+/// A link without its fragment, for comparing.
+fn link_key(u: &str) -> String {
+    match reqwest::Url::parse(u.trim()) {
+        Ok(mut p) => {
+            p.set_fragment(None);
+            p.to_string()
         }
+        Err(_) => u.trim().to_string(),
+    }
+}
+
+/// Deletes the part file, and with `delete_file` moves a finished file to
+/// the Recycle Bin.
+fn delete_files(rec: &Record, delete_file: bool) {
+    if let Some(p) = rec.part_file() {
+        let _ = std::fs::remove_file(p);
+    }
+    if delete_file
+        && rec.status == Status::Completed
+        && let Some(p) = rec.path.as_deref().filter(|p| p.exists())
+    {
+        let _ = sys::recycle(p);
     }
 }
 
 impl Item {
     fn new(rec: Record) -> Item {
-        Item { last_bytes: rec.downloaded, rec, run: None, speed: 0.0, last_at: Instant::now() }
+        Item {
+            last_bytes: rec.downloaded,
+            rec,
+            run: None,
+            speed: 0.0,
+            last_at: Instant::now(),
+            retry_at: None,
+            retry_of: 0,
+            net_check_at: Instant::now(),
+            net_checking: false,
+            file_missing: false,
+        }
     }
 
     fn downloaded(&self) -> u64 {
-        match &self.run {
+        let d = match &self.run {
             Some(r) => r.live.downloaded.load(Ordering::Relaxed),
             None => self.rec.downloaded,
-        }
+        };
+        // An endgame race counts the same bytes twice for a moment.
+        self.rec.total.map_or(d, |t| d.min(t))
     }
 
     fn info(&self) -> DownloadInfo {
@@ -482,6 +983,18 @@ impl Item {
             Some(t) if speed > 1.0 => Some(((t.saturating_sub(downloaded)) as f64 / speed).ceil() as u64),
             _ => None,
         };
+        let retry = match (&self.run, self.retry_at) {
+            // A connection waiting to retry matters only while nothing flows.
+            (Some(run), _) if self.speed < 1024.0 => run.live.retry_info(),
+            (Some(_), _) => None,
+            (None, Some(at)) => Some(RetryInfo {
+                attempt: r.auto_retries + 1,
+                of: self.retry_of,
+                in_secs: at.saturating_duration_since(Instant::now()).as_secs_f64().ceil() as u64,
+                whole: true,
+            }),
+            _ => None,
+        };
         DownloadInfo {
             id: r.id,
             url: r.url.clone(),
@@ -498,11 +1011,38 @@ impl Item {
             resumable: r.resumable || !r.started,
             segments,
             error: r.error.clone(),
+            error_kind: r.error_kind,
+            retry,
+            file_missing: self.file_missing,
+            route: r.route.clone(),
+            source: r.source.clone(),
+            referrer: r.referrer.clone(),
             checksum: r.checksum.clone(),
             checksum_ok: r.checksum_ok,
             speed_limit: r.speed_limit,
             added_at: r.added_at,
             completed_at: r.completed_at,
+        }
+    }
+}
+
+impl State {
+    fn client_for(&mut self, route: &Route) -> Client {
+        let proxy = match route {
+            Route::Default => return self.client.clone(),
+            Route::Direct => crate::ProxyConfig::None,
+            Route::Proxy { proxy } => proxy.clone(),
+        };
+        let key = serde_json::to_string(route).unwrap_or_default();
+        if let Some(c) = self.route_clients.get(&key) {
+            return c.clone();
+        }
+        match http::build_client(&Settings { proxy, ..(*self.settings).clone() }) {
+            Ok(c) => {
+                self.route_clients.insert(key, c.clone());
+                c
+            }
+            Err(_) => self.client.clone(),
         }
     }
 }
@@ -516,13 +1056,27 @@ impl Inner {
         let mut st = self.state.lock().unwrap();
         let mut item = st.items.remove(&id).ok_or(Error::NotFound(id))?;
         f(&mut st, &mut item);
+        let done = item.rec.status == Status::Completed;
         st.items.insert(id, item);
+        st.history_dirty |= done && st.dirty;
         drop(st);
         self.emit(Event::Changed(id));
         Ok(())
     }
 
+    /// Takes a stopped download out of the list and keeps it for Undo.
+    fn take_out(&self, st: &mut State, id: DownloadId, delete_file: bool) {
+        let Some(item) = st.items.remove(&id) else { return };
+        let index = st.order.iter().position(|x| *x == id).unwrap_or(st.order.len());
+        st.order.retain(|x| *x != id);
+        st.dirty = true;
+        st.history_dirty |= item.rec.status == Status::Completed;
+        self.log.write(format!("#{} removed{}", id.0, if delete_file { " with its file" } else { "" }));
+        st.undo.push(Removed { at: Instant::now(), rec: item.rec, index, delete_file });
+    }
+
     fn close_later(self: &Arc<Self>, st: &mut State) {
+        let was_open = st.later_open;
         st.later_open = false;
         for item in st.items.values_mut() {
             if item.rec.lane == Lane::Later
@@ -532,15 +1086,47 @@ impl Inner {
                 }
         }
         st.dirty = true;
+        if was_open && std::mem::take(&mut st.later_had_work) {
+            // Stopped (by hand or the window ended): report, no end action.
+            let (finished, failed) = std::mem::take(&mut st.later_counts);
+            self.emit(Event::LaterFinished { finished, failed, action: LaterEndAction::Nothing });
+        }
     }
 
     fn start_item(self: &Arc<Self>, st: &mut State, id: DownloadId) {
-        let client = st.client.clone();
+        let (client, alt_client, host) = {
+            let Some(item) = st.items.get(&id) else { return };
+            let route = item.rec.route.clone();
+            let host = reqwest::Url::parse(&item.rec.url)
+                .ok()
+                .and_then(|u| u.host_str().map(str::to_ascii_lowercase))
+                .unwrap_or_default();
+            // Smart route: with a proxy set, try a site directly first;
+            // a site known to be filtered goes straight to the proxy.
+            let proxy_set = match &st.settings.proxy {
+                crate::ProxyConfig::None => false,
+                crate::ProxyConfig::System => sys::system_proxy_on(),
+                _ => true,
+            };
+            if route == Route::Default && st.settings.smart_route && proxy_set {
+                let needs_proxy = self.routes.lock().unwrap().get(&host).copied();
+                if needs_proxy == Some(true) {
+                    (st.client.clone(), None, host)
+                } else {
+                    (st.client_for(&Route::Direct), Some(st.client.clone()), host)
+                }
+            } else {
+                (st.client_for(&route), None, host)
+            }
+        };
         let settings = st.settings.clone();
+        let staging_dir = Some(self.store.path("parts"));
         let Some(item) = st.items.get_mut(&id) else { return };
         item.rec.status = Status::Running;
         item.rec.error = None;
+        item.rec.error_kind = None;
         item.rec.checksum_ok = None;
+        item.retry_at = None;
         let cancel = CancellationToken::new();
         let live = Arc::new(Live::default());
         live.downloaded.store(item.rec.downloaded, Ordering::Relaxed);
@@ -554,10 +1140,14 @@ impl Inner {
             cancel: cancel.clone(),
             live: live.clone(),
             sink: self.clone(),
+            staging_dir,
+            alt_client,
+            host,
         };
         item.speed = 0.0;
         item.last_bytes = item.rec.downloaded;
         item.last_at = Instant::now();
+        self.log.write(format!("#{} started", id.0));
         let inner = self.clone();
         let handle = tokio::spawn(async move {
             let outcome = download::run(job).await;
@@ -570,51 +1160,83 @@ impl Inner {
 
     fn finish(self: &Arc<Self>, id: DownloadId, outcome: Outcome) {
         let mut st = self.state.lock().unwrap();
+        let later_open = st.later_open;
+        let settings = st.settings.clone();
         let Some(item) = st.items.get_mut(&id) else { return };
         let Some(run) = item.run.take() else { return };
         item.speed = 0.0;
         if let Some(delete_file) = run.remove {
-            let item = st.items.remove(&id).unwrap();
-            st.order.retain(|x| *x != id);
-            st.dirty = true;
+            self.take_out(&mut st, id, delete_file);
             drop(st);
-            delete_files(&item.rec, delete_file);
             self.emit(Event::Removed(id));
             self.wake.notify_one();
             return;
         }
+        let in_later = item.rec.lane == Lane::Later && later_open;
+        let mut count = (0, 0);
         let event = match outcome {
             Outcome::Completed if item.rec.checksum.is_some() => {
+                item.rec.headers.clear();
+                item.rec.auto_retries = 0;
+                self.log.write(format!("#{} downloaded, checking", id.0));
                 self.clone().verify_item(&mut st, id);
                 None
             }
             Outcome::Completed => {
                 item.rec.status = Status::Completed;
                 item.rec.completed_at = Some(now_ts());
+                // Login cookies are not kept once they are no longer needed.
+                item.rec.headers.clear();
+                item.rec.auto_retries = 0;
+                count.0 = 1;
+                self.log.write(format!("#{} finished", id.0));
                 Some(Event::Completed(id))
             }
             Outcome::Stopped => {
                 item.rec.status = run.after_stop;
                 Some(Event::Changed(id))
             }
-            Outcome::Failed(e) => {
+            Outcome::Failed(f) => {
                 if run.cancel.is_cancelled() {
                     // Stopped by the user while failing: honor the stop.
                     item.rec.status = run.after_stop;
                     Some(Event::Changed(id))
                 } else {
-                    item.rec.status = Status::Failed;
-                    item.rec.error = Some(e.clone());
-                    Some(Event::Failed(id, e))
+                    self.fail_item(item, &settings, f, &mut count)
                 }
             }
         };
+        if in_later {
+            st.later_counts.0 += count.0;
+            st.later_counts.1 += count.1;
+        }
         st.dirty = true;
+        st.history_dirty = true;
         drop(st);
         if let Some(e) = event {
             self.emit(e);
         }
         self.wake.notify_one();
+    }
+
+    /// Marks a failure; schedules an automatic retry when the error may pass.
+    fn fail_item(&self, item: &mut Item, settings: &Settings, f: Failure, count: &mut (usize, usize)) -> Option<Event> {
+        let id = item.rec.id;
+        item.rec.status = Status::Failed;
+        item.rec.error = Some(f.msg.clone());
+        item.rec.error_kind = Some(f.kind);
+        let max = settings.auto_retry_max;
+        if settings.auto_retry && f.kind.retryable() && (max == 0 || item.rec.auto_retries < max) {
+            let wait = auto_retry_wait(item.rec.auto_retries, settings.retry_delay_ms);
+            item.retry_at = Some(Instant::now() + wait);
+            item.retry_of = max;
+            self.log.write(format!("#{} failed ({}), retry {} in {} s", id.0, f.msg, item.rec.auto_retries + 1, wait.as_secs()));
+            Some(Event::Changed(id))
+        } else {
+            count.1 = 1;
+            self.log.write(format!("#{} failed: {}", id.0, f.msg));
+            Some(Event::Failed(id, f.msg))
+        }
     }
 
     fn verify_item(self: Arc<Self>, st: &mut State, id: DownloadId) {
@@ -626,43 +1248,55 @@ impl Inner {
             let kind = ck.kind;
             let res = tokio::task::spawn_blocking(move || compute_file_checksum(&path, kind)).await;
             let mut st = self.state.lock().unwrap();
+            let later_open = st.later_open;
             let Some(item) = st.items.get_mut(&id) else { return };
+            let in_later = item.rec.lane == Lane::Later && later_open;
             item.rec.status = Status::Completed;
             item.rec.completed_at.get_or_insert_with(now_ts);
             let event = match res {
                 Ok(Ok(hex)) if hex == ck.hex => {
                     item.rec.checksum_ok = Some(true);
                     item.rec.error = None;
+                    item.rec.error_kind = None;
                     Event::Completed(id)
                 }
                 Ok(Ok(_)) => {
                     item.rec.checksum_ok = Some(false);
                     let msg = format!("{} checksum does not match: the file may be damaged", ck.kind.name());
                     item.rec.error = Some(msg.clone());
+                    item.rec.error_kind = Some(ErrorKind::Checksum);
                     Event::Failed(id, msg)
                 }
                 Ok(Err(e)) => {
                     item.rec.error = Some(format!("can't read the file to check it: {e}"));
+                    item.rec.error_kind = Some(ErrorKind::Disk);
                     Event::Changed(id)
                 }
                 Err(e) => {
                     item.rec.error = Some(e.to_string());
+                    item.rec.error_kind = Some(ErrorKind::Other);
                     Event::Changed(id)
                 }
             };
+            self.log.write(format!("#{} checked: {}", id.0, if item.rec.checksum_ok == Some(true) { "ok" } else { "not ok" }));
+            if in_later {
+                st.later_counts.0 += 1;
+            }
             st.dirty = true;
+            st.history_dirty = true;
             drop(st);
             self.emit(event);
         });
     }
 
-    /// One round of housekeeping: speeds, schedule, queue, saving.
+    /// One round of housekeeping: speeds, retries, schedule, queue, power.
     fn step(self: &Arc<Self>, tick: bool) {
         let mut st = self.state.lock().unwrap();
         if st.closing {
             return;
         }
         let mut any_running = false;
+        let mut later_done = None;
         if tick {
             let now = Instant::now();
             for item in st.items.values_mut() {
@@ -678,25 +1312,135 @@ impl Inner {
                 }
             }
 
+            // Automatic retries that are due.
+            let mut retried = false;
+            for item in st.items.values_mut() {
+                if item.run.is_none()
+                    && item.rec.status == Status::Failed
+                    && item.retry_at.is_some_and(|t| t <= now)
+                {
+                    item.retry_at = None;
+                    item.rec.auto_retries += 1;
+                    item.rec.status = Status::Queued;
+                    retried = true;
+                }
+            }
+            st.dirty |= retried;
+
+            // Never give up: a download waiting after a network error checks
+            // every few seconds whether the network is back (also after an
+            // IP change) and then continues at once.
+            let mut checks = vec![];
+            for item in st.items.values_mut() {
+                if item.run.is_none()
+                    && item.retry_at.is_some()
+                    && item.rec.error_kind == Some(ErrorKind::Network)
+                    && !item.net_checking
+                    && item.net_check_at.elapsed() >= NET_CHECK_EVERY
+                {
+                    item.net_checking = true;
+                    item.net_check_at = now;
+                    checks.push((item.rec.id, item.rec.url.clone(), item.rec.route.clone()));
+                }
+            }
+            for (id, url, route) in checks {
+                let client = st.client_for(&route);
+                let inner = self.clone();
+                tokio::spawn(async move {
+                    let req = client.get(&url).header(reqwest::header::RANGE, "bytes=0-0");
+                    let back = matches!(tokio::time::timeout(Duration::from_secs(6), req.send()).await, Ok(Ok(_)));
+                    let mut st = inner.state.lock().unwrap();
+                    if let Some(i) = st.items.get_mut(&id) {
+                        i.net_checking = false;
+                        if back && i.retry_at.is_some() {
+                            i.retry_at = Some(Instant::now());
+                        }
+                    }
+                    drop(st);
+                    if back {
+                        inner.wake.notify_one();
+                    }
+                });
+            }
+
+            // The Later schedule.
             let local = chrono::Local::now().naive_local();
             let schedule = st.settings.schedule.clone();
-            let (inside, change) = schedule.transition(st.sched_in_window, local);
-            st.sched_in_window = inside;
-            match change {
-                Some(true) => st.later_open = true,
-                Some(false) => self.close_later(&mut st),
-                None => {}
+            if schedule.stop_minute.is_none() {
+                if schedule.due_today(local, st.later_last_run, CATCH_UP_MINUTES) {
+                    st.later_last_run = Some(local.date());
+                    if !st.later_open {
+                        st.later_counts = (0, 0);
+                    }
+                    st.later_open = true;
+                    st.dirty = true;
+                }
+                st.sched_in_window = false;
+            } else {
+                let (inside, change) = schedule.transition(st.sched_in_window, local);
+                st.sched_in_window = inside;
+                match change {
+                    Some(true) => {
+                        if !st.later_open {
+                            st.later_counts = (0, 0);
+                        }
+                        st.later_open = true;
+                        st.dirty = true;
+                    }
+                    Some(false) => self.close_later(&mut st),
+                    None => {}
+                }
+            }
+
+            // Live system proxy: rebuild the clients when Windows' changes.
+            if st.proxy_checked.elapsed() >= PROXY_CHECK_EVERY {
+                st.proxy_checked = now;
+                if st.settings.proxy == crate::ProxyConfig::System {
+                    let fp = sys::proxy_fingerprint();
+                    if fp != st.proxy_fp {
+                        st.proxy_fp = fp;
+                        if let Ok(c) = http::build_client(&st.settings) {
+                            st.client = c;
+                            st.route_clients.clear();
+                            self.log.write("system proxy changed; new connections use it");
+                        }
+                    }
+                }
+            }
+
+            // Removals past their Undo time: now the files go.
+            let due: Vec<Removed> = {
+                let (keep, go): (Vec<_>, Vec<_>) = std::mem::take(&mut st.undo).into_iter().partition(|r| r.at.elapsed() < UNDO_TIME);
+                st.undo = keep;
+                go
+            };
+            if !due.is_empty() {
+                tokio::task::spawn_blocking(move || {
+                    for r in due {
+                        delete_files(&r.rec, r.delete_file);
+                    }
+                });
             }
         }
 
-        // The Later list closes itself once it has nothing left.
+        // The Later list ran out: tell the app (its end action is due).
+        // It closes itself, unless its window is still open (a download
+        // added at night then still runs).
         if st.later_open {
             let has_later = st.items.values().any(|i| {
-                i.rec.lane == Lane::Later && (i.run.is_some() || i.rec.status == Status::Queued)
+                i.rec.lane == Lane::Later
+                    && (i.run.is_some() || i.rec.status == Status::Queued || i.retry_at.is_some())
             });
             if !has_later {
-                st.later_open = false;
-                st.dirty = true;
+                if st.later_had_work {
+                    st.later_had_work = false;
+                    let (finished, failed) = std::mem::take(&mut st.later_counts);
+                    later_done = Some(Event::LaterFinished { finished, failed, action: st.settings.later_end_action });
+                }
+                if !st.sched_in_window {
+                    st.later_open = false;
+                    st.dirty = true;
+                }
             }
         }
 
@@ -715,35 +1459,115 @@ impl Inner {
             })
             .collect();
         for id in candidates.into_iter().take(max.saturating_sub(running)) {
+            if st.items.get(&id).is_some_and(|i| i.rec.lane == Lane::Later) {
+                st.later_had_work = true;
+            }
             self.start_item(&mut st, id);
+        }
+
+        // Keep the PC awake while something downloads.
+        let busy = st.items.values().any(|i| i.run.is_some());
+        if busy && st.settings.keep_awake {
+            if st.awake.is_none() {
+                st.awake = sys::KeepAwake::new();
+            }
+        } else {
+            st.awake = None;
+        }
+        let check_files = tick && st.files_checked.elapsed() >= FILE_CHECK_EVERY;
+        if check_files {
+            st.files_checked = Instant::now();
         }
         drop(st);
         if any_running {
             self.emit(Event::Progress);
         }
-    }
-
-    fn snapshot(&self) -> Option<SavedDownloads> {
-        let mut st = self.state.lock().unwrap();
-        if !st.dirty {
-            return None;
+        if let Some(e) = later_done {
+            self.log.write("Later list finished");
+            self.emit(e);
         }
-        st.dirty = false;
-        Some(SavedDownloads {
-            next_id: st.next_id,
-            later_open: st.later_open,
-            downloads: st.order.iter().filter_map(|id| st.items.get(id)).map(|i| i.rec.clone()).collect(),
-        })
+        if check_files {
+            let inner = self.clone();
+            tokio::task::spawn_blocking(move || inner.check_files());
+        }
     }
 
-    /// Writes the download list if it changed (or always, with `force`).
+    /// Notes finished downloads whose file was moved or deleted outside RDM.
+    fn check_files(&self) {
+        let paths: Vec<(DownloadId, PathBuf)> = {
+            let st = self.state.lock().unwrap();
+            st.items
+                .values()
+                .filter(|i| i.rec.status == Status::Completed)
+                .filter_map(|i| Some((i.rec.id, i.rec.path.clone()?)))
+                .collect()
+        };
+        let missing: Vec<(DownloadId, bool)> = paths.into_iter().map(|(id, p)| (id, !p.exists())).collect();
+        let mut changed = false;
+        let mut st = self.state.lock().unwrap();
+        for (id, gone) in missing {
+            if let Some(i) = st.items.get_mut(&id)
+                && i.file_missing != gone
+            {
+                i.file_missing = gone;
+                changed = true;
+            }
+        }
+        drop(st);
+        if changed {
+            self.emit(Event::FilesChecked);
+        }
+    }
+
+    /// Writes the lists that changed (or both, with `force`).
     fn persist(&self, force: bool) {
         let _one_at_a_time = self.save_lock.lock().unwrap();
-        if force {
-            self.state.lock().unwrap().dirty = true;
+        let (active, history) = {
+            let mut st = self.state.lock().unwrap();
+            if force {
+                st.dirty = true;
+                st.history_dirty = true;
+            }
+            let active = st.dirty.then(|| SavedActive {
+                version: FORMAT_VERSION,
+                next_id: st.next_id,
+                later_open: st.later_open,
+                later_last_run: st.later_last_run,
+                order: st.order.clone(),
+                downloads: st
+                    .order
+                    .iter()
+                    .filter_map(|id| st.items.get(id))
+                    .filter(|i| i.rec.status != Status::Completed)
+                    .map(|i| i.rec.clone())
+                    .collect(),
+            });
+            let history = st.history_dirty.then(|| SavedHistory {
+                version: FORMAT_VERSION,
+                downloads: st
+                    .order
+                    .iter()
+                    .filter_map(|id| st.items.get(id))
+                    .filter(|i| i.rec.status == Status::Completed)
+                    .map(|i| i.rec.clone())
+                    .collect(),
+            });
+            st.dirty = false;
+            st.history_dirty = false;
+            (active, history)
+        };
+        // History first: a finished download must never vanish from both.
+        if let Some(h) = history
+            && let Err(e) = self.store.save(HISTORY_FILE, &h)
+        {
+            self.log.write(format!("can't save {HISTORY_FILE}: {e}"));
+            self.state.lock().unwrap().history_dirty = true;
         }
-        if let Some(s) = self.snapshot() {
-            let _ = self.store.save(DOWNLOADS_FILE, &s);
+        if let Some(a) = active
+            && let Err(e) = self.store.save(ACTIVE_FILE, &a)
+        {
+            self.log.write(format!("can't save {ACTIVE_FILE}: {e}"));
+            self.state.lock().unwrap().dirty = true;
         }
     }
 }
@@ -758,6 +1582,32 @@ impl Sink for Inner {
         drop(st);
         if notify {
             self.emit(Event::Changed(rec.id));
+        }
+    }
+
+    fn log(&self, line: String) {
+        self.log.write(line);
+    }
+
+    fn learned_route(&self, host: &str, proxy: bool) {
+        if host.is_empty() {
+            return;
+        }
+        let mut r = self.routes.lock().unwrap();
+        // A site learned as filtered stays on the proxy; a direct success
+        // only fills an unknown site.
+        let changed = match r.get(host) {
+            Some(&p) => !p && proxy,
+            None => true,
+        };
+        if changed {
+            r.insert(host.to_string(), proxy);
+            let snapshot = r.clone();
+            drop(r);
+            let _ = self.store.save(HOSTS_FILE, &snapshot);
+            if proxy {
+                self.log.write(format!("{host} is filtered: it uses the proxy from now on"));
+            }
         }
     }
 

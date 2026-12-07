@@ -3602,7 +3602,21 @@ dependencies = [
 name = "rdm-cli"
 version = "0.1.0"
 dependencies = [
+ "rdm-control",
  "rdm-core",
+ "rdm-ipc",
+ "serde_json",
+ "tokio",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "rdm-control"
+version = "0.1.0"
+dependencies = [
+ "rdm-core",
+ "rdm-ipc",
+ "serde_json",
  "tokio",
 ]
 
@@ -3630,6 +3644,7 @@ version = "0.1.0"
 dependencies = [
  "rdm-ipc",
  "serde_json",
+ "tokio",
 ]
 
 [[package]]
@@ -3638,6 +3653,7 @@ version = "0.1.0"
 dependencies = [
  "serde",
  "serde_json",
+ "tokio",
 ]
 
 [[package]]

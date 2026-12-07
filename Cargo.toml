@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/rdm-core", "crates/rdm-cli", "crates/rdm-ipc", "crates/rdm-host", "crates/rdm-app"]
+members = ["crates/rdm-core", "crates/rdm-cli", "crates/rdm-control", "crates/rdm-ipc", "crates/rdm-host", "crates/rdm-app"]
 
 [workspace.package]
 version = "0.1.0"
@@ -14,3 +14,8 @@ lto = true
 codegen-units = 1
 panic = "abort"
 strip = true
+
+# The engine moves data and parses headers on every chunk: optimise it for
+# speed; the rest of the app stays small.
+[profile.release.package.rdm-core]
+opt-level = 3

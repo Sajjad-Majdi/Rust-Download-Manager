@@ -80,11 +80,30 @@ Function un.onInit
 FunctionEnd
 
 ; Ask a running RDM to save its downloads and close, so files can be replaced.
+; Give it up to 3 s to finish saving; force it only if it still runs then.
+; A running exe can't be opened for writing, which tells us it still runs.
 !macro StopRdm
-  IfFileExists "$INSTDIR\${EXE}" 0 +2
+  ${If} ${FileExists} "$INSTDIR\${EXE}"
     ExecWait '"$INSTDIR\${EXE}" --quit'
-  nsExec::Exec 'taskkill /IM ${EXE} /F'
-  Pop $0
+    StrCpy $R9 0
+    ${Do}
+      ClearErrors
+      FileOpen $R8 "$INSTDIR\${EXE}" a
+      ${IfNot} ${Errors}
+        FileClose $R8
+        ${Break}
+      ${EndIf}
+      ${If} $R9 >= 30
+        nsExec::Exec 'taskkill /IM ${EXE} /F'
+        Pop $0
+        Sleep 300
+        ${Break}
+      ${EndIf}
+      Sleep 100
+      IntOp $R9 $R9 + 1
+    ${Loop}
+  ${EndIf}
+  ; The browser bridge holds no data; the browser starts it again when needed.
   nsExec::Exec 'taskkill /IM rdm-host.exe /F'
   Pop $0
 !macroend
@@ -96,6 +115,25 @@ Section "RDM" Main
 
   File "/oname=${EXE}" "${BIN}\rdm-app.exe"
   File "${BIN}\rdm-host.exe"
+  ; The command line for people and agents, in its own folder because
+  ; "rdm.exe" and "RDM.exe" are the same name on Windows. Put on the
+  ; user's PATH so `rdm` works in any terminal.
+  SetOutPath "$INSTDIR\cli"
+  File "${BIN}\rdm.exe"
+  SetOutPath "$INSTDIR"
+  ReadRegStr $1 HKCU "Environment" "Path"
+  ${If} $1 == ""
+    WriteRegExpandStr HKCU "Environment" "Path" "$INSTDIR\cli"
+  ${Else}
+    Push $1
+    Push "$INSTDIR\cli"
+    Call StrContains
+    Pop $2
+    ${If} $2 == ""
+      WriteRegExpandStr HKCU "Environment" "Path" "$1;$INSTDIR\cli"
+    ${EndIf}
+  ${EndIf}
+  SendMessage ${HWND_BROADCAST} ${WM_SETTINGCHANGE} 0 "STR:Environment" /TIMEOUT=500
   File "NOTICE.txt"
   File "/oname=OFL.txt" "..\crates\rdm-app\ui\fonts\OFL.txt"
 
@@ -125,14 +163,52 @@ Section "RDM" Main
   WriteRegDWORD HKCU "${UNINST_KEY}" "EstimatedSize" $0
 SectionEnd
 
+; Push haystack, push needle, Call StrContains, Pop result ("" = not found).
+Function StrContains
+  Exch $R1 ; needle
+  Exch
+  Exch $R2 ; haystack
+  Push $R3
+  Push $R4
+  Push $R5
+  StrLen $R3 $R1
+  StrCpy $R4 0
+  sc_loop:
+    StrCpy $R5 $R2 $R3 $R4
+    StrCmp $R5 $R1 sc_found
+    StrCmp $R5 "" sc_notfound
+    IntOp $R4 $R4 + 1
+    Goto sc_loop
+  sc_found:
+    Goto sc_done
+  sc_notfound:
+    StrCpy $R1 ""
+  sc_done:
+  Pop $R5
+  Pop $R4
+  Pop $R3
+  Pop $R2
+  Exch $R1
+FunctionEnd
+
 Section "Uninstall"
   !insertmacro StopRdm
   ExecWait '"$INSTDIR\${EXE}" --unregister'
+  ; Remove here too what --unregister should remove, in case the app is
+  ; damaged or older: start with Windows and the browser bridge.
+  DeleteRegValue HKCU "Software\Microsoft\Windows\CurrentVersion\Run" "RDM"
+  DeleteRegKey HKCU "Software\Google\Chrome\NativeMessagingHosts\org.rdm.host"
+  DeleteRegKey HKCU "Software\Microsoft\Edge\NativeMessagingHosts\org.rdm.host"
+  DeleteRegKey HKCU "Software\Chromium\NativeMessagingHosts\org.rdm.host"
+  DeleteRegKey HKCU "Software\BraveSoftware\Brave-Browser\NativeMessagingHosts\org.rdm.host"
+  DeleteRegKey HKCU "Software\Mozilla\NativeMessagingHosts\org.rdm.host"
 
   Delete "$SMPROGRAMS\RDM.lnk"
   Delete "$DESKTOP\RDM.lnk"
   Delete "$INSTDIR\${EXE}"
   Delete "$INSTDIR\rdm-host.exe"
+  Delete "$INSTDIR\cli\rdm.exe"
+  RMDir "$INSTDIR\cli"
   Delete "$INSTDIR\NOTICE.txt"
   Delete "$INSTDIR\OFL.txt"
   Delete "$INSTDIR\Uninstall.exe"

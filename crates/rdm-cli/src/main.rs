@@ -1,228 +1,420 @@
-//! `rdm`: drive the RDM engine from a terminal.
+//! `rdm`: RDM from a terminal, for people, scripts and AI agents.
 //!
-//!     rdm get <url> [-o DIR] [-n NAME] [-c CONNECTIONS] [-l LIMIT] [-k CHECKSUM] [-p PROXY]
-//!     rdm list
-//!     rdm resume <id>
-//!
-//! Ctrl+C pauses and saves; `rdm resume <id>` continues later.
+//! The command line never runs its own engine: it talks to the one engine in
+//! the RDM app over the local pipe, so everything it adds shows in the app.
+//! When the app is not running it is started hidden in the tray (or, when
+//! the app is not installed, a windowless `rdm daemon`).
 
-use std::io::Write;
-use std::path::PathBuf;
-use std::time::Duration;
+use std::io::IsTerminal;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
-use rdm_core::{AddRequest, DownloadId, DownloadInfo, Engine, ProxyConfig, Status, default_data_dir};
+use rdm_ipc::{Action, AddOptions, Item, ListFilter, Reply, Request, reason};
+use serde_json::{Value, json};
 
 const USAGE: &str = "\
-rdm - Rust Download Manager (command line)
+rdm - Rust Download Manager (command line). Talks to the RDM app; starts it
+hidden when needed. Add --json to any command for one JSON reply on stdout.
 
-usage:
-  rdm get <url> [options]   download a file
-  rdm list                  show saved downloads
-  rdm resume <id>           continue a paused download
+  rdm add <url>... [options]      download links (prints the new ids)
+      -o, --dir DIR                 save into DIR
+      -n, --name NAME               save as NAME (one link)
+      -c, --connections N           at most N connections
+      -l, --limit SPEED             speed limit, e.g. 500K or 2M (bytes/s)
+      -k, --checksum SUM            check the file, e.g. sha256:9f86d0...
+      -H, --header 'Name: value'    request header (cookie, authorization, ...)
+      -r, --referrer URL            page the link came from
+          --later | --paused        put on the Later list / add paused
+          --by NAME                 who adds it (an agent name); shown in RDM
+          --wait [--timeout SECS]   wait until done or failed
+  rdm probe <url>                 name, size and resume support, no download
+  rdm list [--state S]... [--search TEXT] [--by NAME]
+                                  states: queued later downloading retrying
+                                  paused verifying done failed
+  rdm info <id>                   one download
+  rdm pause|resume|start|retry|later <id>...
+  rdm remove <id>... [--delete-file]   the file goes to the Recycle Bin
+  rdm set-url <id> <url>          new link for an expired one (keeps the data)
+  rdm limit <SPEED|0> [--id ID]   speed limit for all (or one) downloads
+  rdm schedule [--set JSON]       read or change the Later schedule
+  rdm settings [--set JSON]       read or change settings (only the given keys)
+  rdm wait [<id>...] [--timeout SECS]  block until done or failed
+  rdm watch [<id>...]             one JSON event per line until Ctrl+C
+  rdm ping | rdm quit
 
-options for get:
-  -o, --dir DIR             save into DIR
-  -n, --name NAME           save as NAME
-  -c, --connections N       connections (default 8)
-  -l, --limit SPEED         speed limit, e.g. 500K or 2M (bytes/s)
-  -k, --checksum SUM        check the file, e.g. sha256:9f86d0...
-  -p, --proxy URL           http://.., socks5://.., none or system
+exit codes: 0 ok, 1 a download failed or an error, 2 bad command line,
+3 no such download, 4 timed out, 5 RDM unreachable, 6 refused (declined or
+invalid request)
+env: RDM_PIPE (pipe name), RDM_DATA (data folder for `rdm daemon`)";
 
-env: RDM_DATA sets the data folder";
+const EXIT_FAILED: i32 = 1;
+const EXIT_USAGE: i32 = 2;
+const EXIT_NOT_FOUND: i32 = 3;
+const EXIT_TIMEOUT: i32 = 4;
+const EXIT_UNREACHABLE: i32 = 5;
+const EXIT_REFUSED: i32 = 6;
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
-    let code = rt.block_on(run(args));
+    let code = if args.first().map(String::as_str) == Some("daemon") { daemon() } else { run(args) };
     std::process::exit(code);
 }
 
-async fn run(args: Vec<String>) -> i32 {
-    let Some(cmd) = args.first().map(String::as_str) else {
+struct Out {
+    json: bool,
+}
+
+impl Out {
+    /// Prints a reply and returns its exit code.
+    fn reply(&self, r: &Reply, human: impl FnOnce(&Reply)) -> i32 {
+        let code = exit_code(r);
+        if self.json {
+            println!("{}", serde_json::to_string(r).unwrap_or_default());
+        } else if code == 0 {
+            human(r);
+        } else {
+            eprintln!("rdm: {}", r.error.clone().or_else(|| r.reason.clone()).unwrap_or_else(|| "failed".into()));
+        }
+        code
+    }
+
+    fn fail(&self, code: i32, reason: &str, msg: &str) -> i32 {
+        if self.json {
+            println!("{}", serde_json::to_string(&Reply::failed(reason, msg)).unwrap_or_default());
+        } else {
+            eprintln!("rdm: {msg}");
+        }
+        code
+    }
+}
+
+fn exit_code(r: &Reply) -> i32 {
+    if r.ok {
+        return 0;
+    }
+    match r.reason.as_deref() {
+        Some(reason::NOT_FOUND) => EXIT_NOT_FOUND,
+        Some(reason::TIMEOUT) => EXIT_TIMEOUT,
+        Some(reason::NOT_RUNNING) | Some(reason::CLOSING) => EXIT_UNREACHABLE,
+        Some(reason::INVALID) | Some(reason::PROTOCOL) | Some(reason::USER) | Some(reason::UNSUPPORTED)
+        | Some(reason::DISABLED) | Some(reason::BUSY) => EXIT_REFUSED,
+        _ => EXIT_FAILED,
+    }
+}
+
+fn run(args: Vec<String>) -> i32 {
+    let json = args.iter().any(|a| a == "--json");
+    let out = Out { json };
+    let mut args: Vec<String> = args.into_iter().filter(|a| a != "--json").collect();
+    if args.is_empty() {
         println!("{USAGE}");
-        return 2;
-    };
-    let data = std::env::var_os("RDM_DATA").map(PathBuf::from).unwrap_or_else(default_data_dir);
-    let engine = match Engine::start(&data) {
-        Ok(e) => e,
-        Err(e) => {
-            eprintln!("can't open {}: {e}", data.display());
-            return 1;
-        }
-    };
-    let code = match cmd {
-        "get" => get(&engine, &args[1..]).await,
-        "list" | "ls" => {
-            list(&engine);
-            0
-        }
-        "resume" => match args.get(1).and_then(|s| s.parse().ok()) {
-            Some(id) => {
-                let id = DownloadId(id);
-                match engine.resume(id) {
-                    Ok(()) => follow(&engine, id).await,
-                    Err(e) => {
-                        eprintln!("{e}");
-                        1
-                    }
-                }
-            }
-            None => {
-                eprintln!("usage: rdm resume <id>");
-                2
-            }
-        },
-        "help" | "-h" | "--help" => {
+        return EXIT_USAGE;
+    }
+    let cmd = args.remove(0);
+    let parsed = match parse(&cmd, &args) {
+        Ok(p) => p,
+        Err(Some(msg)) => return out.fail(EXIT_USAGE, reason::INVALID, &format!("{msg}\n\n{USAGE}")),
+        Err(None) => {
             println!("{USAGE}");
-            0
-        }
-        other => {
-            eprintln!("unknown command {other:?}\n\n{USAGE}");
-            2
+            return 0;
         }
     };
-    engine.shutdown().await;
-    code
-}
-
-async fn get(engine: &Engine, args: &[String]) -> i32 {
-    let mut req = AddRequest::default();
-    let mut it = args.iter();
-    let mut settings = engine.settings();
-    let mut settings_changed = false;
-    while let Some(a) = it.next() {
-        let mut val = || it.next().cloned().unwrap_or_default();
-        match a.as_str() {
-            "-o" | "--dir" => req.dir = Some(PathBuf::from(val())),
-            "-n" | "--name" => req.file_name = Some(val()),
-            "-c" | "--connections" => req.connections = val().parse().ok(),
-            "-l" | "--limit" => req.speed_limit = parse_size(&val()),
-            "-k" | "--checksum" => req.checksum = Some(val()),
-            "-p" | "--proxy" => {
-                let v = val();
-                settings.proxy = match v.as_str() {
-                    "none" => ProxyConfig::None,
-                    "system" => ProxyConfig::System,
-                    u if u.starts_with("socks") => ProxyConfig::Socks5 { url: u.into() },
-                    u => ProxyConfig::Http { url: u.into() },
+    match parsed {
+        Cmd::Watch(req) => watch(&out, &req),
+        Cmd::Call { req, start, then_wait } => {
+            let reply = match call(&req, start) {
+                Ok(r) => r,
+                Err(e) => return unreachable(&out, &e),
+            };
+            if let Some(timeout) = then_wait {
+                if !reply.ok {
+                    return out.reply(&reply, |_| {});
+                }
+                if !json {
+                    eprintln!("added {}", ids_text(&reply.ids));
+                }
+                let w = Request::Wait { ids: reply.ids.clone(), timeout_ms: timeout };
+                return match call(&w, false) {
+                    Ok(r) => out.reply(&r, print_records),
+                    Err(e) => unreachable(&out, &e),
                 };
-                settings_changed = true;
             }
-            url if req.url.is_empty() && !url.starts_with('-') => req.url = url.to_string(),
-            other => {
-                eprintln!("unknown option {other:?}");
-                return 2;
-            }
-        }
-    }
-    if req.url.is_empty() {
-        eprintln!("usage: rdm get <url> [options]");
-        return 2;
-    }
-    if settings_changed
-        && let Err(e) = engine.update_settings(settings) {
-            eprintln!("{e}");
-            return 1;
-        }
-    match engine.add(req) {
-        Ok(id) => follow(engine, id).await,
-        Err(e) => {
-            eprintln!("{e}");
-            1
+            out.reply(&reply, |r| human(&cmd, r))
         }
     }
 }
 
-/// Shows progress until the download ends or Ctrl+C.
-async fn follow(engine: &Engine, id: DownloadId) -> i32 {
-    let mut ctrl_c = std::pin::pin!(tokio::signal::ctrl_c());
-    let mut tick = tokio::time::interval(Duration::from_millis(250));
+fn unreachable(out: &Out, e: &std::io::Error) -> i32 {
+    let code = if e.kind() == std::io::ErrorKind::TimedOut { EXIT_TIMEOUT } else { EXIT_UNREACHABLE };
+    let why = if code == EXIT_TIMEOUT { reason::TIMEOUT } else { reason::NOT_RUNNING };
+    out.fail(code, why, &format!("RDM did not answer: {e}"))
+}
+
+enum Cmd {
+    Call { req: Request, start: bool, then_wait: Option<Option<u64>> },
+    Watch(Request),
+}
+
+/// `Err(None)`: help was asked for.
+fn parse(cmd: &str, args: &[String]) -> Result<Cmd, Option<String>> {
+    let mut it = args.iter().peekable();
+    let mut pos: Vec<String> = vec![];
+    let mut opts = AddOptions::default();
+    let mut item = Item::default();
+    let mut by = None;
+    let mut wait = false;
+    let mut timeout = None;
+    let mut states = vec![];
+    let mut search = None;
+    let mut delete_file = false;
+    let mut set = None;
+    let mut id_opt = None;
+    while let Some(a) = it.next() {
+        let mut val = |name: &str| it.next().cloned().ok_or_else(|| Some(format!("{name} needs a value")));
+        match a.as_str() {
+            "-h" | "--help" => return Err(None),
+            "-o" | "--dir" => opts.folder = Some(val(a)?),
+            "-n" | "--name" => item.file_name = Some(val(a)?),
+            "-c" | "--connections" => opts.connections = Some(val(a)?.parse().map_err(|_| Some("bad number".to_string()))?),
+            "-l" | "--limit" => opts.limit = Some(parse_size(&val(a)?).ok_or(Some("bad speed".to_string()))?),
+            "-k" | "--checksum" => opts.checksum = Some(val(a)?),
+            "-H" | "--header" => {
+                let h = val(a)?;
+                let (k, v) = h.split_once(':').ok_or(Some(format!("bad header {h:?}")))?;
+                item.headers.push((k.trim().to_string(), v.trim().to_string()));
+            }
+            "--cookie" => item.headers.push(("Cookie".into(), val(a)?)),
+            "-r" | "--referrer" => item.referrer = Some(val(a)?),
+            "--later" => opts.later = true,
+            "--paused" => opts.paused = true,
+            "--by" => by = Some(val(a)?),
+            "--wait" => wait = true,
+            "--timeout" => {
+                let s: f64 = val(a)?.parse().map_err(|_| Some("bad timeout".to_string()))?;
+                timeout = Some((s * 1000.0) as u64);
+            }
+            "--state" => states.push(val(a)?),
+            "--search" => search = Some(val(a)?),
+            "--delete-file" => delete_file = true,
+            "--set" => {
+                let raw = val(a)?;
+                set = Some(serde_json::from_str::<Value>(&raw).map_err(|e| Some(format!("--set is not JSON: {e}")))?);
+            }
+            "--id" => id_opt = Some(val(a)?.parse::<u64>().map_err(|_| Some("bad id".to_string()))?),
+            s if s.starts_with('-') && s.len() > 1 => return Err(Some(format!("unknown option {s}"))),
+            s => pos.push(s.to_string()),
+        }
+    }
+    let ids = |pos: &[String]| -> Result<Vec<u64>, Option<String>> {
+        pos.iter().map(|p| p.parse::<u64>().map_err(|_| Some(format!("not an id: {p}")))).collect()
+    };
+    let call = |req: Request| Ok(Cmd::Call { req, start: true, then_wait: None });
+    let control = |action: Action, pos: &[String], delete_file: bool| -> Result<Cmd, Option<String>> {
+        let ids = ids(pos)?;
+        if ids.is_empty() {
+            return Err(Some("give at least one id".into()));
+        }
+        Ok(Cmd::Call { req: Request::Control { ids, action, delete_file, recycle: true }, start: true, then_wait: None })
+    };
+    match cmd {
+        "help" | "-h" | "--help" => Err(None),
+        "add" | "get" => {
+            if pos.is_empty() {
+                return Err(Some("give at least one link".into()));
+            }
+            if pos.len() > 1 && item.file_name.is_some() {
+                return Err(Some("--name works with one link".into()));
+            }
+            let items = pos.into_iter().map(|url| Item { url, ..item.clone() }).collect();
+            let req = Request::Add { items, ask: false, options: opts, source: rdm_ipc::Source::Cli, by };
+            Ok(Cmd::Call { req, start: true, then_wait: wait.then_some(timeout) })
+        }
+        "probe" => match pos.as_slice() {
+            [url] => call(Request::Probe { item: Item { url: url.clone(), ..item } }),
+            _ => Err(Some("usage: rdm probe <url>".into())),
+        },
+        "list" | "ls" | "status" => call(Request::List { filter: ListFilter { states, ids: ids(&pos)?, search, source: None, by } }),
+        "info" => match ids(&pos)?.as_slice() {
+            [id] => call(Request::Info { id: *id }),
+            _ => Err(Some("usage: rdm info <id>".into())),
+        },
+        "pause" => control(Action::Pause, &pos, false),
+        "resume" => control(Action::Resume, &pos, false),
+        "start" | "start-now" => control(Action::StartNow, &pos, false),
+        "retry" => control(Action::Retry, &pos, false),
+        "later" => control(Action::Later, &pos, false),
+        "remove" | "rm" => control(Action::Remove, &pos, delete_file),
+        "set-url" => match pos.as_slice() {
+            [id, url] => {
+                let id = id.parse().map_err(|_| Some(format!("not an id: {id}")))?;
+                call(Request::SetUrl { id, item: Item { url: url.clone(), ..item } })
+            }
+            _ => Err(Some("usage: rdm set-url <id> <url>".into())),
+        },
+        "limit" => match pos.as_slice() {
+            [speed] => {
+                let bps = parse_size(speed).ok_or(Some("bad speed".to_string()))?;
+                call(Request::Limit { id: id_opt, bytes_per_sec: (bps > 0).then_some(bps) })
+            }
+            _ => Err(Some("usage: rdm limit <SPEED|0> [--id ID]".into())),
+        },
+        "schedule" => call(Request::Schedule { set }),
+        "settings" => call(Request::Settings { set }),
+        "wait" => Ok(Cmd::Call { req: Request::Wait { ids: ids(&pos)?, timeout_ms: timeout }, start: false, then_wait: None }),
+        "watch" => Ok(Cmd::Watch(Request::Watch { ids: ids(&pos)? })),
+        "ping" => Ok(Cmd::Call { req: Request::Ping, start: false, then_wait: None }),
+        "quit" => Ok(Cmd::Call { req: Request::Quit, start: false, then_wait: None }),
+        other => Err(Some(format!("unknown command {other:?}"))),
+    }
+}
+
+/// Sends a request; when nothing listens and `start`, starts RDM hidden first.
+fn call(req: &Request, start: bool) -> std::io::Result<Reply> {
+    let ep = rdm_ipc::endpoint();
+    match rdm_ipc::call_at(&ep, req) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound && start => {}
+        other => return other,
+    }
+    start_rdm()?;
+    let deadline = Instant::now() + Duration::from_secs(20);
     loop {
-        tokio::select! {
-            _ = &mut ctrl_c => {
-                let _ = engine.pause(id);
-                println!("\npaused. continue with: rdm resume {}", id.0);
-                return 130;
-            }
-            _ = tick.tick() => {}
-        }
-        let Some(info) = engine.get(id) else { return 1 };
-        draw(&info);
-        match info.status {
-            Status::Completed => {
-                println!();
-                if let Some(p) = &info.path {
-                    println!("saved {}", p.display());
-                }
-                match info.checksum_ok {
-                    Some(true) => println!("checksum OK"),
-                    Some(false) => {
-                        println!("{}", info.error.unwrap_or_default());
-                        return 3;
-                    }
-                    None => {}
-                }
-                return 0;
-            }
-            Status::Failed => {
-                println!("\nfailed: {}", info.error.unwrap_or_default());
-                return 1;
-            }
-            _ => {}
+        std::thread::sleep(Duration::from_millis(150));
+        match rdm_ipc::call_at(&ep, req) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound && Instant::now() < deadline => {}
+            other => return other,
         }
     }
 }
 
-fn draw(i: &DownloadInfo) {
-    const W: usize = 28;
-    let frac = i.progress().unwrap_or(0.0).clamp(0.0, 1.0);
-    let filled = (frac * W as f64).round() as usize;
-    let bar: String = "█".repeat(filled) + &"░".repeat(W - filled);
-    let pct = i.total.map(|_| format!("{:5.1}%", frac * 100.0)).unwrap_or_else(|| "  ?  ".into());
-    let size = match i.total {
-        Some(t) => format!("{} / {}", human(i.downloaded as f64), human(t as f64)),
-        None => human(i.downloaded as f64),
-    };
-    let eta = i.eta.map(|s| format!("{}:{:02}", s / 60, s % 60)).unwrap_or_else(|| "-:--".into());
-    let state = match i.status {
-        Status::Queued => "waiting",
-        Status::Running => "",
-        Status::Paused => "paused",
-        Status::Verifying => "checking",
-        Status::Completed => "done",
-        Status::Failed => "failed",
-    };
-    print!(
-        "\r{bar} {pct}  {size}  {}/s  {} conn  {eta}  {} {state}\x1b[K",
-        human(i.speed),
-        i.connections,
-        i.file_name.as_deref().unwrap_or("…"),
-    );
-    let _ = std::io::stdout().flush();
+/// The app next to this exe, hidden in the tray; else a windowless daemon.
+fn start_rdm() -> std::io::Result<()> {
+    let exe = std::env::current_exe()?;
+    let me = std::fs::canonicalize(&exe).unwrap_or_else(|_| exe.clone());
+    // The installer puts this tool in `<RDM folder>\cli`; look there and next to it.
+    // On Windows "RDM.exe" and "rdm.exe" are the same name: never start ourselves.
+    let dir = exe.parent().unwrap_or(Path::new("."));
+    let dirs = [Some(dir), dir.parent()];
+    let names: &[&str] = if cfg!(windows) { &["RDM.exe", "rdm-app.exe"] } else { &["rdm-app", "RDM"] };
+    let app = dirs
+        .into_iter()
+        .flatten()
+        .flat_map(|d| names.iter().map(move |n| d.join(n)))
+        .find(|p| p.exists() && std::fs::canonicalize(p).map(|c| c != me).unwrap_or(false));
+    if let Some(app) = app {
+        return rdm_ipc::start_hidden(&app);
+    }
+    use std::process::{Command, Stdio};
+    // The daemon outlives this command: it must not keep our stdout/stderr
+    // open, or a caller reading our output (an agent, a script) never sees
+    // its end. So our own handles are not passed on.
+    keep_handles_private();
+    let mut cmd = Command::new(&exe);
+    cmd.arg("daemon").stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+        const CREATE_BREAKAWAY_FROM_JOB: u32 = 0x0100_0000;
+        // No console window at all; DETACHED_PROCESS would end the daemon.
+        let flags = CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP;
+        cmd.creation_flags(flags | CREATE_BREAKAWAY_FROM_JOB);
+        if cmd.spawn().is_ok() {
+            return Ok(());
+        }
+        cmd.creation_flags(flags);
+    }
+    cmd.spawn().map(|_| ())
 }
 
-fn list(engine: &Engine) {
-    let items = engine.list();
-    if items.is_empty() {
+#[cfg(windows)]
+fn keep_handles_private() {
+    use windows_sys::Win32::Foundation::{HANDLE_FLAG_INHERIT, SetHandleInformation};
+    use windows_sys::Win32::System::Console::{GetStdHandle, STD_ERROR_HANDLE, STD_INPUT_HANDLE, STD_OUTPUT_HANDLE};
+    for which in [STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, STD_ERROR_HANDLE] {
+        // SAFETY: plain calls on our own standard handles.
+        unsafe {
+            let h = GetStdHandle(which);
+            if !h.is_null() {
+                SetHandleInformation(h, HANDLE_FLAG_INHERIT, 0);
+            }
+        }
+    }
+}
+
+#[cfg(not(windows))]
+fn keep_handles_private() {}
+
+fn watch(out: &Out, req: &Request) -> i32 {
+    let ep = rdm_ipc::endpoint();
+    if let Err(e) = call(&Request::Ping, true) {
+        return unreachable(out, &e);
+    }
+    let res = rdm_ipc::watch_at(&ep, req, |r| {
+        println!("{}", serde_json::to_string(&r).unwrap_or_default());
+        true
+    });
+    match res {
+        Ok(()) => 0,
+        Err(e) => unreachable(out, &e),
+    }
+}
+
+/// Short text for people.
+fn human(cmd: &str, r: &Reply) {
+    match cmd {
+        "add" | "get" => println!("added {}", ids_text(&r.ids)),
+        "list" | "ls" | "status" | "info" => print_records(r),
+        "ping" => println!("RDM {} is running", r.version.as_deref().unwrap_or("?")),
+        _ => match &r.data {
+            Some(d) => println!("{}", serde_json::to_string_pretty(d).unwrap_or_default()),
+            None => println!("ok"),
+        },
+    }
+}
+
+fn ids_text(ids: &[u64]) -> String {
+    ids.iter().map(u64::to_string).collect::<Vec<_>>().join(" ")
+}
+
+fn print_records(r: &Reply) {
+    let list = match &r.data {
+        Some(Value::Array(a)) => a.clone(),
+        Some(v @ Value::Object(_)) => vec![v.clone()],
+        _ => vec![],
+    };
+    if list.is_empty() {
         println!("no downloads");
     }
-    for i in items {
-        let size = i.total.map(|t| human(t as f64)).unwrap_or_else(|| "?".into());
-        let pct = i.progress().map(|p| format!("{:.0}%", p * 100.0)).unwrap_or_default();
-        println!(
-            "{:>4}  {:<10} {:>5} {:>10}  {}",
-            i.id.0,
-            format!("{:?}", i.status).to_lowercase(),
-            pct,
-            size,
-            i.file_name.as_deref().unwrap_or(&i.url)
+    let tty = std::io::stdout().is_terminal();
+    for d in list {
+        let total = d["total"].as_u64();
+        let got = d["downloaded"].as_u64().unwrap_or(0);
+        let pct = total.map(|t| if t == 0 { 100.0 } else { got as f64 * 100.0 / t as f64 });
+        let name = d["file_name"].as_str().or(d["url"].as_str()).unwrap_or("?");
+        let extra = match d["state"].as_str() {
+            Some("failed") | Some("retrying") => format!("  {}", d["error"].as_str().unwrap_or("")),
+            Some("done") => format!("  {}", d["path"].as_str().unwrap_or("")),
+            _ => String::new(),
+        };
+        let line = format!(
+            "{:>5}  {:<11} {:>6} {:>10}  {}{}",
+            d["id"].as_u64().unwrap_or(0),
+            d["state"].as_str().unwrap_or("?"),
+            pct.map(|p| format!("{p:.0}%")).unwrap_or_default(),
+            total.map(human_size).unwrap_or_else(|| "?".into()),
+            name,
+            extra
         );
+        // No colour or cursor tricks: plain lines, also on a terminal.
+        let _ = tty;
+        println!("{line}");
     }
 }
 
-fn human(b: f64) -> String {
+fn human_size(b: u64) -> String {
     const U: [&str; 5] = ["B", "KB", "MB", "GB", "TB"];
-    let mut v = b;
+    let mut v = b as f64;
     let mut u = 0;
     while v >= 1024.0 && u < U.len() - 1 {
         v /= 1024.0;
@@ -239,5 +431,51 @@ fn parse_size(s: &str) -> Option<u64> {
         'G' => (&s[..s.len() - 1], 1024.0 * 1024.0 * 1024.0),
         _ => (s, 1.0),
     };
-    num.trim().parse::<f64>().ok().map(|n| (n * mul) as u64)
+    num.trim().parse::<f64>().ok().filter(|n| *n >= 0.0).map(|n| (n * mul) as u64)
+}
+
+/// `rdm daemon`: the engine and the pipe with no window, for machines
+/// without the RDM app. Started by the command line when needed. The app
+/// asks it to quit when the app starts.
+fn daemon() -> i32 {
+    let rt = match tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build() {
+        Ok(rt) => rt,
+        Err(_) => return EXIT_FAILED,
+    };
+    rt.block_on(async {
+        let data: PathBuf = std::env::var_os("RDM_DATA").map(PathBuf::from).unwrap_or_else(rdm_core::default_data_dir);
+        let note = |line: &str| {
+            let _ = std::fs::create_dir_all(&data);
+            let _ = std::fs::write(data.join("daemon.log"), format!("{line}\n"));
+        };
+        let engine = match rdm_core::Engine::start(&data) {
+            Ok(e) => e,
+            Err(e) => {
+                note(&format!("can't start the engine: {e}"));
+                return if matches!(e, rdm_core::Error::Locked(_)) { EXIT_UNREACHABLE } else { EXIT_FAILED };
+            }
+        };
+        let quit = std::sync::Arc::new(tokio::sync::Notify::new());
+        struct Daemon(std::sync::Arc<tokio::sync::Notify>);
+        impl rdm_control::Host for Daemon {
+            fn quit(&self) {
+                self.0.notify_one();
+            }
+        }
+        let host: std::sync::Arc<dyn rdm_control::Host> = std::sync::Arc::new(Daemon(quit.clone()));
+        let ep = rdm_ipc::endpoint();
+        let code = tokio::select! {
+            r = rdm_control::serve(engine.clone(), host, &ep) => match r {
+                Ok(()) => 0,
+                Err(e) => {
+                    note(&format!("can't listen on {}: {e}", ep.display()));
+                    EXIT_UNREACHABLE
+                }
+            },
+            _ = quit.notified() => 0,
+        };
+        engine.shutdown().await;
+        let _ = json!(null);
+        code
+    })
 }
