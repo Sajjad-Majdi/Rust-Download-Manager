@@ -1,1116 +1,1044 @@
-//! The window, the tray and the engine, wired together. Everything here runs
-//! on the UI thread; other threads reach it through [`post`].
+//! The app's state and every action a click, a key or the engine can cause. No Win32 here: the engine is reached
+//! through `Backend` and the system (files, clipboard, dialogs, notifications) through `Sys`, so the pictures tool
+//! drives the same code offscreen with fakes.
 
-use std::cell::{Cell, RefCell};
-use std::collections::{HashMap, VecDeque};
-use std::path::PathBuf;
-use std::rc::Rc;
-use std::time::{Duration, Instant};
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
 
-use rdm_core::{AddRequest, Checksum, DownloadId, DownloadInfo, Engine, Event, Lane, ProxyConfig, Schedule, StartMode, Status, Weekday};
-use rdm_ipc::{Reply, Request};
-use slint::winit_030::winit::event::WindowEvent;
-use slint::winit_030::winit::window::{Theme as WinitTheme, WindowLevel};
-use slint::winit_030::{EventResult, WinitWindowAccessor};
-use slint::{CloseRequestResponse, ComponentHandle, Model, ModelRc, SharedString, Timer, TimerMode, VecModel};
-use tokio::sync::{broadcast, mpsc};
+use rdm_core::{AddRequest, DownloadId, DownloadInfo, FileProbe, Lane, LaterEndAction, ProxyConfig, Route, Settings, StartMode, Status};
 
+use crate::anim;
 use crate::fmt::{self, Lang};
-use crate::ipc::Incoming;
-use crate::os;
-use crate::prefs::{Prefs, ThemeMode};
-use crate::view::{self, tr};
-use crate::{AddInfo, AppWindow, DlItem, Fmt, ToastData, Tray, Ui};
+use crate::gfx::R;
+use crate::i18n::{T, tr};
+use crate::model::{self, Main, RowState, Sort};
+use crate::prefs::Prefs;
+use crate::theme::{ACCENTS, Theme};
+use crate::ui::{FieldId, FieldPtr, Fields, Hit, Page};
 
-thread_local! {
-    static APP: RefCell<Option<Rc<App>>> = const { RefCell::new(None) };
+/// The engine, as the UI uses it.
+pub trait Backend {
+    fn list(&self) -> Vec<DownloadInfo>;
+    fn settings(&self) -> Settings;
+    fn later_running(&self) -> bool;
+    fn update_settings(&self, s: Settings) -> Result<(), String>;
+    fn pause(&self, id: DownloadId) -> Result<(), String>;
+    fn resume(&self, id: DownloadId) -> Result<(), String>;
+    fn start_now(&self, id: DownloadId) -> Result<(), String>;
+    fn pause_all(&self);
+    fn resume_all(&self);
+    fn remove(&self, id: DownloadId, delete_file: bool) -> Result<(), String>;
+    fn undo_remove(&self, id: DownloadId) -> Result<(), String>;
+    fn set_lane(&self, id: DownloadId, lane: Lane) -> Result<(), String>;
+    fn move_to(&self, id: DownloadId, index: usize) -> Result<(), String>;
+    fn rename(&self, id: DownloadId, name: &str) -> Result<(), String>;
+    fn set_link(&self, id: DownloadId, url: &str) -> Result<(), String>;
+    fn set_speed_limit(&self, id: DownloadId, bps: u64) -> Result<(), String>;
+    fn set_global_limit(&self, bps: u64) -> Result<(), String>;
+    fn start_later(&self);
+    fn stop_later(&self);
+    fn verify(&self, id: DownloadId, checksum: &str) -> Result<(), String>;
+    fn add(&self, req: AddRequest) -> Result<DownloadId, String>;
+    fn find_duplicates(&self, url: &str, name: Option<&str>) -> Vec<DownloadInfo>;
+    /// Ask the server about a link; the answer comes back through `App::on_probe(tag, ..)`.
+    fn probe(&self, req: AddRequest, tag: u64);
+    /// Reach a known page through `proxy`; the answer comes back through `App::on_proxy_test(tag, ..)`.
+    fn test_proxy(&self, proxy: ProxyConfig, tag: u64);
+    fn log_path(&self) -> PathBuf;
+    fn check_files(&self);
 }
 
-fn with_app(f: impl FnOnce(&App)) {
-    if let Some(app) = APP.with(|a| a.borrow().clone()) {
-        f(&app);
-    }
+/// What the app asks of the system.
+pub trait Sys {
+    fn open(&self, path: &Path);
+    fn show_in_folder(&self, path: &Path);
+    fn open_url(&self, url: &str);
+    fn clipboard(&self) -> Option<String>;
+    fn set_clipboard(&self, text: &str);
+    fn pick_folder(&self, start: &Path) -> Option<PathBuf>;
+    fn set_autostart(&self, on: bool);
+    fn free_space(&self, dir: &Path) -> Option<u64>;
+    fn bridge_state(&self) -> [bool; 2];
+    fn register_bridge(&self) -> bool;
+    fn extension_dir(&self) -> Option<PathBuf>;
+    fn system_dark(&self) -> bool;
 }
 
-/// Runs `f` with the app on the UI thread. Callable from any thread.
-fn post(f: impl FnOnce(&App) + Send + 'static) {
-    let _ = slint::invoke_from_event_loop(move || with_app(f));
+/// What the window must do after an action.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Out {
+    Minimize,
+    MaxToggle,
+    /// The close button: to the tray or quit, by the preference.
+    Close,
+    Quit,
+    Show,
+    /// Theme, accent or language changed: repaint every window.
+    Restyle,
+    /// An Add window needs to be shown.
+    OpenAsk(u64),
+    /// An Add window answered or gave up: close it.
+    CloseAsk(u64),
+    Notify(String, String, Option<PathBuf>),
 }
 
-fn did(id: i32) -> DownloadId {
-    DownloadId(id as u64)
+#[derive(Clone, Debug)]
+pub enum Probe {
+    Pending(u64),
+    Ok(FileProbe),
+    Err(String),
 }
 
-fn model<T: Clone + 'static>(v: Vec<T>) -> ModelRc<T> {
-    ModelRc::new(VecModel::from(v))
+#[derive(Clone, Debug)]
+pub struct AddLink {
+    pub url: String,
+    pub probe: Probe,
+    pub on: bool,
+    /// The name field was edited by hand.
+    pub named: bool,
+    pub shown_at: f64,
 }
 
-fn lang_of(fa: bool) -> Lang {
-    if fa { Lang::Fa } else { Lang::En }
+/// The add card: the omnibox's drop-down, or the inside of an Add window.
+#[derive(Clone, Debug)]
+pub struct AddCard {
+    pub id: u64,
+    pub links: Vec<AddLink>,
+    /// None: the folder for the file type.
+    pub dir: Option<PathBuf>,
+    pub more: bool,
+    pub connections: usize,
+    pub paused: bool,
+    pub dups: Vec<DownloadInfo>,
+    pub t0: f64,
+    /// From the browser (offer): Cancel reads "Use browser".
+    pub browser: bool,
+    /// The sender gave up: shows a line, then closes.
+    pub withdrawn: Option<f64>,
+    pub referrer: Option<String>,
+    pub headers: Vec<(String, String)>,
+    /// The many-links list scrolled by the wheel.
+    pub scroll: f32,
 }
 
-const TOAST_TIME: Duration = Duration::from_secs(6);
-const UNDO_TIME: Duration = Duration::from_secs(7);
-const SPARK_LEN: usize = 40;
-
-enum ToastAct {
-    Undo(DownloadId),
-    Open(DownloadId),
-    Retry(DownloadId),
+#[derive(Clone, Debug, PartialEq)]
+pub enum Popup {
+    RowMenu(DownloadId),
+    Limit,
+    Schedule,
+    Sort,
+    Remove(Vec<DownloadId>),
+    PauseWarn(DownloadId),
+    EditMenu(FieldId),
+    NewLink(DownloadId),
+    Rename(DownloadId),
+    Drop(DropId),
+    Tray,
 }
 
-struct ToastEntry {
-    id: i32,
-    until: Instant,
-    act: Option<ToastAct>,
+/// Custom dropdowns of Settings and the add card.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum DropId {
+    Language,
+    LaterEnd,
+    AddFolder(u64),
+    StartTime,
+    StopTime,
 }
 
-struct Removal {
-    delete_file: bool,
-    at: Instant,
-    was_active: bool,
+#[derive(Clone, Debug)]
+pub struct PopupState {
+    pub p: Popup,
+    pub anchor: R,
+    pub t0: f64,
 }
 
-#[derive(Default)]
-struct AddState {
-    /// Bumped whenever the card opens or closes, so late link checks are dropped.
-    generation: u64,
-    items: Vec<AddRequest>,
-    /// Folder the user picked for this card.
-    folder: Option<PathBuf>,
-    /// Folder the engine would use.
-    default_folder: PathBuf,
+#[derive(Clone, Debug)]
+pub struct Undo {
+    pub ids: Vec<DownloadId>,
+    pub label: String,
+    pub t0: f64,
 }
 
-struct State {
-    prefs: Prefs,
-    lang: Lang,
-    list: Vec<DownloadInfo>,
-    spark: VecDeque<f64>,
-    toasts: Vec<ToastEntry>,
-    next_toast: i32,
-    add: AddState,
-    removing: HashMap<DownloadId, Removal>,
-    clip_seen: String,
-    clip_links: Vec<String>,
-    refresh_queued: bool,
-    browser_ready: bool,
+pub const UNDO_SECS: f32 = 8.0;
+
+/// A transient line ("Copied", an error) shown at the bottom.
+#[derive(Clone, Debug)]
+pub struct Note {
+    pub text: String,
+    pub bad: bool,
+    pub t0: f64,
 }
 
 pub struct App {
-    win: AppWindow,
-    tray: Option<Tray>,
-    /// The tray icon is really there (it can fail on some desktops).
-    tray_shown: Cell<bool>,
-    engine: Engine,
-    rt: tokio::runtime::Handle,
-    data_dir: PathBuf,
-    st: RefCell<State>,
-    items: Rc<VecModel<DlItem>>,
-    toasts: Rc<VecModel<ToastData>>,
-    timers: RefCell<Vec<Timer>>,
-}
-
-/// Builds the UI and runs until the user quits.
-pub fn run(
-    engine: Engine,
-    rt: tokio::runtime::Handle,
-    data_dir: PathBuf,
-    mut requests: mpsc::UnboundedReceiver<Incoming>,
-    background: bool,
-    urls: Vec<String>,
-) -> Result<(), slint::PlatformError> {
-    let win = AppWindow::new()?;
-    let tray = Tray::new().ok();
-    let prefs = Prefs::load(&data_dir);
-    let lang = lang_of(prefs.language == "fa");
-    let browser_ready = os::register_browser_host(&data_dir);
-    let items = Rc::new(VecModel::default());
-    let toasts = Rc::new(VecModel::default());
-    win.set_items(items.clone().into());
-    win.set_toasts(toasts.clone().into());
-    win.set_version(env!("CARGO_PKG_VERSION").into());
-
-    let app = Rc::new(App {
-        win,
-        tray,
-        tray_shown: Cell::new(false),
-        engine: engine.clone(),
-        rt: rt.clone(),
-        data_dir,
-        st: RefCell::new(State {
-            prefs,
-            lang,
-            list: vec![],
-            spark: VecDeque::new(),
-            toasts: vec![],
-            next_toast: 1,
-            add: AddState::default(),
-            removing: HashMap::new(),
-            clip_seen: os::clipboard_text().unwrap_or_default(),
-            clip_links: vec![],
-            refresh_queued: false,
-            browser_ready,
-        }),
-        items,
-        toasts,
-        timers: RefCell::new(vec![]),
-    });
-    APP.with(|a| *a.borrow_mut() = Some(app.clone()));
-
-    app.wire();
-    app.apply_look();
-    app.load_settings_ui();
-    app.refresh();
-
-    let mut events = engine.subscribe();
-    rt.spawn(async move {
-        loop {
-            match events.recv().await {
-                Ok(ev) => post(move |a| a.on_event(ev)),
-                Err(broadcast::error::RecvError::Lagged(_)) => post(|a| a.queue_refresh()),
-                Err(broadcast::error::RecvError::Closed) => break,
-            }
-        }
-    });
-    rt.spawn(async move {
-        while let Some((req, reply)) = requests.recv().await {
-            post(move |a| {
-                let _ = reply.send(a.handle_request(req));
-            });
-        }
-    });
-
-    let tick = Timer::default();
-    tick.start(TimerMode::Repeated, Duration::from_secs(1), || with_app(|a| a.tick()));
-    app.timers.borrow_mut().push(tick);
-
-    let tray_ok = app.tray.as_ref().is_some_and(|t| t.show().is_ok());
-    app.tray_shown.set(tray_ok);
-    if !background || !tray_ok {
-        app.show_window();
-    }
-    if !urls.is_empty() {
-        app.show_window();
-        app.open_add(urls.into_iter().map(AddRequest::new).collect());
-    }
-
-    slint::run_event_loop_until_quit()?;
-    app.flush_removals();
-    APP.with(|a| a.borrow_mut().take());
-    Ok(())
+    pub be: Box<dyn Backend>,
+    pub sys: Box<dyn Sys>,
+    pub data_dir: PathBuf,
+    pub infos: Vec<DownloadInfo>,
+    pub idx: HashMap<DownloadId, usize>,
+    pub settings: Settings,
+    pub later_open: bool,
+    pub prefs: Prefs,
+    pub lang: Lang,
+    pub theme: Theme,
+    /// The theme before a change, and when it changed (every colour cross-fades).
+    pub theme_from: Option<(Theme, f64)>,
+    pub lang_t: f64,
+    pub page: Page,
+    pub page_t: f64,
+    pub settings_open: bool,
+    pub settings_t: f64,
+    pub settings_sec: usize,
+    pub fields: Fields,
+    pub focus: Option<FieldId>,
+    pub fptr: Option<FieldPtr>,
+    pub expanded: Option<DownloadId>,
+    pub sel: Vec<DownloadId>,
+    pub anchor: Option<DownloadId>,
+    pub popup: Option<PopupState>,
+    pub undo: Option<Undo>,
+    pub note: Option<Note>,
+    pub scroll: [f32; 2],
+    pub scroll_max: [f32; 2],
+    pub scroll_t: f64,
+    pub settings_scroll: f32,
+    pub omni_add: Option<AddCard>,
+    pub omni_changed: f64,
+    pub asks: Vec<(AddCard, u64)>,
+    /// Rows that just finished: (when) - they stay in the Queue a moment with a drawn check.
+    pub just_done: HashMap<DownloadId, f64>,
+    /// Rows that left a page: they collapse out (page, info, when, last y).
+    pub ghosts: Vec<(Page, DownloadInfo, f64, f32)>,
+    pub proxy_test: Option<(u64, Option<Result<u64, String>>)>,
+    pub drop_t: Option<f64>,
+    pub out: Vec<Out>,
+    pub next_tag: u64,
+    pub maximized: bool,
+    pub tray_open: Option<f64>,
+    pub speed_hist: Vec<f32>,
+    pub first_paint: f64,
+    pub sort: Sort,
+    pub finished_seen: HashSet<DownloadId>,
+    pub anchor_rect: HashMap<Hit, R>,
+    pub mouse: (f32, f32),
+    /// The Remove popover's "also delete the file" tick.
+    pub remove_file: bool,
+    /// Settings > Network > Advanced is open.
+    pub adv_open: bool,
+    /// Answers of Add windows waiting to go back to the engine side: (card id, requests; empty = declined).
+    pub ask_answers: Vec<(u64, Vec<AddRequest>)>,
+    /// Add windows the app opened itself (tray "Paste link"): their answers are added here, not sent back.
+    pub ask_local: Vec<u64>,
 }
 
 impl App {
-    fn lang(&self) -> Lang {
-        self.st.borrow().lang
-    }
-
-    fn wire(&self) {
-        let w = &self.win;
-        let f = w.global::<Fmt>();
-        f.on_time(|m, fa| fmt::clock(m as i64, lang_of(fa)).into());
-        f.on_int(|n, fa| fmt::int(n as i64, lang_of(fa)).into());
-
-        w.on_query_edited(|t| with_app(|a| a.query_edited(&t)));
-        w.on_query_accepted(|t| with_app(|a| a.query_accepted(&t)));
-        w.on_use_clip(|| with_app(|a| a.use_clip()));
-        w.on_dismiss_clip(|| with_app(|a| a.win.set_clip_url(SharedString::new())));
-        w.on_filter_changed(|| with_app(|a| a.refresh()));
-        w.on_primary(|id| with_app(|a| a.primary(did(id))));
-        w.on_open(|id| with_app(|a| a.open(did(id))));
-        w.on_folder(|id| with_app(|a| a.folder(did(id))));
-        w.on_copy_link(|id| with_app(|a| a.copy_link(did(id))));
-        w.on_new_link(|id, u| with_app(|a| a.new_link(did(id), &u)));
-        w.on_switch_lane(|id| with_app(|a| a.switch_lane(did(id))));
-        w.on_remove(|id, del| with_app(|a| a.remove(did(id), del)));
-        w.on_verify(|id, t| with_app(|a| a.verify(did(id), &t)));
-        w.on_set_limit(|id, i| with_app(|a| a.set_item_limit(did(id), i)));
-        w.on_add_download(|later| with_app(|a| a.add_download(later)));
-        w.on_add_cancel(|| with_app(|a| a.add_cancel()));
-        w.on_add_folder(|| with_app(|a| a.add_folder()));
-        w.on_settings_changed(|| with_app(|a| a.settings_changed()));
-        w.on_pick_folder(|| with_app(|a| a.pick_folder()));
-        w.on_get_extension(|| with_app(|a| a.get_extension()));
-        w.on_set_speed(|i| with_app(|a| a.set_speed(i)));
-        w.on_schedule_changed(|| with_app(|a| a.schedule_changed()));
-        w.on_later_run(|| {
-            with_app(|a| {
-                a.engine.start_later();
-                a.queue_refresh();
-            })
-        });
-        w.on_later_stop(|| {
-            with_app(|a| {
-                a.engine.stop_later();
-                a.queue_refresh();
-            })
-        });
-        w.on_toast_action(|id, _| with_app(|a| a.toast_action(id)));
-        w.on_toast_dismiss(|id| with_app(|a| a.drop_toast(id)));
-
-        w.window().on_close_requested(|| {
-            let mut r = CloseRequestResponse::HideWindow;
-            with_app(|a| r = a.close_requested());
-            r
-        });
-        w.window().on_winit_window_event(|_, ev| {
-            match ev {
-                // Coming back to the window: offer a link the user just copied.
-                WindowEvent::Focused(true) => {
-                    Timer::single_shot(Duration::from_millis(80), || with_app(|a| a.check_clipboard()));
-                }
-                WindowEvent::ThemeChanged(_) => {
-                    Timer::single_shot(Duration::from_millis(10), || with_app(|a| a.apply_look()));
-                }
-                _ => {}
-            }
-            EventResult::Propagate
-        });
-
-        if let Some(t) = &self.tray {
-            t.on_show_app(|| with_app(|a| a.show_window()));
-            t.on_pause_all(|| {
-                with_app(|a| {
-                    a.engine.pause_all();
-                    a.queue_refresh();
-                })
-            });
-            t.on_resume_all(|| {
-                with_app(|a| {
-                    a.engine.resume_all();
-                    a.queue_refresh();
-                })
-            });
-            t.on_quit(|| with_app(|a| a.quit()));
-        }
-    }
-
-    // ───── Window ─────
-
-    fn is_dark(&self) -> bool {
-        match self.st.borrow().prefs.theme {
-            ThemeMode::System => os::system_dark(),
-            ThemeMode::Light => false,
-            ThemeMode::Dark => true,
-        }
-    }
-
-    fn apply_look(&self) {
-        let lang = self.lang();
-        let dark = self.is_dark();
-        let ui = self.win.global::<Ui>();
-        ui.set_fa(lang.fa());
-        ui.set_dark(dark);
-        if let Some(t) = &self.tray {
-            let ui = t.global::<Ui>();
-            ui.set_fa(lang.fa());
-            ui.set_dark(dark);
-        }
-        self.win.set_limit_options(model(view::limit_options(lang)));
-        self.win.window().with_winit_window(|w| {
-            w.set_theme(Some(if dark { WinitTheme::Dark } else { WinitTheme::Light }));
-        });
-    }
-
-    fn show_window(&self) {
-        let _ = self.win.show();
-        self.win.window().with_winit_window(|w| {
-            w.set_minimized(false);
-            // Raise above the browser that sent us a download.
-            w.set_window_level(WindowLevel::AlwaysOnTop);
-            w.set_window_level(WindowLevel::Normal);
-            w.focus_window();
-        });
-        self.apply_look();
-    }
-
-    fn close_requested(&self) -> CloseRequestResponse {
-        if self.st.borrow().prefs.keep_in_tray && self.tray_shown.get() {
-            self.win.set_add_open(false);
-            self.win.set_settings_open(false);
+    pub fn new(be: Box<dyn Backend>, sys: Box<dyn Sys>, data_dir: PathBuf) -> App {
+        let prefs = Prefs::load(&data_dir);
+        let settings = be.settings();
+        let lang = if settings.language.is_empty() {
+            if crate::prefs::system_is_persian() { Lang::Fa } else { Lang::En }
         } else {
-            self.quit();
-        }
-        CloseRequestResponse::HideWindow
+            Lang::from_code(&settings.language)
+        };
+        let dark = match settings.theme {
+            rdm_core::Theme::Dark => true,
+            rdm_core::Theme::Light => false,
+            rdm_core::Theme::System => sys.system_dark(),
+        };
+        let theme = Theme::new(dark, crate::theme::accent_index(&prefs.accent));
+        let sort = match prefs.sort.as_str() {
+            "oldest" => Sort::Oldest,
+            "name" => Sort::Name,
+            "size" => Sort::Size,
+            _ => Sort::Newest,
+        };
+        let mut app = App {
+            be,
+            sys,
+            data_dir,
+            infos: vec![],
+            idx: HashMap::new(),
+            later_open: false,
+            settings,
+            prefs,
+            lang,
+            theme,
+            theme_from: None,
+            lang_t: 0.0,
+            page: Page::Queue,
+            page_t: 0.0,
+            settings_open: false,
+            settings_t: 0.0,
+            settings_sec: 0,
+            fields: Fields::default(),
+            focus: None,
+            fptr: None,
+            expanded: None,
+            sel: vec![],
+            anchor: None,
+            popup: None,
+            undo: None,
+            note: None,
+            scroll: [0.0; 2],
+            scroll_max: [0.0; 2],
+            scroll_t: 0.0,
+            settings_scroll: 0.0,
+            omni_add: None,
+            omni_changed: 0.0,
+            asks: vec![],
+            just_done: HashMap::new(),
+            ghosts: vec![],
+            proxy_test: None,
+            drop_t: None,
+            out: vec![],
+            next_tag: 1,
+            maximized: false,
+            tray_open: None,
+            speed_hist: vec![],
+            first_paint: anim::now(),
+            sort,
+            finished_seen: HashSet::new(),
+            anchor_rect: HashMap::new(),
+            mouse: (0.0, 0.0),
+            remove_file: false,
+            adv_open: false,
+            ask_answers: vec![],
+            ask_local: vec![],
+        };
+        app.refresh();
+        app.finished_seen = app.infos.iter().filter(|i| i.status == Status::Completed).map(|i| i.id).collect();
+        app
     }
 
-    fn quit(&self) {
-        self.flush_removals();
-        if let Some(t) = &self.tray {
-            let _ = t.hide();
-        }
-        let _ = self.win.hide();
-        let _ = slint::quit_event_loop();
+    pub fn t(&self) -> &'static T {
+        tr(self.lang)
     }
 
-    // ───── List ─────
+    pub fn tag(&mut self) -> u64 {
+        self.next_tag += 1;
+        self.next_tag
+    }
 
-    fn queue_refresh(&self) {
-        let mut st = self.st.borrow_mut();
-        if st.refresh_queued {
+    pub fn info(&self, id: DownloadId) -> Option<&DownloadInfo> {
+        self.idx.get(&id).and_then(|i| self.infos.get(*i))
+    }
+
+    /// Reads the engine again (after an event). Detects downloads that just finished or left.
+    pub fn refresh(&mut self) {
+        let now = anim::now();
+        let new = self.be.list();
+        let old: HashMap<DownloadId, DownloadInfo> = self.infos.drain(..).map(|i| (i.id, i)).collect();
+        for i in &new {
+            if i.status == Status::Completed && !self.finished_seen.contains(&i.id) {
+                self.finished_seen.insert(i.id);
+                if old.get(&i.id).is_some_and(|o| o.status != Status::Completed) {
+                    self.just_done.insert(i.id, now);
+                }
+            }
+        }
+        let ids: HashSet<DownloadId> = new.iter().map(|i| i.id).collect();
+        for (id, o) in old {
+            if !ids.contains(&id) {
+                let page = if o.status == Status::Completed { Page::Finished } else { Page::Queue };
+                self.ghosts.push((page, o, now, f32::NAN));
+                self.sel.retain(|s| *s != id);
+                if self.expanded == Some(id) {
+                    self.expanded = None;
+                }
+            }
+        }
+        self.infos = new;
+        self.idx = self.infos.iter().enumerate().map(|(n, i)| (i.id, n)).collect();
+        self.settings = self.be.settings();
+        self.later_open = self.be.later_running();
+        let (_, speed, _, _) = model::totals(&self.infos);
+        self.speed_hist.push(speed as f32);
+        if self.speed_hist.len() > 120 {
+            self.speed_hist.remove(0);
+        }
+    }
+
+    /// Per-frame housekeeping: retire old ghosts, finished flashes, the undo pill, notes; start debounced probes.
+    pub fn tick(&mut self) {
+        let now = anim::now();
+        self.ghosts.retain(|g| now - g.2 < 0.5);
+        self.just_done.retain(|_, t| now - *t < 1.6);
+        if self.undo.as_ref().is_some_and(|u| now - u.t0 > UNDO_SECS as f64 + 0.4) {
+            self.undo = None;
+        }
+        if self.note.as_ref().is_some_and(|n| now - n.t0 > 3.2) {
+            self.note = None;
+        }
+        if let Some(w) = self.asks.iter().find(|a| a.0.withdrawn.is_some_and(|t| now - t > 2.4)).map(|a| a.1) {
+            self.out.push(Out::CloseAsk(w));
+        }
+        if self.omni_changed > 0.0 && now - self.omni_changed > 0.35 {
+            self.omni_changed = 0.0;
+            self.omni_links_changed();
+        }
+    }
+
+    // ---------------------------------------------------------------------------------------------------------
+    // look and language
+
+    pub fn resolve_dark(&self) -> bool {
+        match self.settings.theme {
+            rdm_core::Theme::Dark => true,
+            rdm_core::Theme::Light => false,
+            rdm_core::Theme::System => self.sys.system_dark(),
+        }
+    }
+
+    pub fn restyle(&mut self) {
+        let want = Theme::new(self.resolve_dark(), crate::theme::accent_index(&self.prefs.accent));
+        if want != self.theme {
+            self.theme_from = Some((self.current_theme(), anim::now()));
+            self.theme = want;
+            self.out.push(Out::Restyle);
+        }
+    }
+
+    /// The theme of this frame (mid cross-fade after a change).
+    pub fn current_theme(&self) -> Theme {
+        match self.theme_from {
+            Some((from, t0)) => {
+                let k = ((anim::now() - t0) as f32 / 0.28).clamp(0.0, 1.0);
+                from.mix(&self.theme, anim::ease(anim::Ease::InOut, k))
+            }
+            None => self.theme,
+        }
+    }
+
+    pub fn set_language(&mut self, lang: Lang) {
+        if lang == self.lang {
             return;
         }
-        st.refresh_queued = true;
-        Timer::single_shot(Duration::from_millis(60), || {
-            with_app(|a| {
-                a.st.borrow_mut().refresh_queued = false;
-                a.refresh();
-            })
-        });
+        self.lang = lang;
+        self.lang_t = anim::now();
+        let mut s = self.settings.clone();
+        s.language = lang.code().into();
+        self.apply_settings(s);
+        self.out.push(Out::Restyle);
     }
 
-    fn refresh(&self) {
-        let list = self.engine.list();
-        let w = &self.win;
-        let lang = self.lang();
-        let hidden: Vec<DownloadId> = self.st.borrow().removing.keys().copied().collect();
-        let all: Vec<&DownloadInfo> = list.iter().filter(|i| !hidden.contains(&i.id)).collect();
-
-        let tab = w.get_tab();
-        let cat = w.get_cat_filter().to_string();
-        let query = if w.get_query_is_link() { String::new() } else { w.get_query().trim().to_lowercase() };
-
-        let mut counts = [0i32; 4];
-        for i in &all {
-            counts[view::tab_of(i) as usize] += 1;
+    pub fn save_prefs(&mut self) {
+        if let Err(e) = self.prefs.save(&self.data_dir) {
+            self.error(&format!("{}: {e}", self.t().error_prefix));
         }
-        let present: Vec<SharedString> =
-            view::CATEGORIES.iter().filter(|c| all.iter().any(|i| i.category == **c)).map(|c| (*c).into()).collect();
-        w.set_cats(model(if present.len() > 1 || !cat.is_empty() { present } else { vec![] }));
-        w.set_tab_counts(model(vec![0, counts[1], counts[2], counts[3]]));
+    }
 
-        let mut shown: Vec<&DownloadInfo> = all
-            .iter()
-            .copied()
-            .filter(|i| tab == 0 || view::tab_of(i) == tab)
-            .filter(|i| cat.is_empty() || i.category == cat)
-            .filter(|i| {
-                query.is_empty()
-                    || view::display_name(i).to_lowercase().contains(&query)
-                    || i.url.to_lowercase().contains(&query)
-            })
-            .collect();
-        shown.sort_by_key(|i| std::cmp::Reverse((i.added_at, i.id.0)));
-        let fresh: Vec<DlItem> = shown.iter().map(|i| view::item(i, lang)).collect();
-        w.set_filtered(fresh.is_empty() && !all.is_empty());
-        sync_items(&self.items, fresh);
+    pub fn apply_settings(&mut self, s: Settings) {
+        match self.be.update_settings(s) {
+            Ok(()) => self.settings = self.be.settings(),
+            Err(e) => self.error(&e),
+        }
+    }
 
-        // Footer.
-        let running = list.iter().filter(|i| i.status.is_active()).count();
-        let waiting = list.iter().filter(|i| i.status == Status::Queued && i.lane == Lane::Now).count();
-        let speed: f64 = list.iter().filter(|i| i.status == Status::Running).map(|i| i.speed).sum();
-        let speed_text = if running > 0 && speed >= 1.0 { fmt::speed(speed, lang) } else { String::new() };
-        w.set_speed_text(speed_text.clone().into());
-        w.set_status_text(view::status_text(running, waiting, lang).into());
-        self.win.global::<Ui>().set_live(running > 0);
+    pub fn error(&mut self, msg: &str) {
+        self.note = Some(Note { text: msg.to_string(), bad: true, t0: anim::now() });
+    }
 
-        let settings = self.engine.settings();
-        let later_count = list.iter().filter(|i| i.lane == Lane::Later && i.status != Status::Completed).count();
-        let later_running = self.engine.later_running();
-        let later = tr(lang, "Later", "بعداً");
-        let later_text = if later_running {
-            format!("{later}{}{}", view::sep(lang), tr(lang, "running", "در حال اجرا"))
-        } else if settings.schedule.enabled {
-            format!("{later}{}{}", view::sep(lang), fmt::clock(settings.schedule.start_minute as i64, lang))
-        } else if later_count > 0 {
-            format!("{later}{}{}", view::sep(lang), fmt::int(later_count as i64, lang))
-        } else {
-            later.to_string()
-        };
-        w.set_later_text(later_text.into());
-        w.set_later_running(later_running);
-        w.set_later_count(later_count as i32);
-        let li = view::limit_index(&view::GLOBAL_LIMITS, settings.speed_limit);
-        w.set_limit_index(li);
-        w.set_limit_text(
-            if settings.speed_limit == 0 {
-                tr(lang, "No limit", "بدون محدودیت").to_string()
-            } else {
-                fmt::speed(settings.speed_limit as f64, lang)
+    pub fn say(&mut self, msg: &str) {
+        self.note = Some(Note { text: msg.to_string(), bad: false, t0: anim::now() });
+    }
+
+    fn check<E: std::fmt::Display>(&mut self, r: Result<(), E>) {
+        if let Err(e) = r {
+            let p = self.t().error_prefix;
+            self.error(&format!("{p}: {e}"));
+        }
+    }
+
+    // ---------------------------------------------------------------------------------------------------------
+    // pages and selection
+
+    pub fn go(&mut self, p: Page) {
+        if self.settings_open {
+            self.close_settings();
+        }
+        if p != self.page {
+            self.page = p;
+            self.page_t = anim::now();
+            self.sel.clear();
+            self.expanded = None;
+            self.popup = None;
+        }
+    }
+
+    pub fn open_settings(&mut self) {
+        self.settings_open = true;
+        self.settings_t = anim::now();
+        self.popup = None;
+        self.blur();
+    }
+
+    pub fn close_settings(&mut self) {
+        if self.settings_open {
+            self.settings_open = false;
+            self.settings_t = anim::now();
+            self.popup = None;
+            self.blur();
+        }
+    }
+
+    /// The rows of the current page in their shown order.
+    pub fn page_ids(&self) -> Vec<DownloadId> {
+        match self.page {
+            Page::Queue => {
+                let (a, b) = model::queue_order(&self.infos);
+                a.into_iter().chain(b).filter(|id| self.visible(*id)).collect()
             }
-            .into(),
-        );
-        if let Some(t) = &self.tray {
-            let tip = if speed_text.is_empty() { "RDM".to_string() } else { format!("RDM · {speed_text}") };
-            t.set_tip(tip.into());
+            Page::Finished => model::finished_order(&self.infos, self.sort, chrono::Local::now().timestamp()).into_iter().map(|x| x.1).filter(|id| self.visible(*id)).collect(),
         }
-        self.st.borrow_mut().list = list;
     }
 
-    fn on_event(&self, ev: Event) {
-        let lang = self.lang();
-        match ev {
-            Event::Completed(id) => {
-                if let Some(i) = self.engine.get(id) {
-                    let name = view::display_name(&i);
-                    let text = if lang.fa() { format!("دانلود شد: {name}") } else { format!("Done: {name}") };
-                    self.toast(1, text, Some(ToastAct::Open(id)));
+    /// The search words of the omnibox (empty when it holds links).
+    pub fn query(&self) -> String {
+        let q = self.fields.text(FieldId::Omni);
+        if model::is_links(&q) { String::new() } else { q.trim().to_string() }
+    }
+
+    pub fn visible(&self, id: DownloadId) -> bool {
+        let q = self.query();
+        q.is_empty() || self.info(id).is_some_and(|i| model::find(&model::display_name(i), &i.url, &q).is_some())
+    }
+
+    pub fn click_row(&mut self, id: DownloadId, ctrl: bool, shift: bool) {
+        self.popup = None;
+        if ctrl {
+            if let Some(p) = self.sel.iter().position(|x| *x == id) {
+                self.sel.remove(p);
+            } else {
+                self.sel.push(id);
+            }
+            self.anchor = Some(id);
+            self.expanded = None;
+            return;
+        }
+        if shift && let Some(a) = self.anchor {
+            let ids = self.page_ids();
+            if let (Some(i), Some(j)) = (ids.iter().position(|x| *x == a), ids.iter().position(|x| *x == id)) {
+                let (lo, hi) = (i.min(j), i.max(j));
+                self.sel = ids[lo..=hi].to_vec();
+                self.expanded = None;
+                return;
+            }
+        }
+        // a plain click: select it alone and open it in place (a second click closes it)
+        self.anchor = Some(id);
+        if self.expanded == Some(id) {
+            self.expanded = None;
+        } else {
+            self.expanded = Some(id);
+        }
+        self.sel = vec![id];
+        self.blur();
+    }
+
+    pub fn double_click_row(&mut self, id: DownloadId) {
+        if let Some(i) = self.info(id).cloned()
+            && model::row_state(&i) == RowState::Done
+            && let Some(p) = &i.path
+        {
+            self.sys.open(p);
+        }
+    }
+
+    pub fn select_all(&mut self) {
+        self.sel = self.page_ids();
+        self.expanded = None;
+    }
+
+    pub fn move_sel(&mut self, d: i32) {
+        let ids = self.page_ids();
+        if ids.is_empty() {
+            return;
+        }
+        let cur = self.sel.last().and_then(|s| ids.iter().position(|x| x == s));
+        let n = match cur {
+            Some(c) => (c as i32 + d).clamp(0, ids.len() as i32 - 1) as usize,
+            None => 0,
+        };
+        let had = self.expanded.is_some();
+        self.sel = vec![ids[n]];
+        self.anchor = Some(ids[n]);
+        if had {
+            self.expanded = Some(ids[n]);
+        }
+    }
+
+    // ---------------------------------------------------------------------------------------------------------
+    // row actions
+
+    pub fn main_action(&mut self, id: DownloadId) {
+        let Some(i) = self.info(id).cloned() else { return };
+        let s = model::row_state(&i);
+        match model::main_action(&i, s) {
+            Main::Pause => {
+                if !i.resumable && i.downloaded > 0 && i.total.is_some() {
+                    self.popup = None;
+                    self.open_popup(Popup::PauseWarn(id), Hit::RowMain(id));
+                } else {
+                    let r = self.be.pause(id);
+                    self.check(r);
                 }
             }
-            Event::Failed(id, err) => {
-                if let Some(i) = self.engine.get(id) {
-                    let text = format!("{}: {}", view::display_name(&i), view::error_text(&err, lang));
-                    self.toast(2, text, Some(ToastAct::Retry(id)));
+            Main::Resume | Main::Retry => {
+                let r = self.be.resume(id);
+                self.check(r);
+            }
+            Main::StartNow => {
+                let r = self.be.start_now(id);
+                self.check(r);
+            }
+            Main::NewLink => self.open_popup(Popup::NewLink(id), Hit::RowMain(id)),
+            Main::Open => {
+                if let Some(p) = &i.path {
+                    self.sys.open(p);
+                }
+            }
+            Main::Again => self.download_again(&i),
+            Main::Busy => {}
+        }
+        self.refresh();
+    }
+
+    pub fn download_again(&mut self, i: &DownloadInfo) {
+        let req = AddRequest {
+            file_name: i.file_name.clone(),
+            dir: i.path.as_ref().and_then(|p| p.parent()).map(Path::to_path_buf),
+            referrer: i.referrer.clone(),
+            ..AddRequest::new(i.url.clone())
+        };
+        match self.be.add(req) {
+            Ok(_) => {
+                let _ = self.be.remove(i.id, false);
+                self.go(Page::Queue);
+            }
+            Err(e) => self.error(&e),
+        }
+        self.refresh();
+    }
+
+    pub fn pause_now(&mut self, id: DownloadId) {
+        let r = self.be.pause(id);
+        self.check(r);
+        self.popup = None;
+        self.refresh();
+    }
+
+    /// Removes rows (the popover decided about the files) and offers Undo.
+    pub fn remove(&mut self, ids: Vec<DownloadId>, delete_file: bool) {
+        let mut done = vec![];
+        let mut last = String::new();
+        for id in ids {
+            if let Some(i) = self.info(id) {
+                last = model::display_name(i);
+            }
+            match self.be.remove(id, delete_file) {
+                Ok(()) => done.push(id),
+                Err(e) => self.error(&e),
+            }
+        }
+        if !done.is_empty() {
+            let label = if done.len() == 1 { last } else { format!("{} {}", fmt::int(done.len() as i64, self.lang), self.t().files_n) };
+            self.undo = Some(Undo { ids: done, label, t0: anim::now() });
+        }
+        self.popup = None;
+        self.sel.clear();
+        self.expanded = None;
+        self.refresh();
+    }
+
+    pub fn undo_remove(&mut self) {
+        let Some(u) = self.undo.take() else { return };
+        for id in u.ids {
+            let r = self.be.undo_remove(id);
+            self.check(r);
+        }
+        self.refresh();
+    }
+
+    pub fn clear_finished(&mut self) {
+        let ids: Vec<DownloadId> = self.infos.iter().filter(|i| i.status == Status::Completed).map(|i| i.id).collect();
+        if ids.is_empty() {
+            return;
+        }
+        let n = ids.len();
+        self.remove(ids, false);
+        let label = format!("{}{}{} {}", self.t().cleared, fmt::sep(self.lang), fmt::int(n as i64, self.lang), self.t().files_n);
+        if let Some(u) = &mut self.undo {
+            u.label = label;
+        }
+    }
+
+    pub fn set_lane(&mut self, ids: &[DownloadId], lane: Lane) {
+        for id in ids {
+            let r = self.be.set_lane(*id, lane);
+            self.check(r);
+        }
+        self.popup = None;
+        self.refresh();
+    }
+
+    /// Alt+Up / Alt+Down: move a waiting row in the engine's queue.
+    pub fn reorder(&mut self, id: DownloadId, d: i32) {
+        let Some(pos) = self.infos.iter().position(|i| i.id == id) else { return };
+        let same_lane = |i: &DownloadInfo| i.lane == self.infos[pos].lane && i.status != Status::Completed;
+        let mut to = pos as i32;
+        loop {
+            to += d;
+            if to < 0 || to >= self.infos.len() as i32 {
+                return;
+            }
+            if same_lane(&self.infos[to as usize]) {
+                break;
+            }
+        }
+        let r = self.be.move_to(id, to as usize);
+        self.check(r);
+        self.refresh();
+    }
+
+    pub fn copy_link(&mut self, id: DownloadId) {
+        if let Some(u) = self.info(id).map(|i| i.url.clone()) {
+            self.sys.set_clipboard(&u);
+            let c = self.t().copied;
+            self.say(c);
+        }
+    }
+
+    pub fn pause_or_resume_sel(&mut self) {
+        for id in self.sel.clone() {
+            let Some(i) = self.info(id).cloned() else { continue };
+            let r = match model::row_state(&i) {
+                RowState::Running | RowState::Connecting | RowState::Retrying | RowState::Waiting => self.be.pause(id),
+                RowState::Paused | RowState::Failed | RowState::Later => self.be.resume(id),
+                _ => Ok(()),
+            };
+            self.check(r);
+        }
+        self.refresh();
+    }
+
+    // ---------------------------------------------------------------------------------------------------------
+    // popups
+
+    pub fn open_popup(&mut self, p: Popup, anchor_hit: Hit) {
+        let fallback = match anchor_hit {
+            Hit::RowMore(id) | Hit::Detail(id, _) => self.anchor_rect.get(&Hit::RowMain(id)).copied(),
+            _ => None,
+        };
+        let anchor = self.anchor_rect.get(&anchor_hit).copied().or(fallback).unwrap_or(R::new(self.mouse.0, self.mouse.1, 1.0, 1.0));
+        if self.popup.as_ref().is_some_and(|s| s.p == p) {
+            // a second click on the same button closes it
+            self.popup = None;
+            return;
+        }
+        self.popup = Some(PopupState { p, anchor, t0: anim::now() });
+    }
+
+    pub fn close_popup(&mut self) {
+        self.popup = None;
+    }
+
+    // ---------------------------------------------------------------------------------------------------------
+    // fields and keys
+
+    pub fn focus_field(&mut self, id: FieldId) {
+        if self.focus != Some(id) {
+            self.commit_field();
+            self.focus = Some(id);
+        }
+        let now = anim::now();
+        if let Some(st) = self.fields.map.get_mut(&id) {
+            st.last_input = now;
+        } else {
+            self.fields.get(id, String::new).last_input = now;
+        }
+    }
+
+    pub fn blur(&mut self) {
+        self.commit_field();
+        self.focus = None;
+        self.fptr = None;
+    }
+
+    /// A field lost the keys: settings fields apply what was typed.
+    fn commit_field(&mut self) {
+        let Some(id) = self.focus else { return };
+        crate::settings_view::commit(self, id);
+    }
+
+    /// Text in a field changed (typing, paste, clear).
+    pub fn field_changed(&mut self, id: FieldId) {
+        self.fields.clear_error(id);
+        if let Some(st) = self.fields.map.get_mut(&id) {
+            st.last_input = anim::now();
+        }
+        match id {
+            FieldId::Omni => {
+                self.omni_changed = anim::now();
+                let q = self.query();
+                if !q.is_empty() {
+                    self.scroll = [0.0; 2];
+                }
+                if !model::is_links(&self.fields.text(FieldId::Omni)) {
+                    self.omni_add = None;
+                }
+            }
+            FieldId::AddName(cid, i) => {
+                if let Some(c) = self.card_by_id_mut(cid) {
+                    if let Some(l) = c.links.get_mut(i) {
+                        l.named = true;
+                    }
                 }
             }
             _ => {}
         }
-        self.queue_refresh();
     }
 
-    fn tick(&self) {
-        let now = Instant::now();
-        let spark = {
-            let mut st = self.st.borrow_mut();
-            let running: Vec<f64> =
-                st.list.iter().filter(|i| i.status == Status::Running).map(|i| i.speed).collect();
-            if running.is_empty() {
-                if st.spark.is_empty() {
-                    None
-                } else {
-                    st.spark.clear();
-                    Some(String::new())
-                }
-            } else {
-                st.spark.push_back(running.iter().sum());
-                while st.spark.len() > SPARK_LEN {
-                    st.spark.pop_front();
-                }
-                let v: Vec<f64> = st.spark.iter().copied().collect();
-                Some(view::sparkline(&v))
-            }
-        };
-        if let Some(s) = spark {
-            self.win.set_spark(s.into());
-        }
-
-        let expired: Vec<i32> = self.st.borrow().toasts.iter().filter(|t| t.until <= now).map(|t| t.id).collect();
-        for id in expired {
-            self.drop_toast(id);
-        }
-        let due: Vec<(DownloadId, bool)> = {
-            let mut st = self.st.borrow_mut();
-            let due: Vec<_> = st.removing.iter().filter(|(_, r)| r.at <= now).map(|(id, r)| (*id, r.delete_file)).collect();
-            for (id, _) in &due {
-                st.removing.remove(id);
-            }
-            due
-        };
-        for (id, del) in due {
-            let _ = self.engine.remove(id, del);
-        }
-    }
-
-    fn flush_removals(&self) {
-        let all: Vec<(DownloadId, bool)> =
-            self.st.borrow_mut().removing.drain().map(|(id, r)| (id, r.delete_file)).collect();
-        for (id, del) in all {
-            let _ = self.engine.remove(id, del);
-        }
-    }
-
-    // ───── Row actions ─────
-
-    fn report(&self, r: rdm_core::Result<()>) {
-        if let Err(e) = r {
-            let lang = self.lang();
-            self.toast(2, view::error_text(&e.to_string(), lang), None);
-        }
-    }
-
-    fn primary(&self, id: DownloadId) {
-        let Some(i) = self.engine.get(id) else { return };
-        let r = match i.status {
-            Status::Running => self.engine.pause(id),
-            Status::Queued => self.engine.start_now(id),
-            Status::Paused | Status::Failed => self.engine.resume(id),
-            Status::Completed => {
-                self.folder(id);
-                Ok(())
-            }
-            Status::Verifying => Ok(()),
-        };
-        self.report(r);
-        self.queue_refresh();
-    }
-
-    fn open(&self, id: DownloadId) {
-        let Some(i) = self.engine.get(id) else { return };
-        match &i.path {
-            Some(p) if i.status == Status::Completed && p.exists() => os::open_path(p),
-            _ => self.folder(id),
-        }
-    }
-
-    fn folder(&self, id: DownloadId) {
-        let Some(i) = self.engine.get(id) else { return };
-        match &i.path {
-            Some(p) => os::show_in_folder(p),
-            None => os::open_path(&self.engine.settings().download_dir),
-        }
-    }
-
-    fn copy_link(&self, id: DownloadId) {
-        let Some(i) = self.engine.get(id) else { return };
-        if os::set_clipboard_text(&i.url) {
-            self.st.borrow_mut().clip_seen = i.url.clone();
-            let lang = self.lang();
-            self.toast(1, tr(lang, "Link copied", "لینک کپی شد").into(), None);
-        }
-    }
-
-    fn new_link(&self, id: DownloadId, url: &str) {
-        let url = view::links_in(url).into_iter().next().unwrap_or_else(|| url.trim().to_string());
-        let r = self.engine.set_url(id, &url).and_then(|_| match self.engine.get(id).map(|i| i.status) {
-            Some(Status::Paused | Status::Failed) => self.engine.resume(id),
-            _ => Ok(()),
-        });
-        self.report(r);
-        self.queue_refresh();
-    }
-
-    fn switch_lane(&self, id: DownloadId) {
-        let Some(i) = self.engine.get(id) else { return };
-        let lane = if i.lane == Lane::Later { Lane::Now } else { Lane::Later };
-        let r = self.engine.set_lane(id, lane);
-        self.report(r);
-        self.queue_refresh();
-    }
-
-    fn remove(&self, id: DownloadId, delete_file: bool) {
-        let Some(i) = self.engine.get(id) else { return };
-        let was_active = matches!(i.status, Status::Running | Status::Queued) && i.lane == Lane::Now;
-        if i.status == Status::Running {
-            let _ = self.engine.pause(id);
-        }
-        self.st.borrow_mut().removing.insert(id, Removal { delete_file, at: Instant::now() + UNDO_TIME, was_active });
-        self.win.set_expanded_id(-1);
-        let lang = self.lang();
-        let name = view::display_name(&i);
-        let text = match (delete_file, lang.fa()) {
-            (true, true) => format!("فایل حذف شد: {name}"),
-            (true, false) => format!("Deleted {name}"),
-            (false, true) => format!("از فهرست برداشته شد: {name}"),
-            (false, false) => format!("Removed {name}"),
-        };
-        self.toast(0, text, Some(ToastAct::Undo(id)));
-        self.refresh();
-    }
-
-    fn verify(&self, id: DownloadId, text: &str) {
-        let r = self.engine.verify(id, text.trim());
-        self.report(r);
-        self.queue_refresh();
-    }
-
-    fn set_item_limit(&self, id: DownloadId, index: i32) {
-        let limit = view::ITEM_LIMITS.get(index as usize).copied().unwrap_or(0);
-        let r = self.engine.set_speed_limit(id, limit);
-        self.report(r);
-        self.queue_refresh();
-    }
-
-    // ───── Toasts ─────
-
-    fn toast(&self, kind: i32, text: String, act: Option<ToastAct>) {
-        let lang = self.lang();
-        let action = match act {
-            Some(ToastAct::Undo(_)) => tr(lang, "Undo", "برگردان"),
-            Some(ToastAct::Open(_)) => tr(lang, "Open", "باز کن"),
-            Some(ToastAct::Retry(_)) => tr(lang, "Retry", "دوباره"),
-            None => "",
-        };
-        let id = {
-            let mut st = self.st.borrow_mut();
-            let id = st.next_toast;
-            st.next_toast += 1;
-            let time = if kind == 2 { TOAST_TIME * 2 } else { TOAST_TIME };
-            st.toasts.push(ToastEntry { id, until: Instant::now() + time, act });
-            id
-        };
-        self.toasts.push(ToastData { id, text: text.into(), kind, action: action.into(), target: 0 });
-        // Three at a time is plenty.
-        let oldest = {
-            let st = self.st.borrow();
-            (st.toasts.len() > 3).then(|| st.toasts[0].id)
-        };
-        if let Some(old) = oldest {
-            self.drop_toast(old);
-        }
-    }
-
-    fn drop_toast(&self, id: i32) {
-        let mut st = self.st.borrow_mut();
-        if let Some(pos) = st.toasts.iter().position(|t| t.id == id) {
-            st.toasts.remove(pos);
-            drop(st);
-            if pos < self.toasts.row_count() {
-                self.toasts.remove(pos);
-            }
-        }
-    }
-
-    fn toast_action(&self, id: i32) {
-        let act = {
-            let mut st = self.st.borrow_mut();
-            st.toasts.iter_mut().find(|t| t.id == id).and_then(|t| t.act.take())
-        };
-        self.drop_toast(id);
-        match act {
-            Some(ToastAct::Undo(did)) => {
-                let r = self.st.borrow_mut().removing.remove(&did);
-                if r.is_some_and(|r| r.was_active) {
-                    let _ = self.engine.resume(did);
-                }
-                self.refresh();
-            }
-            Some(ToastAct::Open(did)) => self.open(did),
-            Some(ToastAct::Retry(did)) => {
-                let r = self.engine.resume(did);
-                self.report(r);
-            }
-            None => {}
-        }
-    }
-
-    // ───── Adding ─────
-
-    fn query_edited(&self, text: &str) {
-        self.win.set_query_is_link(!view::links_in(text).is_empty());
-        self.queue_refresh();
-    }
-
-    fn query_accepted(&self, text: &str) {
-        let links = view::links_in(text);
+    /// The omnibox's links changed: a new add card with a probe per link.
+    pub fn omni_links_changed(&mut self) {
+        let links = model::parse_links(&self.fields.text(FieldId::Omni));
         if links.is_empty() {
+            self.omni_add = None;
             return;
         }
-        self.win.set_query(SharedString::new());
-        self.win.set_query_is_link(false);
-        self.open_add(links.into_iter().map(AddRequest::new).collect());
-        self.queue_refresh();
-    }
-
-    fn check_clipboard(&self) {
-        if !self.win.window().is_visible() || self.win.get_add_open() {
+        let same = self.omni_add.as_ref().is_some_and(|c| c.links.iter().map(|l| &l.url).eq(links.iter()));
+        if same {
             return;
         }
-        let Some(text) = os::clipboard_text() else { return };
-        let mut st = self.st.borrow_mut();
-        if text == st.clip_seen {
-            return;
-        }
-        st.clip_seen = text.clone();
-        let links: Vec<String> = if text.len() > 50_000 { vec![] } else { view::links_in(&text) };
-        // Skip what is already in the list.
-        let links: Vec<String> = links.into_iter().filter(|l| !st.list.iter().any(|i| &i.url == l)).collect();
-        let shown = match links.len() {
-            0 => String::new(),
-            1 => links[0].clone(),
-            n => {
-                if st.lang.fa() { format!("{} لینک", fmt::int(n as i64, st.lang)) } else { format!("{n} links") }
-            }
-        };
-        st.clip_links = links;
-        drop(st);
-        self.win.set_clip_url(shown.into());
+        let card = self.new_card(links, None, vec![], false);
+        self.omni_add = Some(card);
     }
 
-    fn use_clip(&self) {
-        let links = std::mem::take(&mut self.st.borrow_mut().clip_links);
-        self.win.set_clip_url(SharedString::new());
-        self.open_add(links.into_iter().map(AddRequest::new).collect());
+    pub fn new_card(&mut self, links: Vec<String>, referrer: Option<String>, headers: Vec<(String, String)>, browser: bool) -> AddCard {
+        self.new_card_with_probe(links, referrer, headers, browser, false)
     }
 
-    fn open_add(&self, reqs: Vec<AddRequest>) {
-        if reqs.is_empty() {
-            return;
-        }
-        let settings = self.engine.settings();
-        let generation = {
-            let mut st = self.st.borrow_mut();
-            st.add.generation += 1;
-            st.add.items = reqs.clone();
-            st.add.folder = None;
-            st.add.default_folder = settings.download_dir.clone();
-            st.add.generation
-        };
-        let w = &self.win;
-        w.set_settings_open(false);
-        w.set_speed_open(false);
-        w.set_later_open(false);
-        w.set_clip_url(SharedString::new());
-        w.set_add_more(false);
-        w.set_add_conns(settings.connections as i32);
-        w.set_add_checksum(SharedString::new());
-        let folder: SharedString = settings.download_dir.display().to_string().into();
-        if let [r] = reqs.as_slice() {
-            w.set_add_name(r.file_name.clone().unwrap_or_default().into());
-            w.set_add_info(AddInfo { state: 0, url: r.url.clone().into(), folder, ..Default::default() });
-            let engine = self.engine.clone();
-            let req = r.clone();
-            self.rt.spawn(async move {
-                let res = match tokio::time::timeout(Duration::from_secs(25), engine.inspect(&req)).await {
-                    Ok(Ok(p)) => Ok(p),
-                    Ok(Err(e)) => Err(e.to_string()),
-                    Err(_) => Err("the server did not answer".to_string()),
-                };
-                post(move |a| a.inspected(generation, res));
-            });
-        } else {
-            let mut list: Vec<String> = reqs
-                .iter()
-                .take(6)
-                .map(|r| r.file_name.clone().unwrap_or_else(|| view::name_from_url(&r.url)))
-                .collect();
-            if reqs.len() > 6 {
-                list.push("…".into());
+    pub fn new_card_with_probe(
+        &mut self,
+        links: Vec<String>,
+        referrer: Option<String>,
+        headers: Vec<(String, String)>,
+        browser: bool,
+        skip_first_probe: bool,
+    ) -> AddCard {
+        let now = anim::now();
+        let id = self.tag();
+        let mut out = vec![];
+        for (n, url) in links.into_iter().take(200).enumerate() {
+            let tag = self.tag();
+            if !(skip_first_probe && n == 0) {
+                let req = AddRequest { referrer: referrer.clone(), headers: headers.clone(), ..AddRequest::new(url.clone()) };
+                self.be.probe(req, tag);
             }
-            w.set_add_name(SharedString::new());
-            w.set_add_info(AddInfo {
-                state: 3,
-                count: reqs.len() as i32,
-                list: list.join("\n").into(),
-                folder,
-                ..Default::default()
-            });
+            self.fields.set(FieldId::AddName(id, n), &model::name_from_url(&url));
+            out.push(AddLink { url, probe: Probe::Pending(tag), on: true, named: false, shown_at: now });
         }
-        w.set_add_open(true);
+        let dups = out.first().map(|l| self.be.find_duplicates(&l.url, None)).unwrap_or_default();
+        self.fields.set(FieldId::AddChecksum(id), "");
+        self.fields.set(FieldId::AddLimit(id), "");
+        AddCard {
+            id,
+            links: out,
+            dir: None,
+            more: false,
+            connections: self.settings.connections,
+            paused: false,
+            dups,
+            t0: now,
+            browser,
+            withdrawn: None,
+            referrer,
+            headers,
+            scroll: 0.0,
+        }
     }
 
-    fn inspected(&self, generation: u64, res: Result<rdm_core::FileProbe, String>) {
-        let w = &self.win;
-        let lang = self.lang();
-        let folder = {
-            let mut st = self.st.borrow_mut();
-            if st.add.generation != generation || !w.get_add_open() {
-                return;
-            }
-            if let Ok(p) = &res {
-                st.add.default_folder = p.folder.clone();
-            }
-            st.add.folder.clone().unwrap_or_else(|| st.add.default_folder.clone())
-        };
-        let mut info = w.get_add_info();
-        info.folder = folder.display().to_string().into();
-        match res {
-            Ok(p) => {
-                if w.get_add_name().trim().is_empty() {
-                    w.set_add_name(p.file_name.clone().into());
-                }
-                info.state = 1;
-                info.name = p.file_name.into();
-                info.meta = p.size.map(|s| fmt::size(s, lang)).unwrap_or_else(|| tr(lang, "Unknown size", "حجم نامشخص").into()).into();
-                info.category = p.category.into();
-                info.resumable = p.resumable;
-            }
-            Err(e) => {
-                info.state = 2;
-                info.error = view::error_text(&e, lang).into();
-            }
-        }
-        w.set_add_info(info);
-    }
-
-    fn add_download(&self, later: bool) {
-        let w = &self.win;
-        let lang = self.lang();
-        let checksum = w.get_add_checksum().trim().to_string();
-        if !checksum.is_empty() && Checksum::parse(&checksum).is_none() {
-            self.toast(2, tr(lang, "That checksum isn't valid", "این چک‌سام معتبر نیست").into(), None);
-            return;
-        }
-        let (reqs, folder) = {
-            let mut st = self.st.borrow_mut();
-            st.add.generation += 1;
-            (std::mem::take(&mut st.add.items), st.add.folder.take())
-        };
-        let single = reqs.len() == 1;
-        let name = w.get_add_name().trim().to_string();
-        let conns = w.get_add_conns().clamp(1, 32) as usize;
-        let default_conns = self.engine.settings().connections;
-        let mut error = None;
-        for mut r in reqs {
-            if single {
-                if !name.is_empty() {
-                    r.file_name = Some(name.clone());
-                }
-                if !checksum.is_empty() {
-                    r.checksum = Some(checksum.clone());
+    pub fn on_probe(&mut self, tag: u64, r: Result<FileProbe, String>) {
+        let mut dup_names = vec![];
+        for c in self.omni_add.iter_mut().chain(self.asks.iter_mut().map(|a| &mut a.0)) {
+            let cid = c.id;
+            let mut matched = false;
+            for (n, l) in c.links.iter_mut().enumerate() {
+                if matches!(l.probe, Probe::Pending(t) if t == tag) {
+                    matched = true;
+                    match r {
+                        Ok(ref p) => {
+                            if !l.named {
+                                let name = p.file_name.clone();
+                                self.fields.set(FieldId::AddName(cid, n), &name);
+                            }
+                            l.probe = Probe::Ok(p.clone());
+                        }
+                        Err(ref e) => l.probe = Probe::Err(e.clone()),
+                    }
+                    l.shown_at = anim::now();
                 }
             }
-            if conns != default_conns {
-                r.connections = Some(conns);
-            }
-            if folder.is_some() {
-                r.dir = folder.clone();
-            }
-            r.start = if later { StartMode::Later } else { StartMode::Now };
-            if let Err(e) = self.engine.add(r) {
-                error = Some(e.to_string());
+            if matched
+                && c.links.len() == 1
+                && let Probe::Ok(p) = &c.links[0].probe
+            {
+                dup_names.push((cid, c.links[0].url.clone(), p.file_name.clone()));
             }
         }
-        w.set_add_open(false);
-        if let Some(e) = error {
-            self.toast(2, view::error_text(&e, lang), None);
-        } else if later {
-            let s = self.engine.settings().schedule;
-            let text = if s.enabled {
-                if lang.fa() {
-                    format!("در فهرست بعداً؛ ساعت {} شروع می‌شود", fmt::clock(s.start_minute as i64, lang))
+        // a finished file with the same name counts as a duplicate too
+        for (cid, url, name) in dup_names {
+            let d = self.be.find_duplicates(&url, Some(&name));
+            if let Some(c) = self.card_by_id_mut(cid) {
+                c.dups = d;
+            }
+        }
+    }
+
+    /// Download (or put on the Later list) what the card holds. `ask`: the card of an Add window.
+    pub fn add_from_card(&mut self, card: &AddCard, later: bool) -> Vec<AddRequest> {
+        let mut reqs = vec![];
+        let limit = fmt::parse_amount(&self.fields.text(FieldId::AddLimit(card.id))).map(|v| (v * 1024.0 * 1024.0) as u64).filter(|v| *v > 0);
+        let checksum = Some(self.fields.text(FieldId::AddChecksum(card.id))).filter(|s| !s.trim().is_empty());
+        for (n, l) in card.links.iter().enumerate() {
+            if !l.on {
+                continue;
+            }
+            let name = self.fields.text(FieldId::AddName(card.id, n));
+            reqs.push(AddRequest {
+                file_name: Some(name).filter(|s| !s.trim().is_empty()),
+                dir: card.dir.clone(),
+                referrer: card.referrer.clone(),
+                headers: card.headers.clone(),
+                checksum: checksum.clone(),
+                start: if later {
+                    StartMode::Later
+                } else if card.paused {
+                    StartMode::Paused
                 } else {
-                    format!("Saved for later. Starts at {}", fmt::clock(s.start_minute as i64, lang))
-                }
-            } else {
-                tr(lang, "Saved to the Later list", "در فهرست بعداً ذخیره شد").to_string()
-            };
-            self.toast(0, text, None);
+                    StartMode::Now
+                },
+                connections: (card.connections != self.settings.connections).then_some(card.connections),
+                speed_limit: limit,
+                route: Route::Default,
+                ..AddRequest::new(l.url.clone())
+            });
         }
-        let tab = w.get_tab();
-        if tab == 3 || (later && tab == 1) || (!later && tab == 2) {
-            w.set_tab(0);
+        if let Some(d) = &card.dir {
+            self.prefs.remember_dir(d);
+            self.save_prefs();
+        }
+        reqs
+    }
+
+    /// Enter in the omnibox, or its Download / Later button.
+    pub fn omni_submit(&mut self, later: bool) {
+        if self.omni_changed > 0.0 {
+            self.omni_changed = 0.0;
+            self.omni_links_changed();
+        }
+        let Some(card) = self.omni_add.clone() else {
+            let text = self.fields.text(FieldId::Omni);
+            if !text.trim().is_empty() && text.contains('/') && !model::is_links(&text) {
+                let m = self.t().bad_link;
+                self.fields.error(FieldId::Omni, m, anim::now());
+            }
+            return;
+        };
+        let reqs = self.add_from_card(&card, later);
+        let mut ok = 0;
+        for r in reqs {
+            match self.be.add(AddRequest { source: rdm_core::Source { kind: rdm_core::SourceKind::User, by: None }, ..r }) {
+                Ok(_) => ok += 1,
+                Err(e) => {
+                    self.fields.error(FieldId::Omni, &e, anim::now());
+                }
+            }
+        }
+        if ok > 0 {
+            self.fields.set(FieldId::Omni, "");
+            self.omni_add = None;
+            self.blur();
+            self.go(Page::Queue);
+            self.scroll[0] = 0.0;
         }
         self.refresh();
     }
 
-    fn add_cancel(&self) {
-        let mut st = self.st.borrow_mut();
-        st.add.generation += 1;
-        st.add.items.clear();
-        st.add.folder = None;
-        drop(st);
-        self.win.set_add_open(false);
+    /// Paste into the omnibox from anywhere (Ctrl+V outside a field).
+    pub fn paste_to_omni(&mut self) {
+        let Some(text) = self.sys.clipboard() else { return };
+        self.focus_field(FieldId::Omni);
+        let st = self.fields.get(FieldId::Omni, String::new);
+        st.f.select_all();
+        st.f.type_in(&text.replace(['\r', '\n'], " "), FieldId::Omni.max());
+        self.field_changed(FieldId::Omni);
+        self.omni_changed = 0.0;
+        self.omni_links_changed();
     }
 
-    fn add_folder(&self) {
-        let start = {
-            let st = self.st.borrow();
-            st.add.folder.clone().unwrap_or_else(|| st.add.default_folder.clone())
-        };
-        if let Some(p) = os::pick_folder(&start) {
-            let mut info = self.win.get_add_info();
-            info.folder = p.display().to_string().into();
-            self.win.set_add_info(info);
-            self.st.borrow_mut().add.folder = Some(p);
-        }
+    /// A link in the clipboard that is not in the list yet (for the omnibox's suggestion).
+    pub fn clipboard_link(&self) -> Option<String> {
+        let text = self.sys.clipboard()?;
+        let links = model::parse_links(&text);
+        let l = links.first()?.clone();
+        (!self.infos.iter().any(|i| i.url == l)).then_some(l)
     }
 
-    fn handle_request(&self, req: Request) -> Reply {
-        match req {
-            Request::Ping => Reply::ok(),
-            Request::Show => {
-                self.show_window();
-                Reply::ok()
-            }
-            Request::Quit => {
-                // Answer first, then leave.
-                Timer::single_shot(Duration::from_millis(50), || with_app(|a| a.quit()));
-                Reply::ok()
-            }
-            Request::Add { items, ask } => {
-                let reqs: Vec<AddRequest> = items
-                    .into_iter()
-                    .filter(|i| !i.url.trim().is_empty())
-                    .map(|i| AddRequest {
-                        url: i.url,
-                        file_name: i.file_name.filter(|n| !n.trim().is_empty()),
-                        referrer: i.referrer,
-                        headers: i.headers,
-                        ..Default::default()
-                    })
-                    .collect();
-                if reqs.is_empty() {
-                    return Reply::err("no links");
-                }
-                if ask && self.st.borrow().prefs.show_on_browser_add {
-                    self.show_window();
-                    self.open_add(reqs);
-                    return Reply::ok();
-                }
-                let lang = self.lang();
-                let mut ids = vec![];
-                let mut first = None;
-                for r in reqs {
-                    let name = r.file_name.clone().unwrap_or_else(|| view::name_from_url(&r.url));
-                    match self.engine.add(r) {
-                        Ok(id) => {
-                            ids.push(id.0);
-                            first.get_or_insert(name);
-                        }
-                        Err(e) => return Reply::err(e.to_string()),
-                    }
-                }
-                if let Some(name) = first {
-                    let text = if lang.fa() { format!("در حال دانلود: {name}") } else { format!("Downloading {name}") };
-                    self.toast(0, text, None);
-                }
-                self.queue_refresh();
-                Reply { ids, ..Reply::ok() }
-            }
-        }
+    // ---------------------------------------------------------------------------------------------------------
+    // settings helpers
+
+    pub fn set_theme_mode(&mut self, m: rdm_core::Theme) {
+        let mut s = self.settings.clone();
+        s.theme = m;
+        self.apply_settings(s);
+        self.restyle();
     }
 
-    // ───── Settings ─────
-
-    fn load_settings_ui(&self) {
-        let s = self.engine.settings();
-        let st = self.st.borrow();
-        let p = &st.prefs;
-        let w = &self.win;
-        w.set_s_lang(st.lang.fa() as i32);
-        w.set_s_theme(match p.theme {
-            ThemeMode::System => 0,
-            ThemeMode::Light => 1,
-            ThemeMode::Dark => 2,
-        });
-        w.set_s_folder(s.download_dir.display().to_string().into());
-        w.set_s_sort(s.sort_by_type);
-        w.set_s_conns(s.connections as i32);
-        w.set_s_at_once(s.max_concurrent as i32);
-        w.set_s_resume(s.resume_on_start);
-        let strip = |u: &str| u.split_once("://").map(|(_, r)| r.to_string()).unwrap_or_else(|| u.to_string());
-        let (kind, addr) = match &s.proxy {
-            ProxyConfig::System => (0, String::new()),
-            ProxyConfig::None => (1, String::new()),
-            ProxyConfig::Http { url } => (2, strip(url)),
-            ProxyConfig::Socks5 { url } => (3, strip(url)),
-        };
-        w.set_s_proxy_kind(kind);
-        w.set_s_proxy_address(addr.into());
-        w.set_s_autostart(p.autostart);
-        w.set_s_tray(p.keep_in_tray);
-        w.set_s_show_browser(p.show_on_browser_add);
-        w.set_browser_ready(st.browser_ready);
-        let sc = &s.schedule;
-        w.set_sch_on(sc.enabled);
-        w.set_sch_start(sc.start_minute as i32);
-        w.set_sch_has_stop(sc.stop_minute.is_some());
-        w.set_sch_stop(sc.stop_minute.unwrap_or(8 * 60) as i32);
-        w.set_sch_days(model(Weekday::ALL.iter().map(|d| sc.days.contains(d)).collect()));
+    pub fn set_accent(&mut self, i: usize) {
+        self.prefs.accent = ACCENTS[i.min(ACCENTS.len() - 1)].0.into();
+        self.save_prefs();
+        self.restyle();
     }
 
-    fn settings_changed(&self) {
-        let w = &self.win;
-        {
-            let mut st = self.st.borrow_mut();
-            let autostart = w.get_s_autostart();
-            if st.prefs.autostart != autostart {
-                os::set_autostart(autostart);
-            }
-            st.lang = lang_of(w.get_s_lang() == 1);
-            let p = &mut st.prefs;
-            p.language = if w.get_s_lang() == 1 { "fa".into() } else { "en".into() };
-            p.theme = match w.get_s_theme() {
-                1 => ThemeMode::Light,
-                2 => ThemeMode::Dark,
-                _ => ThemeMode::System,
-            };
-            p.autostart = autostart;
-            p.keep_in_tray = w.get_s_tray();
-            p.show_on_browser_add = w.get_s_show_browser();
-            p.save(&self.data_dir);
-        }
-        self.apply_look();
-
-        let old = self.engine.settings();
-        let mut s = old.clone();
-        let folder = w.get_s_folder().trim().to_string();
-        if !folder.is_empty() {
-            s.download_dir = PathBuf::from(folder);
-        }
-        s.sort_by_type = w.get_s_sort();
-        s.connections = w.get_s_conns().clamp(1, 32) as usize;
-        s.max_concurrent = w.get_s_at_once().clamp(1, 10) as usize;
-        s.resume_on_start = w.get_s_resume();
-        let kind = w.get_s_proxy_kind();
-        let addr = w.get_s_proxy_address().trim().to_string();
-        s.proxy = match kind {
-            0 => ProxyConfig::System,
-            1 => ProxyConfig::None,
-            _ if addr.is_empty() => old.proxy.clone(),
-            2 => ProxyConfig::Http { url: if addr.contains("://") { addr } else { format!("http://{addr}") } },
-            _ => ProxyConfig::Socks5 { url: if addr.contains("://") { addr } else { format!("socks5h://{addr}") } },
-        };
-        if s != old && self.engine.update_settings(s.clone()).is_err() {
-            // Most likely a proxy address that is still being typed.
-            s.proxy = old.proxy.clone();
-            if s != old {
-                let r = self.engine.update_settings(s);
-                self.report(r);
-            }
-        }
-        self.queue_refresh();
+    pub fn set_global_limit(&mut self, bps: u64) {
+        let r = self.be.set_global_limit(bps);
+        self.check(r);
+        self.popup = None;
+        self.refresh();
     }
 
-    fn pick_folder(&self) {
-        let current = PathBuf::from(self.win.get_s_folder().to_string());
-        if let Some(p) = os::pick_folder(&current) {
-            self.win.set_s_folder(p.display().to_string().into());
-            self.settings_changed();
-        }
+    pub fn set_later_end(&mut self, a: LaterEndAction) {
+        let mut s = self.settings.clone();
+        s.later_end_action = a;
+        self.apply_settings(s);
     }
 
-    fn get_extension(&self) {
-        let lang = self.lang();
-        let dir = std::env::current_exe().ok().and_then(|e| e.parent().map(|p| p.join("extension")));
-        match dir.filter(|d| d.exists()) {
-            Some(d) => {
-                os::open_path(&d);
-                self.toast(
-                    0,
-                    tr(
-                        lang,
-                        "In Chrome or Edge: Extensions → Developer mode → Load unpacked → pick this folder",
-                        "در کروم یا اج: افزونه‌ها ← حالت توسعه‌دهنده ← Load unpacked ← همین پوشه",
-                    )
-                    .into(),
-                    None,
-                );
-            }
-            None => self.toast(2, tr(lang, "The extension folder is missing", "پوشهٔ افزونه پیدا نشد").into(), None),
+    pub fn set_sort(&mut self, s: Sort) {
+        self.sort = s;
+        self.prefs.sort = match s {
+            Sort::Newest => "newest",
+            Sort::Oldest => "oldest",
+            Sort::Name => "name",
+            Sort::Size => "size",
         }
+        .into();
+        self.save_prefs();
+        self.popup = None;
     }
 
-    fn set_speed(&self, index: i32) {
-        let limit = view::GLOBAL_LIMITS.get(index as usize).copied().unwrap_or(0);
-        let r = self.engine.set_global_speed_limit(limit);
-        self.report(r);
-        self.queue_refresh();
-    }
-
-    fn schedule_changed(&self) {
-        let w = &self.win;
-        let days_on: Vec<bool> = w.get_sch_days().iter().collect();
-        let mut days: Vec<Weekday> =
-            Weekday::ALL.iter().zip(days_on.iter()).filter(|(_, on)| **on).map(|(d, _)| *d).collect();
-        if days.len() == 7 {
-            days.clear();
-        }
-        let mut s = self.engine.settings();
-        s.schedule = Schedule {
-            enabled: w.get_sch_on(),
-            start_minute: w.get_sch_start().clamp(0, 24 * 60 - 1) as u16,
-            stop_minute: w.get_sch_has_stop().then(|| w.get_sch_stop().clamp(0, 24 * 60 - 1) as u16),
-            days,
-        };
-        let r = self.engine.update_settings(s);
-        self.report(r);
-        self.queue_refresh();
+    pub fn note_browser(&mut self) {
+        self.prefs.browser_seen = chrono::Local::now().timestamp();
+        self.save_prefs();
     }
 }
 
-/// Updates the list model in place when only the contents changed, so rows
-/// keep their state and animations.
-fn sync_items(model: &VecModel<DlItem>, fresh: Vec<DlItem>) {
-    let same_rows = model.row_count() == fresh.len() && model.iter().zip(&fresh).all(|(a, b)| a.id == b.id);
-    if !same_rows {
-        model.set_vec(fresh);
-        return;
-    }
-    for (i, it) in fresh.into_iter().enumerate() {
-        if model.row_data(i).is_none_or(|old| !view::same_item(&old, &it)) {
-            model.set_row_data(i, it);
+// rects of hits from the last frame (anchors for popups) and the pointer, kept on the app for actions
+impl App {
+    pub fn set_frame_hits(&mut self, hits: &[(R, Hit)], mouse: (f32, f32)) {
+        self.anchor_rect.clear();
+        for (r, h) in hits {
+            self.anchor_rect.insert(*h, *r);
         }
+        self.mouse = mouse;
     }
 }

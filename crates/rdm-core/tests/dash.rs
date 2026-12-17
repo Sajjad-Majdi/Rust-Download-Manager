@@ -282,3 +282,19 @@ async fn live_and_drm_lists_are_refused() {
     assert!(b.error.unwrap_or_default().contains("protected"));
     e.shutdown().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn mismatched_xml_tag_is_rejected() {
+    let root = temp_dir("dash-badxml");
+    let mut files = HashMap::new();
+    files.insert(
+        "/x/bad.mpd".to_string(),
+        br#"<MPD type="static"><Period><AdaptationSet mimeType="video/mp4"></Period></AdaptationSet></MPD>"#.to_vec(),
+    );
+    let base = serve(site(files, 0));
+    let e = engine(&root, |_| {});
+    let id = e.add(AddRequest::new(format!("{base}/x/bad.mpd"))).unwrap();
+    let info = wait_for(&e, id, 20, |i| i.status == Status::Failed).await;
+    assert_eq!(info.status, Status::Failed);
+    e.shutdown().await;
+}

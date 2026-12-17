@@ -383,7 +383,7 @@ impl Failure {
         Failure::new(ErrorKind::Network, msg)
     }
 
-    fn disk(e: &std::io::Error) -> Failure {
+    pub(crate) fn disk(e: &std::io::Error) -> Failure {
         let full = e.kind() == std::io::ErrorKind::StorageFull || e.raw_os_error() == Some(112);
         if full {
             Failure::new(ErrorKind::DiskFull, "the disk is full")
@@ -464,7 +464,15 @@ async fn run_once(job: &mut Job) -> Result<(), Stop> {
                 None => None,
             };
             if probe.final_url != job.rec.url {
-                job.rec.final_url = Some(probe.final_url.clone());
+                let mut f = probe.final_url.clone();
+                // Preserve local fragment (e.g. #rdm-video=<id>) across HTTP redirects.
+                if !f.contains('#')
+                    && let Some((_, frag)) = job.rec.url.split_once('#')
+                {
+                    f.push('#');
+                    f.push_str(frag);
+                }
+                job.rec.final_url = Some(f);
             }
             return run_stream(job, text).await;
         }
@@ -699,19 +707,59 @@ pub(crate) async fn inspect(
     referrer: Option<&str>,
     file_name: Option<&str>,
 ) -> Result<crate::types::FileProbe, String> {
+    inspect_with_timeout(client, settings, url, headers, referrer, file_name, Duration::from_secs(20)).await
+}
+
+pub(crate) async fn inspect_with_timeout(
+    client: &Client,
+    settings: &Settings,
+    url: &str,
+    headers: &[(String, String)],
+    referrer: Option<&str>,
+    file_name: Option<&str>,
+    timeout: Duration,
+) -> Result<crate::types::FileProbe, String> {
     let req = http::request(client, url, headers, referrer, Some((0, Some(0))), None);
-    let resp = tokio::time::timeout(Duration::from_secs(20), req.send())
+    let mut resp = tokio::time::timeout(timeout, req.send())
         .await
         .map_err(|_| "the server did not answer".to_string())?
         .map_err(|e| describe(&e))?;
-    let code = resp.status().as_u16();
-    if !(code == 200 || code == 206) {
+    if is_filter_page(&resp) {
+        return Err("the site is blocked on this network (a filter page came back)".into());
+    }
+    let mut code = resp.status().as_u16();
+    let mut zero_byte = false;
+    if code == 416
+        && resp
+            .headers()
+            .get(CONTENT_RANGE)
+            .and_then(|v| v.to_str().ok())
+            .and_then(http::parse_unsatisfied_total)
+            == Some(0)
+    {
+        zero_byte = true;
+    } else if matches!(code, 400 | 405 | 416 | 501) {
+        // Some servers/CDNs reject Range: bytes=0-0 (e.g. playlists); retry without Range.
+        drop(resp);
+        let req2 = http::request(client, url, headers, referrer, None, None);
+        resp = tokio::time::timeout(timeout, req2.send())
+            .await
+            .map_err(|_| "the server did not answer".to_string())?
+            .map_err(|e| describe(&e))?;
+        if is_filter_page(&resp) {
+            return Err("the site is blocked on this network (a filter page came back)".into());
+        }
+        code = resp.status().as_u16();
+    }
+    if !zero_byte && !(code == 200 || code == 206) {
         return Err(http::status_text(code));
     }
     let final_url = resp.url().to_string();
     let h = resp.headers();
     let mime = h.get(CONTENT_TYPE).and_then(|v| v.to_str().ok()).map(str::to_string);
-    let (size, resumable) = if code == 206 {
+    let (size, resumable) = if zero_byte {
+        (Some(0), false)
+    } else if code == 206 {
         match h.get(CONTENT_RANGE).and_then(|v| v.to_str().ok()).and_then(http::parse_content_range) {
             Some((0, _, t)) => (t, t.is_some()),
             _ => (None, false),
@@ -836,7 +884,7 @@ fn prepare_file(job: &mut Job, p: &Probe) -> Result<(), Stop> {
     let id = rec.id;
     let sink = job.sink.clone();
     let mut tries = 0;
-    let (path, file) = loop {
+    let (path, part, file) = loop {
         let path = filename::unique_path(&dir, &name, |c| {
             c.exists() || part_path(c).exists() || sink.path_taken(id, c)
         });
@@ -844,7 +892,7 @@ fn prepare_file(job: &mut Job, p: &Probe) -> Result<(), Stop> {
         probe_rec.id = id;
         let part = probe_rec.part_file().expect("path set");
         match OpenOptions::new().write(true).create_new(true).open(&part) {
-            Ok(f) => break (path, f),
+            Ok(f) => break (path, part, f),
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && tries < 100 => {
                 tries += 1;
                 if staged.is_some() {
@@ -863,7 +911,11 @@ fn prepare_file(job: &mut Job, p: &Probe) -> Result<(), Stop> {
         if p.resumable {
             sys_io::set_sparse(&file, true);
         }
-        file.set_len(t).map_err(|e| Stop::Fatal(Failure::disk(&e)))?;
+        if let Err(e) = file.set_len(t) {
+            drop(file);
+            let _ = std::fs::remove_file(&part);
+            return Err(Stop::Fatal(Failure::disk(&e)));
+        }
     }
 
     rec.file_name = Some(path.file_name().unwrap().to_string_lossy().into_owned());
@@ -1085,16 +1137,17 @@ async fn transfer(job: &mut Job, mut first: Option<Response>) -> Result<(), Stop
                         .max_by_key(|s| s.left())
                         .cloned()
                 {
-                    let (from, to) = (orig.written(), orig.end());
-                    let twin = Seg::new(from, to);
-                    orig.no_split();
-                    twin.no_split();
-                    dup_budget = dup_budget.saturating_sub(to - from);
-                    let per_conn = (win_speed / set.len().max(1) as f64).max(1.0);
-                    job.live.segs.lock().unwrap().push(twin.clone());
-                    workers.spawn(&mut set, ctx.clone(), twin.clone(), None, &stop);
-                    job.sink.log(format!("#{id} endgame: a second connection races the last {} KB", (to - from) / 1024));
-                    twins.push(Twin { orig, twin, started: now, est_secs: (to - from) as f64 / per_conn });
+                    if let Some((from, to)) = orig.remaining_range().filter(|&(f, t)| f < t) {
+                        let twin = Seg::new(from, to);
+                        orig.no_split();
+                        twin.no_split();
+                        dup_budget = dup_budget.saturating_sub(to - from);
+                        let per_conn = (win_speed / set.len().max(1) as f64).max(1.0);
+                        job.live.segs.lock().unwrap().push(twin.clone());
+                        workers.spawn(&mut set, ctx.clone(), twin.clone(), None, &stop);
+                        job.sink.log(format!("#{id} endgame: a second connection races the last {} KB", (to - from) / 1024));
+                        twins.push(Twin { orig, twin, started: now, est_secs: (to - from) as f64 / per_conn });
+                    }
                 }
 
                 let due = last_durable.elapsed() >= checkpoint_every
@@ -1143,7 +1196,13 @@ async fn transfer(job: &mut Job, mut first: Option<Response>) -> Result<(), Stop
                         continue;
                     }
                     if won_by_twin {
-                        // The racer failed: the first connection still has it.
+                        // The racer failed: drop its duplicate range; the first connection still has it.
+                        seg.close_at_written();
+                        continue;
+                    }
+                    if workers.active.iter().any(|s| Arc::ptr_eq(s, &t.twin)) {
+                        // The original failed while the racer is still alive: hand the tail to the racer.
+                        seg.close_at_written();
                         continue;
                     }
                 }
@@ -1344,9 +1403,15 @@ pub(crate) fn move_file(from: &Path, to: &Path) -> std::io::Result<()> {
         // ERROR_NOT_SAME_DEVICE / EXDEV
         Err(e) if e.raw_os_error() == Some(17) || e.raw_os_error() == Some(18) => {
             let tmp = part_path(to);
-            std::fs::copy(from, &tmp)?;
-            std::fs::File::open(&tmp)?.sync_all()?;
-            std::fs::rename(&tmp, to)?;
+            let copied = (|| -> std::io::Result<()> {
+                std::fs::copy(from, &tmp)?;
+                std::fs::File::open(&tmp)?.sync_all()?;
+                std::fs::rename(&tmp, to)
+            })();
+            if let Err(e) = copied {
+                let _ = std::fs::remove_file(&tmp);
+                return Err(e);
+            }
             std::fs::remove_file(from)
         }
         Err(e) => Err(e),
@@ -1462,11 +1527,15 @@ async fn worker(ctx: Arc<WorkerCtx>, seg: &Seg, mut resp: Option<Response>, stop
         }
         // Drop bytes from a broken try that never reached the disk.
         let dropped = seg.reset_claim();
-        ctx.live.downloaded.fetch_sub(dropped, Ordering::Relaxed);
+        if dropped > 0 {
+            let _ = ctx.live.downloaded.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |v| Some(v.saturating_sub(dropped)));
+        }
         if !ctx.resumable && resp.is_none() {
             // No ranges: every new connection starts at byte 0.
             let had = seg.rewind();
-            ctx.live.downloaded.fetch_sub(had, Ordering::Relaxed);
+            if had > 0 {
+                let _ = ctx.live.downloaded.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |v| Some(v.saturating_sub(had)));
+            }
         }
 
         let response = match resp.take() {
@@ -1530,6 +1599,9 @@ enum RangeErr {
 async fn open_range(ctx: &WorkerCtx, seg: &Seg, stop: &CancellationToken) -> Result<Option<Response>, RangeErr> {
     let pos = seg.written();
     let end = seg.end();
+    if end != u64::MAX && pos >= end {
+        return Ok(None);
+    }
     let range = ctx.resumable.then(|| (pos, (end != u64::MAX).then(|| end - 1)));
     let (url, pinned) = ctx.current_url();
     let req = http::request(&ctx.client, url, &ctx.headers, ctx.referrer.as_deref(), range, ctx.if_range.as_deref());

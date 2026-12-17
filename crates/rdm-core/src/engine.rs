@@ -164,6 +164,8 @@ struct SavedHistory {
 struct Loaded {
     meta: Value,
     records: Vec<Record>,
+    /// True when the primary file was corrupt and we fell back to `.bak` or empty.
+    restored: bool,
 }
 
 fn now_ts() -> i64 {
@@ -193,7 +195,7 @@ fn load_list(store: &Store, log: &Log, name: &str) -> Result<Option<Loaded>> {
                 store.keep_broken(name, &bytes);
                 log.write(format!("{name}: skipped {bad} unreadable record(s); a copy of the file was kept"));
             }
-            Ok(Some(loaded))
+            Ok(Some(Loaded { meta: loaded.meta, records: loaded.records, restored: bad > 0 }))
         }
         Err(ParseErr::Newer(v)) => Err(Error::StateUnreadable(format!(
             "{name} was written by a newer RDM (format {v}); update RDM"
@@ -205,9 +207,9 @@ fn load_list(store: &Store, log: &Log, name: &str) -> Result<Option<Loaded>> {
                 && let Ok((loaded, _)) = parse_list(&b)
             {
                 log.write(format!("{name}: restored from the backup copy"));
-                return Ok(Some(loaded));
+                return Ok(Some(Loaded { meta: loaded.meta, records: loaded.records, restored: true }));
             }
-            Ok(Some(Loaded { meta: Value::Null, records: vec![] }))
+            Ok(Some(Loaded { meta: Value::Null, records: vec![], restored: true }))
         }
     }
 }
@@ -236,7 +238,7 @@ fn parse_list(bytes: &[u8]) -> std::result::Result<(Loaded, usize), ParseErr> {
             }
         }
     }
-    Ok((Loaded { meta: v, records }, bad))
+    Ok((Loaded { meta: v, records, restored: false }, bad))
 }
 
 impl Engine {
@@ -262,6 +264,10 @@ impl Engine {
         // The download list: two files since format 2, one before.
         let active = load_list(&store, &log, ACTIVE_FILE)?;
         let history = load_list(&store, &log, HISTORY_FILE)?;
+        let active_restored = active.as_ref().is_some_and(|l| l.restored);
+        let history_restored = history.as_ref().is_some_and(|l| l.restored);
+        let active_clean = active.as_ref().is_some_and(|l| !l.restored);
+        let history_clean = history.as_ref().is_some_and(|l| !l.restored);
         let migrating = active.is_none() && history.is_none();
         let (meta, mut records) = match (active, history) {
             (None, None) => match load_list(&store, &log, LEGACY_FILE)? {
@@ -282,8 +288,12 @@ impl Engine {
             }
         };
         if !migrating {
-            store.backup(ACTIVE_FILE);
-            store.backup(HISTORY_FILE);
+            if active_clean {
+                store.backup(ACTIVE_FILE);
+            }
+            if history_clean {
+                store.backup(HISTORY_FILE);
+            }
         }
         let saved_order: Vec<DownloadId> =
             meta.get("order").and_then(|o| serde_json::from_value(o.clone()).ok()).unwrap_or_default();
@@ -352,8 +362,8 @@ impl Engine {
                 later_counts: (0, 0),
                 later_had_work: false,
                 sched_in_window: false,
-                dirty: migrating,
-                history_dirty: migrating,
+                dirty: migrating || active_restored,
+                history_dirty: migrating || history_restored,
                 closing: false,
                 awake: None,
                 undo: vec![],
@@ -549,6 +559,7 @@ impl Engine {
             return Ok(());
         }
         item.rec.lane = Lane::Now;
+        item.rec.auto_retries = 0;
         item.retry_at = None;
         inner.start_item(&mut st, id);
         Ok(())
@@ -569,6 +580,7 @@ impl Engine {
                     item.rec.status = Status::Queued;
                     item.rec.error = None;
                     item.rec.error_kind = None;
+                    item.rec.auto_retries = 0;
                     item.retry_at = None;
                     st.dirty = true;
                 }
@@ -626,10 +638,20 @@ impl Engine {
         headers: Option<Vec<(String, String)>>,
     ) -> Result<()> {
         let parsed = parse_link(url)?;
+        {
+            let st = self.inner.state.lock().unwrap();
+            let item = st.items.get(&id).ok_or(Error::NotFound(id))?;
+            if item.run.is_some() {
+                return Err(Error::File("pause the download first".into()));
+            }
+        }
         self.inner.with_item(id, |st, item| {
             if item.run.is_none() {
                 item.rec.url = parsed.to_string();
                 item.rec.final_url = None;
+                if let Some(ref mut s) = item.rec.stream {
+                    s.media_url = parsed.to_string();
+                }
                 if let Some(r) = referrer.filter(|r| !r.is_empty()) {
                     item.rec.referrer = Some(r);
                 }
@@ -763,10 +785,29 @@ impl Engine {
         if target == old {
             return Ok(());
         }
-        if target.exists() || part_path(&target).exists() {
+        let same_file_ci = cfg!(windows)
+            && old.parent() == Some(new_dir.as_path())
+            && old.file_name().is_some_and(|o| o.to_string_lossy().to_lowercase() == new_name.to_lowercase());
+        if !same_file_ci && (target.exists() || part_path(&target).exists()) {
             return Err(Error::File(format!("{} already exists", target.display())));
         }
+        let target_taken = st.items.values().any(|other| {
+            other.rec.id != id
+                && other.rec.status != Status::Completed
+                && other.rec.path.as_deref().is_some_and(|p| {
+                    if cfg!(windows) {
+                        p.to_string_lossy().eq_ignore_ascii_case(&target.to_string_lossy())
+                    } else {
+                        p == target
+                    }
+                })
+        });
+        if !same_file_ci && target_taken {
+            return Err(Error::File(format!("{} is already used by another download", target.display())));
+        }
         std::fs::create_dir_all(&new_dir).map_err(|e| Error::File(format!("can't create {}: {e}", new_dir.display())))?;
+        let item = st.items.get_mut(&id).ok_or(Error::NotFound(id))?;
+        let rec = &mut item.rec;
         let done = rec.status == Status::Completed;
         let from = if done { old.clone() } else { rec.part_file().expect("has a path") };
         let moved = Record { path: Some(target.clone()), ..rec.clone() };
@@ -825,11 +866,37 @@ impl Engine {
     /// downloading it. For showing details before the user commits.
     pub async fn inspect(&self, req: &AddRequest) -> Result<crate::types::FileProbe> {
         let url = parse_link(&req.url)?;
-        let (client, settings) = {
+        let (client, alt_client, settings) = {
             let mut st = self.inner.state.lock().unwrap();
-            (st.client_for(&req.route), st.settings.clone())
+            let host = url.host_str().map(str::to_ascii_lowercase).unwrap_or_default();
+            let proxy_set = match &st.settings.proxy {
+                crate::ProxyConfig::None => false,
+                crate::ProxyConfig::System => sys::system_proxy_on(),
+                _ => true,
+            };
+            if req.route == Route::Default && st.settings.smart_route && proxy_set {
+                let needs_proxy = self.inner.routes.lock().unwrap().get(&host).copied();
+                if needs_proxy == Some(true) {
+                    (st.client.clone(), None, st.settings.clone())
+                } else {
+                    (st.client_for(&Route::Direct), Some(st.client.clone()), st.settings.clone())
+                }
+            } else {
+                (st.client_for(&req.route), None, st.settings.clone())
+            }
         };
         let name = req.file_name.as_deref().map(str::trim).filter(|s| !s.is_empty());
+        if let Some(proxy) = alt_client {
+            let direct_timeout = Duration::from_secs(settings.read_timeout_secs.min(8));
+            match download::inspect_with_timeout(&client, &settings, url.as_str(), &req.headers, req.referrer.as_deref(), name, direct_timeout).await {
+                Ok(p) => return Ok(p),
+                Err(_) => {
+                    return download::inspect(&proxy, &settings, url.as_str(), &req.headers, req.referrer.as_deref(), name)
+                        .await
+                        .map_err(Error::Http);
+                }
+            }
+        }
         download::inspect(&client, &settings, url.as_str(), &req.headers, req.referrer.as_deref(), name)
             .await
             .map_err(Error::Http)
@@ -864,8 +931,14 @@ impl Engine {
         let item = st.items.get_mut(&id).ok_or(Error::NotFound(id))?;
         item.rec.checksum = Some(ck);
         item.rec.checksum_ok = None;
-        if item.rec.status == Status::Completed {
+        let done = item.rec.status == Status::Completed;
+        st.dirty = true;
+        st.history_dirty |= done;
+        if done {
             self.inner.clone().verify_item(&mut st, id);
+        } else {
+            drop(st);
+            self.inner.emit(Event::Changed(id));
         }
         Ok(())
     }
@@ -890,8 +963,12 @@ impl Engine {
                 })
                 .collect()
         };
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
         for h in handles {
-            let _ = tokio::time::timeout(Duration::from_secs(10), h).await;
+            let left = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if tokio::time::timeout(left, h).await.is_err() {
+                break;
+            }
         }
         self.inner.shutdown.cancel();
         let undo: Vec<Removed> = {
@@ -1211,7 +1288,9 @@ impl Inner {
             st.later_counts.1 += count.1;
         }
         st.dirty = true;
-        st.history_dirty = true;
+        if st.items.get(&id).is_some_and(|i| i.rec.status == Status::Completed) {
+            st.history_dirty = true;
+        }
         drop(st);
         if let Some(e) = event {
             self.emit(e);
@@ -1280,12 +1359,17 @@ impl Inner {
             };
             self.log.write(format!("#{} checked: {}", id.0, if item.rec.checksum_ok == Some(true) { "ok" } else { "not ok" }));
             if in_later {
-                st.later_counts.0 += 1;
+                if item.rec.checksum_ok == Some(false) {
+                    st.later_counts.1 += 1;
+                } else {
+                    st.later_counts.0 += 1;
+                }
             }
             st.dirty = true;
             st.history_dirty = true;
             drop(st);
             self.emit(event);
+            self.wake.notify_one();
         });
     }
 
@@ -1429,7 +1513,10 @@ impl Inner {
         if st.later_open {
             let has_later = st.items.values().any(|i| {
                 i.rec.lane == Lane::Later
-                    && (i.run.is_some() || i.rec.status == Status::Queued || i.retry_at.is_some())
+                    && (i.run.is_some()
+                        || i.rec.status == Status::Queued
+                        || i.rec.status == Status::Verifying
+                        || i.retry_at.is_some())
             });
             if !has_later {
                 if st.later_had_work {

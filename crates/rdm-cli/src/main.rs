@@ -191,6 +191,9 @@ fn parse(cmd: &str, args: &[String]) -> Result<Cmd, Option<String>> {
             "--wait" => wait = true,
             "--timeout" => {
                 let s: f64 = val(a)?.parse().map_err(|_| Some("bad timeout".to_string()))?;
+                if !s.is_finite() || s < 0.0 {
+                    return Err(Some("bad timeout".to_string()));
+                }
                 timeout = Some((s * 1000.0) as u64);
             }
             "--state" => states.push(val(a)?),
@@ -335,7 +338,7 @@ fn keep_handles_private() {
         // SAFETY: plain calls on our own standard handles.
         unsafe {
             let h = GetStdHandle(which);
-            if !h.is_null() {
+            if !h.is_null() && h as isize != -1 {
                 SetHandleInformation(h, HANDLE_FLAG_INHERIT, 0);
             }
         }
@@ -431,7 +434,7 @@ fn parse_size(s: &str) -> Option<u64> {
         'G' => (&s[..s.len() - 1], 1024.0 * 1024.0 * 1024.0),
         _ => (s, 1.0),
     };
-    num.trim().parse::<f64>().ok().filter(|n| *n >= 0.0).map(|n| (n * mul) as u64)
+    num.trim().parse::<f64>().ok().filter(|n| n.is_finite() && *n >= 0.0).map(|n| (n * mul) as u64)
 }
 
 /// `rdm daemon`: the engine and the pipe with no window, for machines

@@ -42,7 +42,7 @@
     "message": "گرفتن دانلودهای مرورگر"
   },
   "catchHint": {
-    "message": "دانلودها به RDM می‌روند. اگر RDM نگیرد، در مرورگر می‌مانند."
+    "message": "دانلودها به RDM می‌روند. با Alt+کلیک روی لینک، دانلود در مرورگر می‌ماند."
   },
   "openRdm": {
     "message": "باز کردن RDM"
@@ -100,5 +100,62 @@
   },
   "saved": {
     "message": "ذخیره شد"
+  },
+  "menuDownloadAll": {
+    "message": "دانلود همه لینک‌ها با RDM"
+  },
+  "qualities": {
+    "message": "انتخاب کیفیت"
+  },
+  "noQualities": {
+    "message": "اینجا ویدیویی نیست که RDM بتواند ذخیره کند"
+  },
+  "audioOnly": {
+    "message": "صدا"
+  },
+  "best": {
+    "message": "ویدیو"
+  },
+  "downloadAll": {
+    "message": "دانلود همه لینک‌های این صفحه"
+  },
+  "noLinks": {
+    "message": "این صفحه لینکی ندارد"
+  },
+  "sending": {
+    "message": "در حال ارسال…"
+  },
+  "drmProtected": {
+    "message": "ویدیوی محافظت‌شده (DRM) قابل دانلود نیست"
+  },
+  "liveNotSupported": {
+    "message": "پخش زنده قابل دانلود نیست"
+  },
+  "unsupportedStream": {
+    "message": "این قالب استریم هنوز پشتیبانی نمی‌شود"
+  },
+  "videoOnly": {
+    "message": "فقط ویدیو"
+  },
+  "reloadPage": {
+    "message": "صفحه را دوباره بارگیری کنید"
+  },
+  "checkingMore": {
+    "message": "در حال بررسی کیفیت‌های بیشتر…"
+  },
+  "probeFailed": {
+    "message": "خواندن لینک ویدیو نشد"
+  },
+  "notAFile": {
+    "message": "لینک یک صفحه وب برگرداند"
+  },
+  "mismatch": {
+    "message": "اندازه فایل روی سرور تغییر کرده"
+  },
+  "busy": {
+    "message": "RDM شلوغ است؛ دوباره بزنید"
+  },
+  "unsupported": {
+    "message": "این لینک پشتیبانی نمی‌شود"
   }
 }

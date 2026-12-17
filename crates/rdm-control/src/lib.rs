@@ -20,16 +20,52 @@ use rdm_ipc::server::Call;
 use rdm_ipc::{Action, Item, ListFilter, Reply, Request, event, reason};
 use serde_json::{Value, json};
 
+/// A question for the user: links handed over by the browser, the command
+/// line or a second start of the app, shown in the Add window.
+#[derive(Debug, Clone)]
+pub struct Ask {
+    pub items: Vec<Item>,
+    pub source: rdm_ipc::Source,
+    /// What the engine already found out about the first link (offers).
+    pub probe: Option<rdm_core::FileProbe>,
+    /// Options the sender gave (folder, later, ...).
+    pub options: rdm_ipc::AddOptions,
+    /// The agent or script name (`rdm add --by`).
+    pub by: Option<String>,
+}
+
+/// The user's answer: the downloads to add, as the user set them up
+/// (name, folder, Now or Later). Empty = declined.
+pub type AskAnswer = tokio::sync::oneshot::Receiver<Vec<AddRequest>>;
+
 /// What the host of the engine can do besides the engine itself.
 pub trait Host: Send + Sync + 'static {
     /// Bring the window to the front. The daemon has none.
     fn show(&self) {}
     /// Save and exit (asked by the installer or `rdm quit`).
     fn quit(&self);
-    /// Ask the user about a browser download (the Add window). `None`: no
-    /// window to ask in, so such an offer is declined.
-    fn ask(&self, _item: &Item) -> Option<bool> {
+    /// Ask the user in the Add window. The answer comes later on the
+    /// receiver; dropping the receiver (the sender gave up) closes the
+    /// window. `None`: no window to ask in, so the request is declined.
+    fn ask(&self, _ask: Ask) -> Option<AskAnswer> {
         None
+    }
+    /// The app's own "ask before each browser download" setting.
+    fn confirm_offers(&self) -> bool {
+        false
+    }
+    /// True for the app (with a window), false for `rdm daemon`.
+    fn is_app(&self) -> bool {
+        false
+    }
+}
+
+/// Waits for the user's answer, or for the sender to give up.
+async fn ask_user(host: &std::sync::Arc<dyn Host>, call: &mut Call, ask: Ask) -> Option<Vec<AddRequest>> {
+    let rx = host.ask(ask)?;
+    tokio::select! {
+        r = rx => r.ok(),
+        _ = call.withdrawn() => None,
     }
 }
 
@@ -109,7 +145,7 @@ fn matches(i: &DownloadInfo, f: &ListFilter) -> bool {
 /// task, so the loop never blocks.
 pub async fn answer(engine: &Engine, host: &std::sync::Arc<dyn Host>, call: Call) {
     let reply = match &call.request {
-        Request::Ping => Reply::ok(),
+        Request::Ping => Reply { data: Some(json!({ "app": host.is_app() })), ..Reply::ok() },
         Request::Show => {
             host.show();
             Reply::ok()
@@ -119,16 +155,49 @@ pub async fn answer(engine: &Engine, host: &std::sync::Arc<dyn Host>, call: Call
             host.quit();
             return;
         }
-        Request::Add { items, ask, options, source, by } => {
-            if *ask {
-                // The daemon has no Add window; the app overrides `Host::ask`.
-                let item = items.first().cloned().unwrap_or_default();
-                if host.ask(&item) != Some(true) {
+        Request::Add { items, ask: true, options, source, by } => {
+            // The Add window decides; the daemon has none, so it declines.
+            let ask = Ask { items: items.clone(), source: *source, probe: None, options: options.clone(), by: by.clone() };
+            let (engine, host) = (engine.clone(), host.clone());
+            let src = source_of(*source, by.clone());
+            tokio::spawn(async move {
+                let mut call = call;
+                let Some(reqs) = ask_user(&host, &mut call, ask).await else {
                     let r = Reply::declined(reason::USER).with_error("nobody to ask: no RDM window");
                     call.answer(r).await;
                     return;
+                };
+                if reqs.is_empty() {
+                    call.answer(Reply::declined(reason::USER)).await;
+                    return;
                 }
-            }
+                let mut ids = vec![];
+                let mut errors = vec![];
+                for req in reqs {
+                    match engine.add(AddRequest { source: src.clone(), ..req }) {
+                        Ok(id) => ids.push(id),
+                        Err(e) => errors.push(e.to_string()),
+                    }
+                }
+                let reply = if ids.is_empty() {
+                    Reply::failed(reason::INVALID, errors.join("; "))
+                } else {
+                    let mut r = Reply::taken(ids.iter().map(|i| i.0).collect());
+                    if !errors.is_empty() {
+                        r.error = Some(errors.join("; "));
+                    }
+                    r
+                };
+                if !call.answer(reply).await {
+                    // The sender gave up meanwhile and keeps its own copy.
+                    for id in ids {
+                        let _ = engine.remove(id, false);
+                    }
+                }
+            });
+            return;
+        }
+        Request::Add { items, ask: false, options, source, by } => {
             let mut ids = vec![];
             let mut errors = vec![];
             for item in items {
@@ -279,8 +348,14 @@ pub async fn answer(engine: &Engine, host: &std::sync::Arc<dyn Host>, call: Call
             let (engine, host, item, size, ask, source) =
                 (engine.clone(), host.clone(), item.clone(), *size, *ask, *source);
             tokio::spawn(async move {
-                let r = offer(&engine, &host, &item, size, ask, source).await;
-                call.answer(r).await;
+                let mut call = call;
+                let (r, added) = offer(&engine, &host, &mut call, &item, size, ask, source).await;
+                if !call.answer(r).await
+                    && let Some(id) = added
+                {
+                    // Not delivered: the browser keeps its copy, so ours goes.
+                    let _ = engine.remove(id, false);
+                }
             });
             return;
         }
@@ -379,43 +454,75 @@ async fn watch(engine: &Engine, call: Call, ids: Vec<u64>) {
 }
 
 /// A browser download: take it only when RDM really gets the same file.
+/// Returns the reply and the id of a download it added (not of one it
+/// continued with the fresh link).
 async fn offer(
     engine: &Engine,
     host: &std::sync::Arc<dyn Host>,
+    call: &mut Call,
     item: &Item,
     size: Option<u64>,
     ask: bool,
     source: rdm_ipc::Source,
-) -> Reply {
+) -> (Reply, Option<DownloadId>) {
     if let Some(why) = item.stays_in_browser() {
-        return Reply::declined(reason::UNSUPPORTED).with_error(why);
+        return (Reply::declined(reason::UNSUPPORTED).with_error(why), None);
     }
     let probe = match engine.inspect(&request_of(item)).await {
         Ok(p) => p,
-        Err(e) => return Reply::failed(reason::PROBE_FAILED, e.to_string()),
+        Err(e) => return (Reply::failed(reason::PROBE_FAILED, e.to_string()), None),
     };
     if let (Some(a), Some(b)) = (size, probe.size)
         && a != b
     {
-        return Reply::failed(reason::MISMATCH, format!("the browser got {a} bytes, RDM would get {b}"));
+        return (Reply::failed(reason::MISMATCH, format!("the browser got {a} bytes, RDM would get {b}")), None);
     }
     if probe.mime.as_deref().is_some_and(|m| m.starts_with("text/html")) && !item.url.to_lowercase().contains(".htm") {
-        return Reply::failed(reason::NOT_A_FILE, "the link gives a web page here");
+        return (Reply::failed(reason::NOT_A_FILE, "the link gives a web page here"), None);
     }
-    if ask && host.ask(item) != Some(true) {
-        return Reply::declined(reason::USER);
-    }
-    // A fresh link for a download that waits for one continues it.
-    if let Some(id) = engine.find_link_target(&probe.file_name, probe.size) {
+    // A fresh link for a download that waits for one continues it (only for auto-caught downloads,
+    // or when both sizes match, so picking a video from a page doesn't hijack an unrelated paused file).
+    if (source == rdm_ipc::Source::Download || probe.size.is_some())
+        && let Some(id) = engine.find_link_target(&probe.file_name, probe.size)
+        && (source == rdm_ipc::Source::Download || engine.get(id).and_then(|i| i.total) == probe.size)
+    {
         return match engine.refresh_link(id, request_of(item)) {
-            Ok(()) => Reply::taken(vec![id.0]),
-            Err(e) => engine_error(e),
+            Ok(()) => (Reply::taken(vec![id.0]), None),
+            Err(e) => (engine_error(e), None),
         };
     }
-    let req = AddRequest { source: source_of(source, None), ..request_of(item) };
+    let base = AddRequest { source: source_of(source, None), ..request_of(item) };
+    let req = if ask || host.confirm_offers() {
+        let q = Ask {
+            items: vec![item.clone()],
+            source,
+            probe: Some(probe),
+            options: rdm_ipc::AddOptions::default(),
+            by: None,
+        };
+        match ask_user(host, call, q).await {
+            // The user's choices (name, folder, Later) on top of the browser's request.
+            Some(mut reqs) if !reqs.is_empty() => {
+                let chosen = reqs.remove(0);
+                AddRequest {
+                    file_name: chosen.file_name.or(base.file_name.clone()),
+                    dir: chosen.dir,
+                    start: chosen.start,
+                    checksum: chosen.checksum,
+                    connections: chosen.connections,
+                    speed_limit: chosen.speed_limit,
+                    route: chosen.route,
+                    ..base
+                }
+            }
+            _ => return (Reply::declined(reason::USER), None),
+        }
+    } else {
+        base
+    };
     match engine.add(req) {
-        Ok(id) => Reply::taken(vec![id.0]),
-        Err(e) => engine_error(e),
+        Ok(id) => (Reply::taken(vec![id.0]), Some(id)),
+        Err(e) => (engine_error(e), None),
     }
 }
 

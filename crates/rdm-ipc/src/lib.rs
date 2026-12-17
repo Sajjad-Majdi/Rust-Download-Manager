@@ -23,6 +23,7 @@ use std::time::Duration;
 
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
+pub mod host;
 #[cfg(feature = "server")]
 pub mod server;
 
@@ -729,10 +730,12 @@ pub fn decode(line: &[u8]) -> Result<(u32, Request), Reply> {
     }
     let value: serde_json::Value = serde_json::from_slice(line)
         .map_err(|e| Reply::failed(reason::INVALID, format!("bad message: {e}")))?;
-    let v = value
-        .get("v")
-        .and_then(serde_json::Value::as_u64)
-        .unwrap_or(0);
+    let v = match value.get("v") {
+        None => 0,
+        Some(val) => val
+            .as_u64()
+            .ok_or_else(|| Reply::failed(reason::INVALID, "bad protocol version"))?,
+    };
     if v > PROTOCOL as u64 {
         return Err(Reply::failed(
             reason::PROTOCOL,
@@ -844,6 +847,21 @@ pub fn start_hidden(app: &Path) -> std::io::Result<()> {
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
+        // Our own standard handles (a browser's native-messaging pipes, a script's output pipe) must not be
+        // inherited: the app would hold them open for as long as it runs, and the caller would wait for it.
+        {
+            use windows_sys::Win32::Foundation::{HANDLE_FLAG_INHERIT, SetHandleInformation};
+            use windows_sys::Win32::System::Console::{GetStdHandle, STD_ERROR_HANDLE, STD_INPUT_HANDLE, STD_OUTPUT_HANDLE};
+            for which in [STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, STD_ERROR_HANDLE] {
+                // SAFETY: plain calls on this process's own standard handles.
+                unsafe {
+                    let h = GetStdHandle(which);
+                    if !h.is_null() && h as isize != -1 {
+                        SetHandleInformation(h, HANDLE_FLAG_INHERIT, 0);
+                    }
+                }
+            }
+        }
         const DETACHED_PROCESS: u32 = 0x0000_0008;
         const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
         const CREATE_BREAKAWAY_FROM_JOB: u32 = 0x0100_0000;

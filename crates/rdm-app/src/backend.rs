@@ -1,0 +1,195 @@
+//! The real engine behind `app::Backend`, and the app's `rdm_control::Host` (show, quit, ask) for the pipe server.
+//! Answers that take time (probes, proxy tests, questions for the user) cross to the UI thread through `Mail`.
+
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+
+use rdm_core::{AddRequest, DownloadId, DownloadInfo, Engine, FileProbe, Lane, ProxyConfig, Route, Settings};
+
+use crate::app::Backend;
+
+/// Things for the UI thread; `wake` posts a message to the main window.
+pub enum Letter {
+    Probe(u64, Result<FileProbe, String>),
+    ProxyTest(u64, Result<u64, String>),
+    Ask(rdm_control::Ask, tokio::sync::oneshot::Sender<Vec<AddRequest>>),
+    Show,
+    Quit,
+    Event(rdm_core::Event),
+}
+
+#[derive(Clone)]
+pub struct Mail {
+    pub q: Arc<Mutex<Vec<Letter>>>,
+    pub wake: Arc<dyn Fn() + Send + Sync>,
+}
+
+impl Mail {
+    pub fn send(&self, l: Letter) {
+        if let Ok(mut q) = self.q.lock() {
+            q.push(l);
+        }
+        (self.wake)();
+    }
+    pub fn take(&self) -> Vec<Letter> {
+        self.q.lock().map(|mut q| std::mem::take(&mut *q)).unwrap_or_default()
+    }
+}
+
+pub struct EngineBackend {
+    pub engine: Engine,
+    pub rt: tokio::runtime::Handle,
+    pub mail: Mail,
+}
+
+fn e2s(e: rdm_core::Error) -> String {
+    e.to_string()
+}
+
+impl Backend for EngineBackend {
+    fn list(&self) -> Vec<DownloadInfo> {
+        self.engine.list()
+    }
+    fn settings(&self) -> Settings {
+        self.engine.settings()
+    }
+    fn later_running(&self) -> bool {
+        self.engine.later_running()
+    }
+    fn update_settings(&self, s: Settings) -> Result<(), String> {
+        self.engine.update_settings(s).map_err(e2s)
+    }
+    fn pause(&self, id: DownloadId) -> Result<(), String> {
+        self.engine.pause(id).map_err(e2s)
+    }
+    fn resume(&self, id: DownloadId) -> Result<(), String> {
+        self.engine.resume(id).map_err(e2s)
+    }
+    fn start_now(&self, id: DownloadId) -> Result<(), String> {
+        self.engine.start_now(id).map_err(e2s)
+    }
+    fn pause_all(&self) {
+        self.engine.pause_all()
+    }
+    fn resume_all(&self) {
+        self.engine.resume_all()
+    }
+    fn remove(&self, id: DownloadId, delete_file: bool) -> Result<(), String> {
+        self.engine.remove(id, delete_file).map_err(e2s)
+    }
+    fn undo_remove(&self, id: DownloadId) -> Result<(), String> {
+        self.engine.undo_remove(id).map_err(e2s)
+    }
+    fn set_lane(&self, id: DownloadId, lane: Lane) -> Result<(), String> {
+        self.engine.set_lane(id, lane).map_err(e2s)
+    }
+    fn move_to(&self, id: DownloadId, index: usize) -> Result<(), String> {
+        self.engine.move_to(id, index).map_err(e2s)
+    }
+    fn rename(&self, id: DownloadId, name: &str) -> Result<(), String> {
+        self.engine.rename(id, name).map_err(e2s)
+    }
+    fn set_link(&self, id: DownloadId, url: &str) -> Result<(), String> {
+        self.engine.set_url(id, url).map_err(e2s)
+    }
+    fn set_speed_limit(&self, id: DownloadId, bps: u64) -> Result<(), String> {
+        self.engine.set_speed_limit(id, bps).map_err(e2s)
+    }
+    fn set_global_limit(&self, bps: u64) -> Result<(), String> {
+        self.engine.set_global_speed_limit(bps).map_err(e2s)
+    }
+    fn start_later(&self) {
+        self.engine.start_later()
+    }
+    fn stop_later(&self) {
+        self.engine.stop_later()
+    }
+    fn verify(&self, id: DownloadId, checksum: &str) -> Result<(), String> {
+        self.engine.verify(id, checksum).map_err(e2s)
+    }
+    fn add(&self, req: AddRequest) -> Result<DownloadId, String> {
+        self.engine.add(req).map_err(e2s)
+    }
+    fn find_duplicates(&self, url: &str, name: Option<&str>) -> Vec<DownloadInfo> {
+        self.engine.find_duplicates(url, name)
+    }
+    fn probe(&self, req: AddRequest, tag: u64) {
+        let (engine, mail) = (self.engine.clone(), self.mail.clone());
+        self.rt.spawn(async move {
+            let r = tokio::time::timeout(std::time::Duration::from_secs(40), engine.inspect(&req)).await;
+            let r = match r {
+                Ok(Ok(p)) => Ok(p),
+                Ok(Err(e)) => Err(e.to_string()),
+                Err(_) => Err("no answer".into()),
+            };
+            mail.send(Letter::Probe(tag, r));
+        });
+    }
+    fn test_proxy(&self, proxy: ProxyConfig, tag: u64) {
+        let (engine, mail) = (self.engine.clone(), self.mail.clone());
+        self.rt.spawn(async move {
+            // a small file that answers everywhere a proxy works (Google is blocked without one in Iran)
+            let route = match proxy {
+                ProxyConfig::System => Route::Default,
+                ProxyConfig::None => Route::Direct,
+                p => Route::Proxy { proxy: p },
+            };
+            let req = AddRequest { route, ..AddRequest::new("https://www.google.com/favicon.ico") };
+            let t0 = std::time::Instant::now();
+            let r = tokio::time::timeout(std::time::Duration::from_secs(12), engine.inspect(&req)).await;
+            let r = match r {
+                Ok(Ok(_)) => Ok(t0.elapsed().as_millis() as u64),
+                Ok(Err(e)) => Err(e.to_string()),
+                Err(_) => Err("timeout".into()),
+            };
+            mail.send(Letter::ProxyTest(tag, r));
+        });
+    }
+    fn log_path(&self) -> PathBuf {
+        self.engine.log_path()
+    }
+    fn check_files(&self) {
+        self.engine.check_files()
+    }
+}
+
+/// The app's side of the pipe server: everything goes to the UI thread.
+pub struct AppHost {
+    pub mail: Mail,
+    pub confirm: Arc<AtomicBool>,
+}
+
+impl rdm_control::Host for AppHost {
+    fn show(&self) {
+        self.mail.send(Letter::Show);
+    }
+    fn quit(&self) {
+        self.mail.send(Letter::Quit);
+    }
+    fn ask(&self, ask: rdm_control::Ask) -> Option<rdm_control::AskAnswer> {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        self.mail.send(Letter::Ask(ask, tx));
+        Some(rx)
+    }
+    fn confirm_offers(&self) -> bool {
+        self.confirm.load(Ordering::Relaxed)
+    }
+    fn is_app(&self) -> bool {
+        true
+    }
+}
+
+/// Forwards engine events to the UI thread (progress ticks only as a wake-up).
+pub fn pump_events(engine: &Engine, rt: &tokio::runtime::Handle, mail: Mail) {
+    let mut rx = engine.subscribe();
+    rt.spawn(async move {
+        loop {
+            match rx.recv().await {
+                Ok(e) => mail.send(Letter::Event(e)),
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => mail.send(Letter::Event(rdm_core::Event::Progress)),
+                Err(_) => break,
+            }
+        }
+    });
+}

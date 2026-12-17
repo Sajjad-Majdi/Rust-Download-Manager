@@ -1,6 +1,5 @@
-// Settings shared by the background script and the popup.
-// Loaded with importScripts (Chrome service worker), the "scripts" list
-// (Firefox) and a <script> tag (popup).
+// Settings shared by the background service worker and the popup (Chrome and Edge).
+// Loaded with importScripts (service worker) and a <script> tag (popup).
 
 globalThis.RDM = {
   DEFAULTS: {
@@ -18,7 +17,7 @@ globalThis.RDM = {
   MAX_MIN_SIZE_MB: 100000,
 
   load() {
-    return (globalThis.browser ?? globalThis.chrome).storage.local.get(this.DEFAULTS);
+    return chrome.storage.local.get(this.DEFAULTS);
   },
 
   // "۱٫۵" and "1,5" both mean 1.5. Returns null when invalid.

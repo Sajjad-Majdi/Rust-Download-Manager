@@ -146,7 +146,7 @@ fn retrack(init: &Init, id: u32, scale: Option<(u32, u32)>) -> Result<Vec<u8>, S
     let local = |b: &Bx| Bx { kind: b.kind, start: b.start - base, body: b.body - base, end: b.end - base };
     let trak = local(&init.trak);
     let tkhd = child(&t, &trak, b"tkhd")?.ok_or("a track has no tkhd")?;
-    let v = t[tkhd.body];
+    let v = *t.get(tkhd.body).ok_or_else(bad)?;
     put32(&mut t, tkhd.body + if v == 1 { 20 } else { 12 }, id)?;
     if let Some((from, to)) = scale.filter(|(a, b)| a != b && *a != 0) {
         let sc = |x: u64| (x as u128 * to as u128 / from as u128) as u64;
@@ -168,7 +168,7 @@ fn retrack(init: &Init, id: u32, scale: Option<(u32, u32)>) -> Result<Vec<u8>, S
         if let Some(edts) = child(&t, &trak, b"edts")?
             && let Some(elst) = child(&t, &edts, b"elst")?
         {
-            let v = t[elst.body];
+            let v = *t.get(elst.body).ok_or_else(bad)?;
             let n = be32(&t, elst.body + 4).ok_or_else(bad)? as usize;
             let step = if v == 1 { 20 } else { 12 };
             for i in 0..n {
@@ -187,14 +187,14 @@ fn retrack(init: &Init, id: u32, scale: Option<(u32, u32)>) -> Result<Vec<u8>, S
 }
 
 fn retrex(init: &Init, id: u32) -> Result<Vec<u8>, String> {
-    let mut t = match init.trex {
-        Some(b) => init.d[b.start..b.end].to_vec(),
+    let (mut t, body_off) = match init.trex {
+        Some(b) => (init.d[b.start..b.end].to_vec(), b.body - b.start),
         // A missing trex: all defaults zero.
-        None => make(b"trex", &[0u8; 24]),
+        None => (make(b"trex", &[0u8; 24]), 8),
     };
-    put32(&mut t, 12, id)?;
+    put32(&mut t, body_off + 4, id)?;
     if init.trex.is_none() {
-        put32(&mut t, 16, 1)?; // sample description 1
+        put32(&mut t, body_off + 8, 1)?; // sample description 1
     }
     Ok(t)
 }
@@ -209,6 +209,9 @@ pub(crate) fn merge_inits(video: &[u8], audio: &[u8]) -> Result<Vec<u8>, String>
     let mut moov = vec![];
     let mut mvhd = video[v.mvhd.start..v.mvhd.end].to_vec();
     let n = mvhd.len();
+    if n < 100 {
+        return Err(bad());
+    }
     put32(&mut mvhd, n - 4, 3)?; // next_track_ID
     moov.extend_from_slice(&mvhd);
     moov.extend_from_slice(&retrack(&v, 1, None)?);
@@ -283,7 +286,7 @@ pub(crate) fn fix_fragment(d: &[u8], track: Option<u32>, seq: Option<u32>, src_a
 pub(crate) fn sidx_ranges(d: &[u8], at: u64) -> Result<Vec<(u64, u64)>, String> {
     let top = boxes(d, 0, d.len())?;
     let s = top.iter().find(|b| b.is(b"sidx")).ok_or("the video index (sidx) is missing")?;
-    let v = d[s.body];
+    let v = *d.get(s.body).ok_or_else(bad)?;
     let mut p = s.body + 4 + 8; // version+flags, reference_ID, timescale
     let first_offset;
     if v == 0 {
@@ -488,5 +491,15 @@ mod tests {
     fn broken_boxes_are_an_error_not_a_panic() {
         assert!(fix_fragment(&[0, 0, 0, 50, b'm', b'o', b'o', b'f'], None, None, 0, 0).is_err());
         assert!(merge_inits(b"junk", b"junk").is_err());
+        // Empty sidx body (size 8, no payload) must return Err, not panic.
+        assert!(sidx_ranges(&[0, 0, 0, 8, b's', b'i', b'd', b'x'], 0).is_err());
+        // Empty tkhd inside moov/trak must return Err, not panic.
+        let v = build::init(1, 1000, b"vide", 1000);
+        let mut bad_a = build::init(1, 48000, b"soun", 1000);
+        if let Some(pos) = bad_a.windows(4).position(|w| w == b"tkhd") {
+            let sz = u32::from_be_bytes(bad_a[pos - 4..pos].try_into().unwrap()) as usize;
+            bad_a.splice(pos - 4..pos - 4 + sz, [0, 0, 0, 8, b't', b'k', b'h', b'd']);
+        }
+        assert!(merge_inits(&v, &bad_a).is_err());
     }
 }

@@ -246,19 +246,29 @@ fn parse_media(text: &str, base: &Url) -> Result<Media, Failure> {
 
 /// Fetches a small text (a playlist) through the download's client.
 async fn fetch_text(job: &Job, url: &str) -> Result<String, Failure> {
-    let bytes = fetch(job, url, None).await?;
-    if bytes.len() > MAX_PLAYLIST {
-        return Err(Failure::new(ErrorKind::Other, "the playlist is too large"));
-    }
+    let bytes = fetch_inner(job, url, None, Some(MAX_PLAYLIST), false).await?;
     String::from_utf8(bytes).map_err(|_| Failure::new(ErrorKind::WebPage, "the playlist is not text"))
 }
 
 /// One GET (optionally a byte range), the whole body, with retries.
 pub(crate) async fn fetch(job: &Job, url: &str, range: Option<(u64, u64)>) -> Result<Vec<u8>, Failure> {
+    fetch_inner(job, url, range, None, true).await
+}
+
+async fn fetch_inner(
+    job: &Job,
+    url: &str,
+    range: Option<(u64, u64)>,
+    max_bytes: Option<usize>,
+    count_progress: bool,
+) -> Result<Vec<u8>, Failure> {
+    if let Some((_, 0)) = range {
+        return Ok(vec![]);
+    }
     let limit = Duration::from_secs(job.settings.read_timeout_secs);
     let mut attempt = 0;
     loop {
-        let r = range.map(|(o, l)| (o, Some(o + l.saturating_sub(1))));
+        let r = range.map(|(o, l)| (o, Some(o + l - 1)));
         let req = http::request(&job.client, url, &job.rec.headers, job.rec.referrer.as_deref(), r, None);
         let res = async {
             let resp = tokio::time::timeout(limit, req.send())
@@ -284,8 +294,14 @@ pub(crate) async fn fetch(job: &Job, url: &str, range: Option<(u64, u64)>) -> Re
                     Ok(Ok(Some(c))) => {
                         job.dl_limiter.charge(c.len());
                         job.global_limiter.charge(c.len());
-                        job.live.downloaded.fetch_add(c.len() as u64, Ordering::Relaxed);
-                        if !slice.take(&mut body, &c) {
+                        if count_progress {
+                            job.live.downloaded.fetch_add(c.len() as u64, Ordering::Relaxed);
+                        }
+                        let more = slice.take(&mut body, &c);
+                        if max_bytes.is_some_and(|m| body.len() > m) {
+                            return Err(Failure::new(ErrorKind::Other, "the playlist is too large"));
+                        }
+                        if !more {
                             break;
                         }
                     }
@@ -302,7 +318,10 @@ pub(crate) async fn fetch(job: &Job, url: &str, range: Option<(u64, u64)>) -> Re
             Err(f) if matches!(f.kind, ErrorKind::Network | ErrorKind::Server) && attempt < job.settings.max_retries => {
                 attempt += 1;
                 let wait = Duration::from_millis(job.settings.retry_delay_ms).saturating_mul(1 << attempt.min(5));
-                tokio::time::sleep(wait.min(Duration::from_secs(30))).await;
+                tokio::select! {
+                    _ = job.cancel.cancelled() => return Err(Failure::new(ErrorKind::Other, "stopped")),
+                    _ = tokio::time::sleep(wait.min(Duration::from_secs(30))) => {}
+                }
             }
             Err(f) => return Err(f),
         }
@@ -356,7 +375,15 @@ pub(crate) async fn run(job: &mut Job, first_text: Option<String>) -> Result<boo
         if crate::dash::is_mpd(&text) {
             crate::dash::plan(job, &text, &state.media_url).await?
         } else {
-            hls_media(&text, &state.media_url)?
+            let base = Url::parse(&state.media_url).map_err(|_| Failure::new(ErrorKind::Other, "bad playlist link"))?;
+            match pick_variant(&text, &base)? {
+                Some(v) => {
+                    state.media_url = v.clone();
+                    let t = fetch_text(job, &v).await?;
+                    hls_media(&t, &v)?
+                }
+                None => hls_media(&text, &state.media_url)?,
+            }
         }
     };
     if media.pieces.is_empty() {
@@ -402,9 +429,9 @@ pub(crate) async fn run(job: &mut Job, first_text: Option<String>) -> Result<boo
         .truncate(false)
         .write(true)
         .open(&part)
-        .map_err(|e| Failure::new(ErrorKind::Disk, format!("disk error: {e}")))?;
+        .map_err(|e| Failure::disk(&e))?;
     // Anything after the last saved piece came from a stop mid-write.
-    file.set_len(state.bytes).map_err(|e| Failure::new(ErrorKind::Disk, format!("disk error: {e}")))?;
+    file.set_len(state.bytes).map_err(|e| Failure::disk(&e))?;
     let file = Arc::new(file);
     job.live.downloaded.store(state.bytes, Ordering::Relaxed);
     job.rec.stream = Some(state.clone());
@@ -416,7 +443,7 @@ pub(crate) async fn run(job: &mut Job, first_text: Option<String>) -> Result<boo
         if let Some(uri) = &p.key.uri
             && !keys.contains_key(uri)
         {
-            let k = fetch(job, uri, None).await?;
+            let k = fetch_inner(job, uri, None, Some(1024), false).await?;
             let k: [u8; 16] = k.try_into().map_err(|_| Failure::new(ErrorKind::Other, "the video key is not 16 bytes"))?;
             keys.insert(uri.clone(), k);
         }
@@ -489,7 +516,14 @@ pub(crate) async fn run(job: &mut Job, first_text: Option<String>) -> Result<boo
             j = set.join_next() => j,
         };
         let Some(joined) = joined else { break };
-        let (i, res) = joined.map_err(|e| Failure::new(ErrorKind::Other, format!("internal error: {e}")))?;
+        let (i, res) = match joined {
+            Ok(v) => v,
+            Err(e) => {
+                set.abort_all();
+                save(job, &file, &mut state, next_write, offset).await;
+                return Err(Failure::new(ErrorKind::Other, format!("internal error: {e}")));
+            }
+        };
         match res {
             Ok(data) => {
                 ready.insert(i, data);
@@ -525,7 +559,11 @@ pub(crate) async fn run(job: &mut Job, first_text: Option<String>) -> Result<boo
             } else {
                 data
             };
-            write_at(&file, &data, offset).await?;
+            if let Err(e) = write_at(&file, &data, offset).await {
+                set.abort_all();
+                save(job, &file, &mut state, next_write, offset).await;
+                return Err(e);
+            }
             offset += data.len() as u64;
             next_write += 1;
         }
@@ -552,7 +590,7 @@ async fn save(job: &mut Job, file: &Arc<std::fs::File>, state: &mut StreamState,
     job.rec.downloaded = bytes;
     // An estimate of the size, for the progress bar.
     if next > 0 {
-        job.rec.total = Some(bytes / next as u64 * state.pieces as u64);
+        job.rec.total = Some((bytes as u128 * state.pieces as u128 / next as u128).min(u64::MAX as u128) as u64);
     }
     job.sink.save(&job.rec, false);
 }
@@ -563,7 +601,7 @@ async fn write_at(file: &Arc<std::fs::File>, data: &[u8], at: u64) -> Result<(),
     tokio::task::spawn_blocking(move || write_all_at(&f, &data, at))
         .await
         .map_err(|e| Failure::new(ErrorKind::Other, e.to_string()))?
-        .map_err(|e| Failure::new(ErrorKind::Disk, format!("disk error: {e}")))
+        .map_err(|e| Failure::disk(&e))
 }
 
 #[cfg(windows)]
@@ -613,10 +651,13 @@ impl JobView {
     }
 
     async fn fetch(&self, url: &str, range: Option<(u64, u64)>) -> Result<Vec<u8>, Failure> {
+        if let Some((_, 0)) = range {
+            return Ok(vec![]);
+        }
         let limit = Duration::from_secs(self.settings.read_timeout_secs);
         let mut attempt = 0;
         loop {
-            let r = range.map(|(o, l)| (o, Some(o + l.saturating_sub(1))));
+            let r = range.map(|(o, l)| (o, Some(o + l - 1)));
             let req = http::request(&self.client, url, &self.headers, self.referrer.as_deref(), r, None);
             let got = async {
                 let mut resp = tokio::time::timeout(limit, req.send())
@@ -658,7 +699,10 @@ impl JobView {
                 Err(f) if matches!(f.kind, ErrorKind::Network | ErrorKind::Server) && attempt < self.settings.max_retries => {
                     attempt += 1;
                     let wait = Duration::from_millis(self.settings.retry_delay_ms).saturating_mul(1 << attempt.min(5));
-                    tokio::time::sleep(wait.min(Duration::from_secs(30))).await;
+                    tokio::select! {
+                        _ = self.cancel.cancelled() => return Err(Failure::new(ErrorKind::Other, "stopped")),
+                        _ = tokio::time::sleep(wait.min(Duration::from_secs(30))) => {}
+                    }
                 }
                 Err(f) => return Err(f),
             }

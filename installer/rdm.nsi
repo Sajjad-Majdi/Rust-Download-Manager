@@ -137,13 +137,15 @@ Section "RDM" Main
   File "NOTICE.txt"
   File "/oname=OFL.txt" "..\crates\rdm-app\ui\fonts\OFL.txt"
 
-  SetOutPath "$INSTDIR\extension"
-  File /r "..\extension\*.*"
+  SetOutPath "$INSTDIR\extension\chrome"
+  File /r "..\extension\dist\chrome\*.*"
+  SetOutPath "$INSTDIR\extension\edge"
+  File /r "..\extension\dist\edge\*.*"
 
   SetOutPath "$INSTDIR"
   WriteUninstaller "$INSTDIR\Uninstall.exe"
 
-  ; Tell Chrome, Edge, Brave and Firefox where the bridge is.
+  ; Tell Chrome and Edge where the bridge is.
   ExecWait '"$INSTDIR\${EXE}" --register'
 
   CreateShortcut "$SMPROGRAMS\RDM.lnk" "$INSTDIR\${EXE}"
@@ -199,9 +201,6 @@ Section "Uninstall"
   DeleteRegValue HKCU "Software\Microsoft\Windows\CurrentVersion\Run" "RDM"
   DeleteRegKey HKCU "Software\Google\Chrome\NativeMessagingHosts\org.rdm.host"
   DeleteRegKey HKCU "Software\Microsoft\Edge\NativeMessagingHosts\org.rdm.host"
-  DeleteRegKey HKCU "Software\Chromium\NativeMessagingHosts\org.rdm.host"
-  DeleteRegKey HKCU "Software\BraveSoftware\Brave-Browser\NativeMessagingHosts\org.rdm.host"
-  DeleteRegKey HKCU "Software\Mozilla\NativeMessagingHosts\org.rdm.host"
 
   Delete "$SMPROGRAMS\RDM.lnk"
   Delete "$DESKTOP\RDM.lnk"

@@ -1,5 +1,6 @@
-//! The command line against a real engine: the first command starts a
-//! hidden `rdm daemon` (no RDM app next to the test exe), then add, wait,
+//! The command line against a real engine: the first command starts RDM
+//! hidden (the app when a workspace build put it next to the CLI, else a
+//! windowless `rdm daemon`), then add, wait,
 //! list, info, the JSON shape and the exit codes. Each run has its own pipe
 //! name and data folder, so it never touches a real RDM.
 
@@ -22,6 +23,10 @@ impl Rdm {
             .arg("--json")
             .env("RDM_PIPE", &self.pipe)
             .env("RDM_DATA", &self.data)
+            // when the RDM app sits next to the CLI (a workspace build), it starts with no tray icon or
+            // notifications on the tester's screen and never reads the clipboard
+            .env("RDM_NO_TRAY", "1")
+            .env("RDM_TEST_NO_CLIPBOARD", "1")
             .output()
             .expect("rdm runs");
         let text = String::from_utf8_lossy(&out.stdout).to_string();
@@ -36,6 +41,7 @@ impl Drop for Rdm {
             .args(["quit", "--json"])
             .env("RDM_PIPE", &self.pipe)
             .env("RDM_DATA", &self.data)
+            .env("RDM_NO_TRAY", "1")
             .output();
     }
 }

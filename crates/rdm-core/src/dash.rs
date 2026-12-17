@@ -122,8 +122,14 @@ fn parse_xml(s: &str) -> Result<Node, String> {
         } else if rest.starts_with("<!") {
             i = find(i, ">")? + 1;
         } else if rest.starts_with("</") {
-            i = find(i, ">")? + 1;
+            let end = find(i, ">")?;
+            let close_full = s[i + 2..end].trim();
+            let close_name = close_full.rsplit(':').next().unwrap_or(close_full);
+            i = end + 1;
             let node = stack.pop().ok_or_else(bad)?;
+            if node.name != close_name {
+                return Err(bad());
+            }
             stack.last_mut().ok_or_else(bad)?.kids.push(node);
         } else {
             i += 1;
@@ -346,6 +352,23 @@ fn best<'a, 'b>(reps: &'b [Rep<'a>], kind: Kind, prefer: Option<Box_>) -> Option
     preferred.into_iter().max_by_key(|r| (r.height, r.bandwidth))
 }
 
+/// The video track a link asks for with `#rdm-video=<id>`, when it exists and is not protected.
+fn wanted<'a, 'b>(reps: &'b [Rep<'a>], url: &str) -> Option<&'b Rep<'a>> {
+    wanted_kind(reps, url, "rdm-video=", Kind::Video)
+}
+
+/// The audio track a link asks for with `#rdm-audio=<id>`, when it exists and is not protected.
+fn wanted_audio<'a, 'b>(reps: &'b [Rep<'a>], url: &str) -> Option<&'b Rep<'a>> {
+    wanted_kind(reps, url, "rdm-audio=", Kind::Audio)
+}
+
+fn wanted_kind<'a, 'b>(reps: &'b [Rep<'a>], url: &str, key: &str, kind: Kind) -> Option<&'b Rep<'a>> {
+    let frag = url.split_once('#')?.1;
+    let id = frag.split('&').find_map(|kv| kv.strip_prefix(key))?;
+    let id = percent_encoding::percent_decode_str(id).decode_utf8().ok()?;
+    reps.iter().find(|r| r.kind == kind && !r.protected && r.id() == id)
+}
+
 /// One track's pieces: the init piece (if any) and the media pieces.
 struct Track {
     init: Option<Piece>,
@@ -430,7 +453,7 @@ async fn track(job: &Job, mpd_url: &str, mpd: &Node, rep: &Rep<'_>, period_secs:
                 for _ in 0..count {
                     list.push((n, t));
                     n += 1;
-                    t += d;
+                    t = t.saturating_add(d);
                     if list.len() > MAX_PIECES {
                         return Err(fail("the video list is too long"));
                     }
@@ -470,6 +493,9 @@ async fn track(job: &Job, mpd_url: &str, mpd: &Node, rep: &Rep<'_>, period_secs:
             .transpose()?;
         let mut pieces = vec![];
         for (i, s) in node.kids("SegmentURL").enumerate() {
+            if pieces.len() >= MAX_PIECES {
+                return Err(fail("the video list is too long"));
+            }
             let url = match s.attr("media") {
                 Some(u) => join(u)?,
                 None => base.to_string(),
@@ -521,8 +547,15 @@ pub(crate) async fn plan(job: &Job, text: &str, url: &str) -> Result<Media, Fail
     if reps.is_empty() {
         return Err(fail("the video list has no video or sound"));
     }
-    let video = best(&reps, Kind::Video, Some(Box_::Mp4));
-    let audio = best(&reps, Kind::Audio, Some(video.map_or(Box_::Mp4, |v| v.container)));
+    // The browser's quality list may ask for one video track: `#rdm-video=<Representation id>` on the link (a
+    // fragment never goes to the server). Else the best one.
+    let (video, audio) = if let Some(a) = wanted_audio(&reps, url).filter(|_| wanted(&reps, url).is_none()) {
+        (None, Some(a))
+    } else {
+        let v = wanted(&reps, url).or_else(|| best(&reps, Kind::Video, Some(Box_::Mp4)));
+        let a = wanted_audio(&reps, url).or_else(|| best(&reps, Kind::Audio, Some(v.map_or(Box_::Mp4, |v| v.container))));
+        (v, a)
+    };
     if video.is_none() && audio.is_none() {
         return Err(fail("this video is protected (DRM); RDM can't save protected streams"));
     }
@@ -636,5 +669,10 @@ mod tests {
         let reps: Vec<Rep> = period.kids("AdaptationSet").flat_map(|s| s.kids("Representation").filter_map(move |r| classify(period, s, r))).collect();
         assert_eq!(best(&reps, Kind::Video, Some(Box_::Mp4)).unwrap().id(), "v2");
         assert_eq!(best(&reps, Kind::Audio, Some(Box_::Mp4)).unwrap().id(), "a2");
+        // the browser's quality list picks one track by id; unknown or protected ids fall back to the best
+        assert_eq!(wanted(&reps, "https://x/v.mpd#rdm-video=v1").unwrap().id(), "v1");
+        assert!(wanted(&reps, "https://x/v.mpd#rdm-video=drm").is_none());
+        assert!(wanted(&reps, "https://x/v.mpd#rdm-video=zz").is_none());
+        assert!(wanted(&reps, "https://x/v.mpd").is_none());
     }
 }

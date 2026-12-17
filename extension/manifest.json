@@ -15,8 +15,7 @@
   "permissions": ["downloads", "nativeMessaging", "contextMenus", "storage", "cookies", "webRequest"],
   "host_permissions": ["<all_urls>"],
   "background": {
-    "service_worker": "background.js",
-    "scripts": ["settings.js", "background.js"]
+    "service_worker": "background.js"
   },
   "action": {
     "default_popup": "popup.html",
@@ -29,15 +28,9 @@
   "content_scripts": [
     {
       "matches": ["http://*/*", "https://*/*"],
-      "js": ["content.js"],
-      "run_at": "document_idle"
+      "js": ["media.js", "content.js"],
+      "run_at": "document_idle",
+      "all_frames": true
     }
-  ],
-  "browser_specific_settings": {
-    "gecko": {
-      "id": "rdm@rdm-app.org",
-      "strict_min_version": "128.0",
-      "data_collection_permissions": { "required": ["none"] }
-    }
-  }
+  ]
 }

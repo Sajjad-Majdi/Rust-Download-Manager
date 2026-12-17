@@ -1,14 +1,15 @@
-const api = globalThis.browser ?? globalThis.chrome;
-const t = (key, sub) => api.i18n.getMessage(key, sub) || key;
+const t = (key, sub) => chrome.i18n.getMessage(key, sub) || key;
 const $ = (id) => document.getElementById(id);
+const safeSend = (msg) => chrome.runtime.sendMessage(msg).catch((e) => ({ ok: false, outcome: "failed", reason: "error", error: String((e && e.message) || e) }));
 
 document.documentElement.dir = t("@@bidi_dir") === "rtl" ? "rtl" : "ltr";
-document.documentElement.lang = api.i18n.getUILanguage();
+document.documentElement.lang = chrome.i18n.getUILanguage();
 for (const el of document.querySelectorAll("[data-i18n]")) el.textContent = t(el.dataset.i18n);
 for (const el of document.querySelectorAll("[data-i18n-title]")) el.title = t(el.dataset.i18nTitle);
 for (const el of document.querySelectorAll("[data-i18n-placeholder]")) el.placeholder = t(el.dataset.i18nPlaceholder);
 
-const persian = api.i18n.getUILanguage().startsWith("fa");
+const persian = chrome.i18n.getUILanguage().startsWith("fa");
+const sep = persian ? "، " : " · ";
 function size(bytes) {
   if (!bytes) return "";
   const units = persian ? ["بایت", "کیلوبایت", "مگابایت", "گیگابایت"] : ["B", "KB", "MB", "GB"];
@@ -34,7 +35,7 @@ function swapText(el, text) {
 
 async function status() {
   const el = $("status");
-  const r = (await api.runtime.sendMessage({ type: "status" })) || {};
+  const r = (await safeSend({ type: "status" })) || {};
   el.className = "status " + (r.ok ? "ok" : "bad");
   const key = r.ok ? "connected" : r.missing ? "notInstalled" : r.reason === "protocol" ? "updateRdm" : "notRunning";
   swapText($("status-text"), t(key));
@@ -43,8 +44,9 @@ async function status() {
 // ───── Media on this page ─────
 
 async function media() {
-  const [tab] = await api.tabs.query({ active: true, currentWindow: true });
-  const { media = [] } = (await api.runtime.sendMessage({ type: "media", tabId: tab && tab.id })) || {};
+  const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
+  const { media: rawMedia = [] } = (await safeSend({ type: "media", tabId: tab && tab.id })) || {};
+  const media = rawMedia.filter((m) => !m.unsupported);
   const list = $("media");
   $("media-empty").hidden = media.length > 0;
   list.replaceChildren(
@@ -57,7 +59,13 @@ async function media() {
       b.textContent = m.name;
       b.title = m.url;
       const small = document.createElement("small");
-      small.textContent = [m.type.replace(/\/$/, ""), size(m.size)].filter(Boolean).join(" · ");
+      const meta = [
+        m.height ? RDMMedia.qualityName(m.height) : m.audioOnly ? t("audioOnly") : "",
+        m.format || m.type.replace(/\/$/, ""),
+        m.videoOnly ? t("videoOnly") : "",
+        size(m.size) || (m.bitrate ? RDMMedia.bitrate(m.bitrate, persian) : ""),
+      ].filter(Boolean);
+      small.textContent = meta.join(sep);
       name.append(b, small);
       const go = document.createElement("button");
       const txt = document.createElement("span");
@@ -68,15 +76,82 @@ async function media() {
         if (go.classList.contains("wait")) return;
         go.className = "wait";
         swapText(txt, t("waiting"));
-        const r = await api.runtime.sendMessage({ type: "offer-media", url: m.url, tabId: tab && tab.id, pageUrl: tab && tab.url });
+        const r = await safeSend({
+          type: "offer-media",
+          url: m.url,
+          tabId: tab && tab.id,
+          pageUrl: tab && tab.url,
+          quality: true,
+          name: m.name,
+          size: m.size || 0,
+        });
         const cancelled = r && r.outcome === "declined" && r.reason === "user";
         go.className = r && r.taken ? "sent" : cancelled ? "ghost" : "fail";
-        swapText(txt, t(r && r.taken ? "sent" : cancelled ? "cancelled" : r && r.missing ? "notInstalled" : "failed"));
+        const key = r && r.taken ? "sent" : cancelled ? "cancelled" : r && r.missing ? "notInstalled" : r && r.reason === "not_running" ? "notRunning" : "failed";
+        swapText(txt, t(key));
+        if (!r || !r.taken) go.title = (r && r.error) || t(key);
       });
       li.append(name, go);
+      if (m.type === "video/hls" || m.type === "video/dash") qualityButtons(m, tab, go, small);
       return li;
     })
   );
+}
+
+async function qualityButtons(m, tab, single, small) {
+  const r = await safeSend({ type: "qualities", entry: m });
+  if (r && r.drm) {
+    small.textContent = t("drmProtected");
+    single.disabled = true;
+    return;
+  }
+  if (r && r.live) {
+    small.textContent = t("liveNotSupported");
+    single.disabled = true;
+    return;
+  }
+  const qs = RDMMedia.dedupeQualities((r && r.qualities) || []);
+  if (qs.length < 2) return;
+  const box = document.createElement("span");
+  box.className = "qs";
+  qs.slice(0, 6).forEach((q, i) => {
+    const b = document.createElement("button");
+    b.style.animationDelay = `${i * 30}ms`;
+    const txt = document.createElement("span");
+    txt.className = "txt";
+    txt.textContent = q.audioOnly ? t("audioOnly") : q.label || (q.bitrate ? RDMMedia.bitrate(q.bitrate, persian) : q.format || t("best"));
+    b.append(txt);
+    const sub = q.size ? (q.approx ? "~" : "") + RDMMedia.size(q.size, persian) : q.bitrate ? RDMMedia.bitrate(q.bitrate, persian) : "";
+    if (sub && sub !== txt.textContent) {
+      const sm = document.createElement("small");
+      sm.textContent = sub;
+      b.append(sm);
+    }
+    b.title = [txt.textContent, q.format, sub].filter(Boolean).join(sep);
+    b.addEventListener("click", async () => {
+      if (b.classList.contains("wait")) return;
+      b.className = "wait";
+      const base = ((tab && tab.title) || m.name || "").trim().slice(0, 120);
+      const name = (base + (q.label ? " " + q.label : "") + (q.audioOnly ? " audio" : "")).trim();
+      const res = await safeSend({
+        type: "offer-media",
+        url: q.url,
+        sourceUrl: q.sourceUrl || m.url,
+        tabId: tab && tab.id,
+        pageUrl: tab && tab.url,
+        quality: true,
+        name,
+        size: q.approx ? 0 : q.size || 0,
+        approx: !!q.approx,
+      });
+      const cancelled = res && res.outcome === "declined" && res.reason === "user";
+      b.className = res && res.taken ? "sent" : cancelled ? "ghost" : "fail";
+      const key = res && res.taken ? "sent" : cancelled ? "cancelled" : res && res.missing ? "notInstalled" : "failed";
+      b.title = (res && res.error) || t(key);
+    });
+    box.append(b);
+  });
+  single.replaceWith(box);
 }
 
 // ───── Catch switch and filters ─────
@@ -118,7 +193,7 @@ function saveSoon(key, read) {
     setTimeout(async () => {
       const value = read();
       if (value === undefined) return;
-      await api.storage.local.set({ [key]: value });
+      await chrome.storage.local.set({ [key]: value });
       flashSaved();
     }, 350)
   );
@@ -159,7 +234,7 @@ async function loadSettings() {
 }
 
 box.addEventListener("change", () => {
-  api.storage.local.set({ catchDownloads: box.checked });
+  chrome.storage.local.set({ catchDownloads: box.checked });
   setEnabled(box.checked);
 });
 
@@ -191,16 +266,32 @@ toggle.addEventListener("click", () => {
   toggle.setAttribute("aria-expanded", String(open));
   $("filters-body").classList.toggle("open", open);
   $("filters-body").inert = !open;
-  api.storage.local.set({ filtersOpen: open });
+  chrome.storage.local.set({ filtersOpen: open });
 });
-api.storage.local.get({ filtersOpen: false }).then(({ filtersOpen }) => {
+chrome.storage.local.get({ filtersOpen: false }).then(({ filtersOpen }) => {
   toggle.setAttribute("aria-expanded", String(filtersOpen));
   $("filters-body").classList.toggle("open", filtersOpen);
   $("filters-body").inert = !filtersOpen;
 });
 
+$("all-links").addEventListener("click", async () => {
+  const b = $("all-links");
+  if (b.classList.contains("wait")) return;
+  b.className = "ghost wait";
+  const r = await safeSend({ type: "download-all" });
+  const txt = b.querySelector(".txt");
+  if (r && r.ok) {
+    b.className = "sent";
+    swapText(txt, t("sent"));
+    setTimeout(() => window.close(), 600);
+  } else {
+    b.className = r && r.outcome === "declined" ? "ghost" : "fail";
+    swapText(txt, t(r && r.reason === "no_links" ? "noLinks" : r && r.outcome === "declined" ? "cancelled" : r && r.missing ? "notInstalled" : "failed"));
+  }
+});
+
 $("open").addEventListener("click", async () => {
-  await api.runtime.sendMessage({ type: "show" });
+  await safeSend({ type: "show" });
   window.close();
 });
 

@@ -23,6 +23,27 @@ const MAX_FRAME: usize = 64 * 1024 * 1024;
 const START_WAIT: Duration = Duration::from_secs(15);
 
 fn main() {
+    match std::env::args().nth(1).as_deref() {
+        Some("--register") => {
+            let exe = match std::env::current_exe() {
+                Ok(p) => p,
+                Err(e) => {
+                    eprintln!("rdm-host: {e}");
+                    std::process::exit(1);
+                }
+            };
+            if let Err(e) = rdm_ipc::host::register(&rdm_ipc::host::data_dir(), &exe) {
+                eprintln!("rdm-host: {e}");
+                std::process::exit(1);
+            }
+            return;
+        }
+        Some("--unregister") => {
+            rdm_ipc::host::unregister();
+            return;
+        }
+        _ => {}
+    }
     let mut stdin = std::io::stdin().lock();
     let mut stdout = std::io::stdout().lock();
     while let Some(msg) = read_message(&mut stdin) {

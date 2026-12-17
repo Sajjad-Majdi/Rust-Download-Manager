@@ -67,7 +67,7 @@ pub fn error_box(text: &str) {
 /// Lets the user choose a folder. `None` when cancelled or not supported.
 pub fn pick_folder(start: &Path) -> Option<PathBuf> {
     #[cfg(windows)]
-    return rfd::FileDialog::new().set_directory(start).pick_folder();
+    return pick::folder(start);
     #[cfg(not(windows))]
     {
         let _ = start;
@@ -103,93 +103,21 @@ pub fn set_autostart(on: bool) {
     let _ = on;
 }
 
-/// Chrome extension id, fixed by the key in the extension manifest.
-pub const CHROME_EXTENSION_ID: &str = "ohhfgkpjbdjmpbblkhaakdghjijhiibj";
-pub const FIREFOX_EXTENSION_ID: &str = "rdm@rdm-app.org";
-pub const HOST_NAME: &str = "org.rdm.host";
+pub use rdm_ipc::host::{CHROME_EXTENSION_ID, EDGE_EXTENSION_ID, HOST_NAME};
 
-/// Tells Chrome, Edge and Firefox where the RDM browser host is. Writes the
-/// host manifests into `data_dir` and points the browsers' registry keys at
-/// them. Safe to run on every start. Returns true when the host exists.
+/// Tells Chrome and Edge where the RDM browser host is. Writes the host
+/// manifest into `data_dir` and points both browsers' registry keys at it.
+/// Safe to run on every start. Returns true when registration succeeded.
 pub fn register_browser_host(data_dir: &Path) -> bool {
     let Ok(exe) = std::env::current_exe() else { return false };
     let host_name = if cfg!(windows) { "rdm-host.exe" } else { "rdm-host" };
     let host = exe.with_file_name(host_name);
-    if !host.exists() {
-        return false;
-    }
-    let chrome = serde_json::json!({
-        "name": HOST_NAME,
-        "description": "RDM download manager",
-        "path": host,
-        "type": "stdio",
-        "allowed_origins": [format!("chrome-extension://{CHROME_EXTENSION_ID}/")],
-    });
-    let firefox = serde_json::json!({
-        "name": HOST_NAME,
-        "description": "RDM download manager",
-        "path": host,
-        "type": "stdio",
-        "allowed_extensions": [FIREFOX_EXTENSION_ID],
-    });
-    let dir = data_dir.join("browser");
-    if std::fs::create_dir_all(&dir).is_err() {
-        return false;
-    }
-    let chrome_path = dir.join("chrome-host.json");
-    let firefox_path = dir.join("firefox-host.json");
-    let ok = std::fs::write(&chrome_path, serde_json::to_vec_pretty(&chrome).unwrap()).is_ok()
-        && std::fs::write(&firefox_path, serde_json::to_vec_pretty(&firefox).unwrap()).is_ok();
-    #[cfg(windows)]
-    {
-        let c = chrome_path.display().to_string();
-        let f = firefox_path.display().to_string();
-        win::write_string(&format!(r"Software\Google\Chrome\NativeMessagingHosts\{HOST_NAME}"), "", &c);
-        win::write_string(&format!(r"Software\Microsoft\Edge\NativeMessagingHosts\{HOST_NAME}"), "", &c);
-        win::write_string(&format!(r"Software\Chromium\NativeMessagingHosts\{HOST_NAME}"), "", &c);
-        win::write_string(&format!(r"Software\BraveSoftware\Brave-Browser\NativeMessagingHosts\{HOST_NAME}"), "", &c);
-        win::write_string(&format!(r"Software\Mozilla\NativeMessagingHosts\{HOST_NAME}"), "", &f);
-    }
-    #[cfg(target_os = "linux")]
-    if let Some(home) = std::env::var_os("HOME").map(PathBuf::from) {
-        for d in [".config/google-chrome", ".config/chromium", ".config/microsoft-edge", ".config/BraveSoftware/Brave-Browser"] {
-            let nm = home.join(d).join("NativeMessagingHosts");
-            if home.join(d).exists() && std::fs::create_dir_all(&nm).is_ok() {
-                let _ = std::fs::copy(&chrome_path, nm.join(format!("{HOST_NAME}.json")));
-            }
-        }
-        let ff = home.join(".mozilla/native-messaging-hosts");
-        if home.join(".mozilla").exists() && std::fs::create_dir_all(&ff).is_ok() {
-            let _ = std::fs::copy(&firefox_path, ff.join(format!("{HOST_NAME}.json")));
-        }
-    }
-    ok
+    rdm_ipc::host::register(data_dir, &host).is_ok()
 }
 
 /// Removes what [`register_browser_host`] added (for the uninstaller).
 pub fn unregister_browser_host() {
-    #[cfg(windows)]
-    for key in [
-        r"Software\Google\Chrome\NativeMessagingHosts",
-        r"Software\Microsoft\Edge\NativeMessagingHosts",
-        r"Software\Chromium\NativeMessagingHosts",
-        r"Software\BraveSoftware\Brave-Browser\NativeMessagingHosts",
-        r"Software\Mozilla\NativeMessagingHosts",
-    ] {
-        win::delete_key(&format!(r"{key}\{HOST_NAME}"));
-    }
-    #[cfg(target_os = "linux")]
-    if let Some(home) = std::env::var_os("HOME").map(PathBuf::from) {
-        for d in [
-            ".config/google-chrome",
-            ".config/chromium",
-            ".config/microsoft-edge",
-            ".config/BraveSoftware/Brave-Browser",
-        ] {
-            let _ = std::fs::remove_file(home.join(d).join("NativeMessagingHosts").join(format!("{HOST_NAME}.json")));
-        }
-        let _ = std::fs::remove_file(home.join(".mozilla/native-messaging-hosts").join(format!("{HOST_NAME}.json")));
-    }
+    rdm_ipc::host::unregister();
 }
 
 #[cfg(windows)]
@@ -206,7 +134,7 @@ mod win {
     use windows_sys::Win32::System::Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalUnlock};
     use windows_sys::Win32::System::Registry::{
         HKEY, HKEY_CURRENT_USER, KEY_READ, KEY_WRITE, REG_DWORD, REG_OPTION_NON_VOLATILE, REG_SZ, RegCloseKey,
-        RegCreateKeyExW, RegDeleteKeyW, RegDeleteValueW, RegOpenKeyExW, RegQueryValueExW, RegSetValueExW,
+        RegCreateKeyExW, RegDeleteValueW, RegOpenKeyExW, RegQueryValueExW, RegSetValueExW,
     };
     use windows_sys::Win32::UI::Shell::ShellExecuteW;
     use windows_sys::Win32::UI::WindowsAndMessaging::{MB_ICONERROR, MB_OK, MessageBoxW, SW_SHOWNORMAL};
@@ -320,14 +248,6 @@ mod win {
         }
     }
 
-    pub fn delete_key(key: &str) {
-        let k = wide(OsStr::new(key));
-        // SAFETY: valid null-terminated key path under HKCU.
-        unsafe {
-            RegDeleteKeyW(HKEY_CURRENT_USER, k.as_ptr());
-        }
-    }
-
     pub fn read_dword(key: &str, name: &str) -> Option<u32> {
         let h = open(key, false)?;
         let n = wide(OsStr::new(name));
@@ -341,5 +261,33 @@ mod win {
             r
         };
         (r == 0 && kind == REG_DWORD).then_some(data)
+    }
+}
+
+#[cfg(windows)]
+mod pick {
+    use std::path::{Path, PathBuf};
+    use windows::Win32::System::Com::*;
+    use windows::Win32::UI::Shell::*;
+    use windows::core::{HSTRING, PWSTR};
+
+    /// The system folder picker (IFileOpenDialog with FOS_PICKFOLDERS), owned by the active window.
+    pub fn folder(start: &Path) -> Option<PathBuf> {
+        unsafe {
+            let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+            let d: IFileOpenDialog = CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER).ok()?;
+            let o = d.GetOptions().ok()?;
+            d.SetOptions(o | FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM | FOS_PATHMUSTEXIST).ok()?;
+            if let Ok(item) = SHCreateItemFromParsingName::<_, _, IShellItem>(&HSTRING::from(start.as_os_str()), None) {
+                let _ = d.SetFolder(&item);
+            }
+            let owner = windows::Win32::UI::Input::KeyboardAndMouse::GetActiveWindow();
+            d.Show(Some(owner)).ok()?;
+            let item = d.GetResult().ok()?;
+            let p: PWSTR = item.GetDisplayName(SIGDN_FILESYSPATH).ok()?;
+            let s = p.to_string().ok();
+            CoTaskMemFree(Some(p.0 as *const _));
+            s.map(PathBuf::from)
+        }
     }
 }

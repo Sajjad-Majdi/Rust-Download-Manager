@@ -42,7 +42,7 @@
     "message": "Catch browser downloads"
   },
   "catchHint": {
-    "message": "Downloads go to RDM. If RDM says no, the browser keeps them."
+    "message": "Downloads go to RDM. Alt+click a link to keep it in the browser."
   },
   "openRdm": {
     "message": "Open RDM"
@@ -100,5 +100,62 @@
   },
   "saved": {
     "message": "Saved"
+  },
+  "menuDownloadAll": {
+    "message": "Download all links with RDM"
+  },
+  "qualities": {
+    "message": "Choose a quality"
+  },
+  "noQualities": {
+    "message": "No video here that RDM can save"
+  },
+  "audioOnly": {
+    "message": "Sound"
+  },
+  "best": {
+    "message": "Video"
+  },
+  "downloadAll": {
+    "message": "Download all links on this page"
+  },
+  "noLinks": {
+    "message": "No links on this page"
+  },
+  "sending": {
+    "message": "Sending…"
+  },
+  "drmProtected": {
+    "message": "Protected video (DRM) can't be downloaded"
+  },
+  "liveNotSupported": {
+    "message": "Live streams can't be downloaded"
+  },
+  "unsupportedStream": {
+    "message": "This stream format isn't supported yet"
+  },
+  "videoOnly": {
+    "message": "video only"
+  },
+  "reloadPage": {
+    "message": "Reload the page and try again"
+  },
+  "checkingMore": {
+    "message": "Checking more qualities…"
+  },
+  "probeFailed": {
+    "message": "Couldn't read the video link"
+  },
+  "notAFile": {
+    "message": "The link returned a web page"
+  },
+  "mismatch": {
+    "message": "File size changed on the server"
+  },
+  "busy": {
+    "message": "RDM is busy — try again"
+  },
+  "unsupported": {
+    "message": "This link isn't supported"
   }
 }
