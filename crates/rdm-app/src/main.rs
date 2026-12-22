@@ -1,6 +1,6 @@
 //! RDM: a fast, small download manager.
 //!
-//! RDM.exe [links...]   open the window (links: the Add window for them)
+//! RDM.exe [links...]   open the window (links: a small window with the add form)
 //!         --background start in the tray with no window (Windows sign-in, the CLI, the browser bridge)
 //!         --register / --unregister   browser bridge entries (the installer)
 //!         --quit       ask a running RDM to save and exit
@@ -137,7 +137,7 @@ fn main() {
         app.open_ask_local(urls);
     }
     let start = rdm_app::win::Start { app, mail, background: background && std::env::var_os("RDM_SHOW").is_none(), confirm };
-    let opened_asks: Vec<u64> = start.app.asks.iter().map(|a| a.1).collect();
+    let opened_asks: Vec<u64> = start.app.asks.iter().map(|a| a.id).collect();
     let r = rdm_app::win::run_with(start, opened_asks);
     if let Err(e) = r {
         os::error_box(&format!("RDM could not open its window: {e}"));

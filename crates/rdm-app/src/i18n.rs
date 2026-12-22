@@ -1,670 +1,282 @@
-//! Every word the app shows, in English and in short standard written Persian («قابلیت», never «ویژگی»).
+//! Every text of the app in English and short standard written Persian.
 
 use crate::fmt::Lang;
 
-pub struct T {
-    pub queue: &'static str,
-    pub finished: &'static str,
-    pub settings: &'static str,
-    pub omni: &'static str,
-    pub omni_focus: &'static str,
-    pub paste_from_clipboard: &'static str,
-    pub download: &'static str,
-    pub later: &'static str,
-    pub cancel: &'static str,
-    pub use_browser: &'static str,
-    pub close: &'static str,
-    pub minimize: &'static str,
-    pub maximize: &'static str,
-    pub restore: &'static str,
-    pub back: &'static str,
-    // row states
-    pub connecting: &'static str,
-    pub waiting: &'static str,
-    pub in_line: &'static str,
-    pub paused_at: &'static str,
-    pub paused: &'static str,
-    pub checking: &'static str,
-    pub starts_at: &'static str,
-    pub starts_with_list: &'static str,
-    pub failed: &'static str,
-    pub done: &'static str,
-    pub file_missing: &'static str,
-    pub size_unknown: &'static str,
-    pub by: &'static str,
-    // failure reasons
-    pub why_network: &'static str,
-    pub why_server: &'static str,
-    pub why_expired: &'static str,
-    pub why_not_found: &'static str,
-    pub why_login: &'static str,
-    pub why_disk: &'static str,
-    pub why_disk_full: &'static str,
-    pub why_changed: &'static str,
-    pub why_checksum: &'static str,
-    pub why_web_page: &'static str,
-    pub why_other: &'static str,
-    // actions
-    pub pause: &'static str,
-    pub resume: &'static str,
-    pub start_now: &'static str,
-    pub retry: &'static str,
-    pub new_link: &'static str,
-    pub open: &'static str,
-    pub show_in_folder: &'static str,
-    pub download_again: &'static str,
-    pub remove: &'static str,
-    pub also_delete_file: &'static str,
-    pub move_to_later: &'static str,
-    pub move_to_now: &'static str,
-    pub copy_link: &'static str,
-    pub rename: &'static str,
-    pub move_up: &'static str,
-    pub move_down: &'static str,
-    pub more: &'static str,
-    pub pause_all: &'static str,
-    pub resume_all: &'static str,
-    pub undo: &'static str,
-    pub removed: &'static str,
-    pub cleared: &'static str,
-    pub selected: &'static str,
-    pub clear_selection: &'static str,
-    pub stop: &'static str,
-    pub pause_restarts: &'static str,
-    pub pause_anyway: &'static str,
-    // queue / finished headers
-    pub downloading_n: &'static str,
-    pub failed_n: &'static str,
-    pub waiting_n: &'static str,
-    pub paused_n: &'static str,
-    pub queue_empty: &'static str,
-    pub nothing_yet: &'static str,
-    pub finished_empty: &'static str,
-    pub no_match: &'static str,
-    pub clear_search: &'static str,
-    pub files_n: &'static str,
-    pub clear_list: &'static str,
-    pub sort_newest: &'static str,
-    pub sort_oldest: &'static str,
-    pub sort_name: &'static str,
-    pub sort_size: &'static str,
-    pub today: &'static str,
-    pub yesterday: &'static str,
-    pub this_week: &'static str,
-    pub earlier: &'static str,
-    pub no_limit: &'static str,
-    pub limit: &'static str,
-    pub custom: &'static str,
-    pub speed_limit: &'static str,
-    pub browser_bridge: &'static str,
-    pub ready: &'static str,
-    pub set_up: &'static str,
-    pub save_to: &'static str,
-    pub change: &'static str,
-    // later / schedule
-    pub schedule: &'static str,
-    pub schedule_off: &'static str,
-    pub every_day: &'static str,
-    pub run_by_schedule: &'static str,
-    pub start_time: &'static str,
-    pub stop_time: &'static str,
-    pub days: &'static str,
-    pub when_done: &'static str,
-    pub end_nothing: &'static str,
-    pub end_sleep: &'static str,
-    pub end_shutdown: &'static str,
-    pub end_exit: &'static str,
-    pub week: [&'static str; 7],
-    // details
-    pub size: &'static str,
-    pub downloaded: &'static str,
-    pub speed: &'static str,
-    pub time_left: &'static str,
-    pub resumable: &'static str,
-    pub yes: &'static str,
-    pub no: &'static str,
-    pub added: &'static str,
-    pub finished_at: &'static str,
-    pub folder: &'static str,
-    pub link: &'static str,
-    pub added_by: &'static str,
-    pub src_user: &'static str,
-    pub src_browser: &'static str,
-    pub src_cli: &'static str,
-    pub connections_n: &'static str,
-    pub working_n: &'static str,
-    pub own_limit: &'static str,
-    pub checksum: &'static str,
-    pub checksum_hint: &'static str,
-    pub verify: &'static str,
-    pub checksum_ok: &'static str,
-    pub checksum_bad: &'static str,
-    pub paste_new_link: &'static str,
-    pub open_source_page: &'static str,
-    pub copied: &'static str,
-    // add card
-    pub file_name: &'static str,
-    pub can_resume: &'static str,
-    pub cannot_resume: &'static str,
-    pub probing: &'static str,
-    pub free_space: &'static str,
-    pub not_enough_space: &'static str,
-    pub already_downloaded: &'static str,
-    pub already_in_queue: &'static str,
-    pub options: &'static str,
-    pub connections: &'static str,
-    pub start_paused: &'static str,
-    pub browse: &'static str,
-    pub by_type: &'static str,
-    pub select_all: &'static str,
-    pub links_n: &'static str,
-    pub new_download: &'static str,
-    pub browser_kept: &'static str,
-    pub bad_link: &'static str,
-    pub from_browser: &'static str,
-    // settings
-    pub general: &'static str,
-    pub downloads: &'static str,
-    pub browser: &'static str,
-    pub network: &'static str,
-    pub language: &'static str,
-    pub theme: &'static str,
-    pub theme_system: &'static str,
-    pub theme_light: &'static str,
-    pub theme_dark: &'static str,
-    pub accent: &'static str,
-    pub start_with_windows: &'static str,
-    pub close_to_tray: &'static str,
-    pub notifications: &'static str,
-    pub notify_finished: &'static str,
-    pub notify_failed: &'static str,
-    pub notify_later: &'static str,
-    pub engine_log: &'static str,
-    pub download_folder: &'static str,
-    pub sort_by_type: &'static str,
-    pub at_once: &'static str,
-    pub per_download: &'static str,
-    pub continue_on_start: &'static str,
-    pub auto_retry: &'static str,
-    pub auto_retry_max: &'static str,
-    pub keep_awake: &'static str,
-    pub ask_each: &'static str,
-    pub bridge_ready: &'static str,
-    pub bridge_missing: &'static str,
-    pub open_extension_folder: &'static str,
-    pub proxy: &'static str,
-    pub proxy_system: &'static str,
-    pub proxy_direct: &'static str,
-    pub host_port: &'static str,
-    pub user: &'static str,
-    pub password: &'static str,
-    pub test: &'static str,
-    pub testing: &'static str,
-    pub works: &'static str,
-    pub no_answer: &'static str,
-    pub smart_route: &'static str,
-    pub advanced: &'static str,
-    pub retries: &'static str,
-    pub timeout_s: &'static str,
-    pub smallest_part: &'static str,
-    pub user_agent: &'static str,
-    pub reset: &'static str,
-    pub kinds: [&'static str; 7],
-    pub file_type: &'static str,
-    // edit menu
-    pub cut: &'static str,
-    pub copy: &'static str,
-    pub paste: &'static str,
-    pub delete: &'static str,
-    // tray and notifications
-    pub open_rdm: &'static str,
-    pub quit: &'static str,
-    pub nothing_running: &'static str,
-    pub tray_note: &'static str,
-    pub n_finished: &'static str,
-    pub later_summary: &'static str,
-    pub downloading_name: &'static str,
-    pub drop_link: &'static str,
-    pub error_prefix: &'static str,
+macro_rules! strings {
+    ($($k:ident: $en:expr, $fa:expr;)*) => {
+        pub struct T {
+            $(pub $k: &'static str,)*
+            /// Saturday first (the engine's order).
+            pub week: [&'static str; 7],
+            pub week_long: [&'static str; 7],
+            pub kinds: [&'static str; 7],
+            pub accents: [&'static str; 8],
+        }
+        static EN: T = T {
+            $($k: $en,)*
+            week: ["Sa", "Su", "Mo", "Tu", "We", "Th", "Fr"],
+            week_long: ["Sat", "Sun", "Mon", "Tue", "Wed", "Thu", "Fri"],
+            kinds: ["Videos", "Music", "Documents", "Archives", "Programs", "Images", "Other"],
+            accents: ["Turquoise", "Blue", "Violet", "Rose", "Coral", "Amber", "Green", "Slate"],
+        };
+        static FA: T = T {
+            $($k: $fa,)*
+            week: ["ش", "ی", "د", "س", "چ", "پ", "ج"],
+            week_long: ["شنبه", "یکشنبه", "دوشنبه", "سه‌شنبه", "چهارشنبه", "پنجشنبه", "جمعه"],
+            kinds: ["ویدیو", "موسیقی", "سند", "فشرده", "برنامه", "تصویر", "دیگر"],
+            accents: ["فیروزه‌ای", "آبی", "بنفش", "سرخابی", "مرجانی", "کهربایی", "سبز", "خاکستری"],
+        };
+    };
 }
 
-pub static EN: T = T {
-    queue: "Queue",
-    finished: "Finished",
-    settings: "Settings",
-    omni: "Paste a link or search",
-    omni_focus: "Paste a link, or type to search",
-    paste_from_clipboard: "Paste",
-    download: "Download",
-    later: "Later",
-    cancel: "Cancel",
-    use_browser: "Use browser",
-    close: "Close",
-    minimize: "Minimize",
-    maximize: "Maximize",
-    restore: "Restore",
-    back: "Back",
-    connecting: "Connecting",
-    waiting: "Waiting",
-    in_line: "in line",
-    paused_at: "Paused at",
-    paused: "Paused",
-    checking: "Checking file",
-    starts_at: "Starts",
-    starts_with_list: "Waits for the Later list",
-    failed: "Failed",
-    done: "Done",
-    file_missing: "File moved or deleted",
-    size_unknown: "Size unknown",
-    by: "by",
-    why_network: "No connection",
-    why_server: "Server busy",
-    why_expired: "Link expired",
-    why_not_found: "File not found on the server",
-    why_login: "The site wants a login",
-    why_disk: "Can't write to the disk",
-    why_disk_full: "Disk is full",
-    why_changed: "The file changed on the server",
-    why_checksum: "Checksum does not match",
-    why_web_page: "The link gives a web page",
-    why_other: "Stopped with an error",
-    pause: "Pause",
-    resume: "Resume",
-    start_now: "Start now",
-    retry: "Retry",
-    new_link: "New link",
-    open: "Open",
-    show_in_folder: "Show in folder",
-    download_again: "Download again",
-    remove: "Remove",
-    also_delete_file: "Also delete the file",
-    move_to_later: "Move to Later",
-    move_to_now: "Move to queue",
-    copy_link: "Copy link",
-    rename: "Rename",
-    move_up: "Move up",
-    move_down: "Move down",
-    more: "More",
-    pause_all: "Pause all",
-    resume_all: "Resume all",
-    undo: "Undo",
-    removed: "Removed",
-    cleared: "List cleared",
-    selected: "selected",
-    clear_selection: "Clear selection",
-    stop: "Stop",
-    pause_restarts: "This server can't resume. It starts from zero next time.",
-    pause_anyway: "Pause anyway",
-    downloading_n: "downloading",
-    failed_n: "failed",
-    waiting_n: "waiting",
-    paused_n: "paused",
-    queue_empty: "Queue is empty",
-    nothing_yet: "Nothing here yet",
-    finished_empty: "No finished downloads",
-    no_match: "No match for",
-    clear_search: "Clear search",
-    files_n: "files",
-    clear_list: "Clear list",
-    sort_newest: "Newest",
-    sort_oldest: "Oldest",
-    sort_name: "Name",
-    sort_size: "Size",
-    today: "Today",
-    yesterday: "Yesterday",
-    this_week: "This week",
-    earlier: "Earlier",
-    no_limit: "No limit",
-    limit: "Limit",
-    custom: "Custom",
-    speed_limit: "Speed limit",
-    browser_bridge: "Browser",
-    ready: "Ready",
-    set_up: "Set up",
-    save_to: "Save to",
-    change: "Change",
-    schedule: "Schedule",
-    schedule_off: "Schedule off",
-    every_day: "Every day",
-    run_by_schedule: "Run on a schedule",
-    start_time: "Start",
-    stop_time: "Stop at",
-    days: "Days",
-    when_done: "When done",
-    end_nothing: "Do nothing",
-    end_sleep: "Sleep",
-    end_shutdown: "Shut down",
-    end_exit: "Close RDM",
-    week: ["Sat", "Sun", "Mon", "Tue", "Wed", "Thu", "Fri"],
-    size: "Size",
-    downloaded: "Downloaded",
-    speed: "Speed",
-    time_left: "Time left",
-    resumable: "Resumable",
-    yes: "Yes",
-    no: "No",
-    added: "Added",
-    finished_at: "Finished",
-    folder: "Folder",
-    link: "Link",
-    added_by: "Added by",
-    src_user: "You",
-    src_browser: "Browser",
-    src_cli: "Command line",
-    connections_n: "connections",
-    working_n: "working",
-    own_limit: "Own speed limit",
-    checksum: "Checksum",
-    checksum_hint: "sha256:… or md5:…",
-    verify: "Verify",
-    checksum_ok: "Checksum matches",
-    checksum_bad: "Checksum does not match",
-    paste_new_link: "Paste the new link",
-    open_source_page: "Open source page",
-    copied: "Copied",
-    file_name: "File name",
-    can_resume: "Resumable",
-    cannot_resume: "Can't resume",
-    probing: "Checking the link",
-    free_space: "free",
-    not_enough_space: "Not enough space",
-    already_downloaded: "Already downloaded",
-    already_in_queue: "Already in the queue",
-    options: "Options",
-    connections: "Connections",
-    start_paused: "Add paused",
-    browse: "Browse",
-    by_type: "By file type",
-    select_all: "Select all",
-    links_n: "links",
-    new_download: "New download",
-    browser_kept: "The browser kept this download",
-    bad_link: "This is not a download link",
-    from_browser: "From the browser",
-    general: "General",
-    downloads: "Downloads",
-    browser: "Browser",
-    network: "Network",
-    language: "Language",
-    theme: "Theme",
-    theme_system: "System",
-    theme_light: "Light",
-    theme_dark: "Dark",
-    accent: "Accent",
-    start_with_windows: "Start with Windows",
-    close_to_tray: "Close button keeps RDM in the tray",
-    notifications: "Notifications",
-    notify_finished: "A download finished",
-    notify_failed: "A download failed",
-    notify_later: "The Later list ended",
-    engine_log: "Engine log",
-    download_folder: "Download folder",
-    sort_by_type: "Sort into folders by type",
-    at_once: "Downloads at once",
-    per_download: "Connections per download",
-    continue_on_start: "Continue unfinished downloads on start",
-    auto_retry: "Retry failed downloads by themselves",
-    auto_retry_max: "Tries",
-    keep_awake: "Keep the PC awake while downloading",
-    ask_each: "Ask before each browser download",
-    bridge_ready: "Bridge ready",
-    bridge_missing: "Not set up",
-    open_extension_folder: "Extension folder",
-    proxy: "Proxy",
-    proxy_system: "System",
-    proxy_direct: "Direct",
-    host_port: "Host:port",
-    user: "User",
-    password: "Password",
-    test: "Test",
-    testing: "Testing",
-    works: "Works",
-    no_answer: "No answer",
-    smart_route: "Use the proxy only for blocked sites",
-    advanced: "Advanced",
-    retries: "Tries per connection",
-    timeout_s: "Timeout (s)",
-    smallest_part: "Smallest part (KB)",
-    user_agent: "User agent",
-    reset: "Reset",
-    kinds: ["Video", "Music", "Documents", "Compressed", "Programs", "Images", "Other"],
-    file_type: "Type",
-    cut: "Cut",
-    copy: "Copy",
-    paste: "Paste",
-    delete: "Delete",
-    open_rdm: "Open RDM",
-    quit: "Quit",
-    nothing_running: "Nothing is downloading",
-    tray_note: "RDM keeps running in the tray",
-    n_finished: "downloads finished",
-    later_summary: "Later list",
-    downloading_name: "Downloading",
-    drop_link: "Drop to download",
-    error_prefix: "Couldn't do that",
-};
+strings! {
+    now: "Now", "اکنون";
+    downloading: "Downloading", "در حال دانلود";
+    waiting_g: "Waiting", "در صف";
+    attention: "Needs attention", "نیازمند رسیدگی";
+    none: "None", "بدون سقف";
+    set: "Set", "ثبت";
+    paused_btn: "Paused", "متوقف";
+    limit_word: "limit", "سقف";
+    use_link: "Use", "استفاده";
+    connect_browser: "Connect the browser", "اتصال به مرورگر";
+    all_done: "all done", "پایان همه";
+    later: "Later", "بعداً";
+    finished: "Finished", "تمام‌شده";
+    search: "Search", "جستجو";
+    settings: "Settings", "تنظیمات";
+    minimize: "Minimize", "کوچک کردن";
+    maximize: "Maximize", "بزرگ کردن";
+    restore: "Restore", "اندازه قبلی";
+    close: "Close", "بستن";
+    back: "Back", "بازگشت";
 
-pub static FA: T = T {
-    queue: "صف",
-    finished: "تمام‌شده",
-    settings: "تنظیمات",
-    omni: "لینک را بچسبانید یا جستجو کنید",
-    omni_focus: "لینک را بچسبانید یا برای جستجو بنویسید",
-    paste_from_clipboard: "چسباندن",
-    download: "دانلود",
-    later: "بعداً",
-    cancel: "لغو",
-    use_browser: "با مرورگر",
-    close: "بستن",
-    minimize: "کوچک کردن",
-    maximize: "بزرگ کردن",
-    restore: "اندازه قبلی",
-    back: "بازگشت",
-    connecting: "در حال اتصال",
-    waiting: "در انتظار",
-    in_line: "در صف",
-    paused_at: "متوقف در",
-    paused: "متوقف",
-    checking: "بررسی فایل",
-    starts_at: "شروع",
-    starts_with_list: "منتظر فهرست بعداً",
-    failed: "ناموفق",
-    done: "تمام شد",
-    file_missing: "فایل جابه‌جا یا حذف شده",
-    size_unknown: "اندازه نامعلوم",
-    by: "از طرف",
-    why_network: "اتصال برقرار نیست",
-    why_server: "سرور مشغول است",
-    why_expired: "لینک منقضی شده",
-    why_not_found: "فایل روی سرور نیست",
-    why_login: "سایت ورود می‌خواهد",
-    why_disk: "نوشتن روی دیسک ممکن نیست",
-    why_disk_full: "دیسک پر است",
-    why_changed: "فایل روی سرور تغییر کرده",
-    why_checksum: "چک‌سام مطابقت ندارد",
-    why_web_page: "لینک یک صفحه وب می‌دهد",
-    why_other: "با خطا متوقف شد",
-    pause: "توقف",
-    resume: "ادامه",
-    start_now: "شروع",
-    retry: "تلاش دوباره",
-    new_link: "لینک تازه",
-    open: "باز کردن",
-    show_in_folder: "نمایش در پوشه",
-    download_again: "دانلود دوباره",
-    remove: "حذف",
-    also_delete_file: "فایل هم حذف شود",
-    move_to_later: "انتقال به بعداً",
-    move_to_now: "انتقال به صف",
-    copy_link: "کپی لینک",
-    rename: "تغییر نام",
-    move_up: "بالاتر",
-    move_down: "پایین‌تر",
-    more: "بیشتر",
-    pause_all: "توقف همه",
-    resume_all: "ادامه همه",
-    undo: "برگرداندن",
-    removed: "حذف شد",
-    cleared: "فهرست پاک شد",
-    selected: "انتخاب‌شده",
-    clear_selection: "لغو انتخاب",
-    stop: "توقف",
-    pause_restarts: "این سرور ادامه نمی‌دهد. دفعه بعد از صفر شروع می‌شود.",
-    pause_anyway: "با این حال توقف",
-    downloading_n: "در حال دانلود",
-    failed_n: "ناموفق",
-    waiting_n: "در انتظار",
-    paused_n: "متوقف",
-    queue_empty: "صف خالی است",
-    nothing_yet: "هنوز چیزی نیست",
-    finished_empty: "دانلود تمام‌شده‌ای نیست",
-    no_match: "نتیجه‌ای نیست برای",
-    clear_search: "پاک کردن جستجو",
-    files_n: "فایل",
-    clear_list: "پاک کردن فهرست",
-    sort_newest: "جدیدترین",
-    sort_oldest: "قدیمی‌ترین",
-    sort_name: "نام",
-    sort_size: "اندازه",
-    today: "امروز",
-    yesterday: "دیروز",
-    this_week: "این هفته",
-    earlier: "قبل‌تر",
-    no_limit: "بدون محدودیت",
-    limit: "سقف",
-    custom: "دلخواه",
-    speed_limit: "محدودیت سرعت",
-    browser_bridge: "مرورگر",
-    ready: "آماده",
-    set_up: "راه‌اندازی",
-    save_to: "ذخیره در",
-    change: "تغییر",
-    schedule: "زمان‌بندی",
-    schedule_off: "زمان‌بندی خاموش",
-    every_day: "هر روز",
-    run_by_schedule: "اجرا طبق زمان‌بندی",
-    start_time: "شروع",
-    stop_time: "توقف در",
-    days: "روزها",
-    when_done: "بعد از پایان",
-    end_nothing: "کاری نکن",
-    end_sleep: "خواب",
-    end_shutdown: "خاموش کردن",
-    end_exit: "بستن RDM",
-    week: ["ش", "ی", "د", "س", "چ", "پ", "ج"],
-    size: "اندازه",
-    downloaded: "دانلودشده",
-    speed: "سرعت",
-    time_left: "زمان مانده",
-    resumable: "قابل ادامه",
-    yes: "بله",
-    no: "خیر",
-    added: "افزوده شده",
-    finished_at: "پایان",
-    folder: "پوشه",
-    link: "لینک",
-    added_by: "افزوده از",
-    src_user: "شما",
-    src_browser: "مرورگر",
-    src_cli: "خط فرمان",
-    connections_n: "اتصال",
-    working_n: "فعال",
-    own_limit: "محدودیت سرعت این دانلود",
-    checksum: "چک‌سام",
-    checksum_hint: "sha256:… یا md5:…",
-    verify: "بررسی",
-    checksum_ok: "چک‌سام درست است",
-    checksum_bad: "چک‌سام مطابقت ندارد",
-    paste_new_link: "لینک تازه را بچسبانید",
-    open_source_page: "باز کردن صفحه منبع",
-    copied: "کپی شد",
-    file_name: "نام فایل",
-    can_resume: "قابل ادامه",
-    cannot_resume: "غیرقابل ادامه",
-    probing: "بررسی لینک",
-    free_space: "آزاد",
-    not_enough_space: "فضای کافی نیست",
-    already_downloaded: "قبلاً دانلود شده",
-    already_in_queue: "همین حالا در صف است",
-    options: "گزینه‌ها",
-    connections: "اتصال‌ها",
-    start_paused: "افزودن به حالت توقف",
-    browse: "انتخاب",
-    by_type: "بر اساس نوع فایل",
-    select_all: "انتخاب همه",
-    links_n: "لینک",
-    new_download: "دانلود تازه",
-    browser_kept: "مرورگر این دانلود را نگه داشت",
-    bad_link: "این لینک دانلود نیست",
-    from_browser: "از مرورگر",
-    general: "عمومی",
-    downloads: "دانلودها",
-    browser: "مرورگر",
-    network: "شبکه",
-    language: "زبان",
-    theme: "پوسته",
-    theme_system: "سیستم",
-    theme_light: "روشن",
-    theme_dark: "تیره",
-    accent: "رنگ اصلی",
-    start_with_windows: "اجرا با ویندوز",
-    close_to_tray: "دکمه بستن RDM را در کنار ساعت نگه دارد",
-    notifications: "اعلان‌ها",
-    notify_finished: "پایان دانلود",
-    notify_failed: "شکست دانلود",
-    notify_later: "پایان فهرست بعداً",
-    engine_log: "گزارش موتور",
-    download_folder: "پوشه دانلود",
-    sort_by_type: "مرتب کردن در پوشه‌ها بر اساس نوع",
-    at_once: "دانلود هم‌زمان",
-    per_download: "اتصال برای هر دانلود",
-    continue_on_start: "ادامه دانلودهای ناتمام هنگام اجرا",
-    auto_retry: "تلاش دوباره خودکار برای دانلودهای ناموفق",
-    auto_retry_max: "دفعات",
-    keep_awake: "بیدار ماندن رایانه هنگام دانلود",
-    ask_each: "پرسیدن پیش از هر دانلود مرورگر",
-    bridge_ready: "پل آماده است",
-    bridge_missing: "راه‌اندازی نشده",
-    open_extension_folder: "پوشه افزونه",
-    proxy: "پراکسی",
-    proxy_system: "سیستم",
-    proxy_direct: "مستقیم",
-    host_port: "میزبان:درگاه",
-    user: "نام کاربری",
-    password: "رمز عبور",
-    test: "آزمایش",
-    testing: "در حال آزمایش",
-    works: "کار می‌کند",
-    no_answer: "پاسخی نیامد",
-    smart_route: "پراکسی فقط برای سایت‌های مسدود",
-    advanced: "پیشرفته",
-    retries: "تلاش برای هر اتصال",
-    timeout_s: "مهلت (ثانیه)",
-    smallest_part: "کوچک‌ترین بخش (KB)",
-    user_agent: "شناسه مرورگر",
-    reset: "بازنشانی",
-    kinds: ["ویدیو", "موسیقی", "اسناد", "فشرده", "برنامه‌ها", "تصاویر", "سایر"],
-    file_type: "نوع",
-    cut: "برش",
-    copy: "کپی",
-    paste: "چسباندن",
-    delete: "حذف",
-    open_rdm: "باز کردن RDM",
-    quit: "خروج",
-    nothing_running: "دانلودی در جریان نیست",
-    tray_note: "RDM در کنار ساعت به کار ادامه می‌دهد",
-    n_finished: "دانلود تمام شد",
-    later_summary: "فهرست بعداً",
-    downloading_name: "در حال دانلود",
-    drop_link: "رها کنید تا دانلود شود",
-    error_prefix: "انجام نشد",
-};
+    // speed
+    pause_all: "Pause all", "توقف همه";
+    resume_all: "Resume all", "ادامه همه";
+    no_limit: "No limit", "بدون محدودیت";
+    limit: "Speed limit", "محدودیت سرعت";
+    own_value: "Own value", "مقدار دلخواه";
+
+    // actions
+    pause: "Pause", "توقف";
+    resume: "Resume", "ادامه";
+    start_now: "Start now", "شروع";
+    retry: "Try again", "تلاش دوباره";
+    new_link: "New link", "لینک تازه";
+    open: "Open", "باز کردن";
+    folder_show: "Show in folder", "نمایش در پوشه";
+    again: "Download again", "دانلود دوباره";
+    rename: "Rename", "تغییر نام";
+    copy_link: "Copy link", "کپی لینک";
+    checksum: "Checksum", "چک‌سام";
+    verify: "Verify", "بررسی";
+    details: "Details", "جزئیات";
+    to_later: "Move to Later", "انتقال به بعداً";
+    to_now: "Move to Now", "انتقال به اکنون";
+    first: "Move to front", "انتقال به اول صف";
+    last: "Move to end", "انتقال به آخر صف";
+    remove: "Remove", "حذف";
+    remove_file: "Remove with file", "حذف همراه فایل";
+    select_all: "Select all", "انتخاب همه";
+    more: "More", "بیشتر";
+    selected: "selected", "انتخاب‌شده";
+    undo: "Undo", "برگرداندن";
+    removed: "Removed", "حذف شد";
+    removed_n: "removed", "مورد حذف شد";
+    copied_plain: "Copied", "کپی شد";
+    copied: "Link copied", "لینک کپی شد";
+    cleared: "Cleared, files stay", "پاک شد، فایل‌ها می‌مانند";
+    cancel: "Cancel", "انصراف";
+
+    // states
+    connecting: "Connecting", "در حال اتصال";
+    checking: "Checking the file", "بررسی فایل";
+    waiting: "Waiting", "در انتظار";
+    next_in_line: "Next in line", "نفر بعدی صف";
+    in_line: "in line", "در صف";
+    paused: "Paused", "متوقف";
+    paused_at: "Paused at", "متوقف در";
+    planned: "Planned", "برنامه‌ریزی‌شده";
+    starts_at: "Starts", "شروع";
+    file_missing: "File is gone", "فایل پیدا نشد";
+    left_part: "left", "مانده";
+    by: "by", "افزوده";
+    of: "of", "از";
+    try_word: "Try", "تلاش";
+    unknown_size: "Unknown size", "حجم نامشخص";
+    checksum_ok: "Checksum matches", "چک‌سام درست است";
+    checksum_bad: "Checksum does not match", "چک‌سام نادرست است";
+    checksum_form: "Not a checksum", "چک‌سام معتبر نیست";
+
+    why_network: "No connection", "اتصال برقرار نیست";
+    why_server: "The server has a problem", "سرور مشکل دارد";
+    why_expired: "The link has expired", "لینک منقضی شده";
+    why_not_found: "The file is not there", "فایل در سرور نیست";
+    why_login: "The site wants a login", "سایت ورود می‌خواهد";
+    why_disk: "Cannot write to the disk", "نوشتن روی دیسک ممکن نیست";
+    why_disk_full: "The disk is full", "دیسک پر است";
+    why_changed: "The file changed on the server", "فایل در سرور تغییر کرده";
+    why_checksum: "Checksum does not match", "چک‌سام نادرست است";
+    why_web_page: "A web page came, not the file", "به جای فایل، صفحه وب رسید";
+    why_other: "Something went wrong", "خطایی رخ داد";
+
+    // adding
+    paste_link: "Paste a link", "چسباندن لینک";
+    add_link: "Add a link", "افزودن لینک";
+    drop_here: "Drop the link", "لینک را رها کنید";
+    link: "Link", "لینک";
+    links: "links", "لینک";
+    name: "Name", "نام";
+    folder: "Folder", "پوشه";
+    free: "free", "آزاد";
+    can_resume: "Can resume", "ادامه‌پذیر";
+    no_resume: "Cannot resume", "ادامه‌ناپذیر";
+    asking: "Asking the server", "پرسش از سرور";
+    no_answer: "No answer from the server", "سرور پاسخ نداد";
+    connections: "Connections", "اتصال‌ها";
+    start: "Start", "شروع";
+    add_paused: "Add paused", "افزودن متوقف";
+    here_already: "Already here", "از قبل موجود است";
+    show_it: "Show", "نمایش";
+    not_link: "This is not a link", "این لینک نیست";
+    not_enough: "Not enough free space", "فضای آزاد کافی نیست";
+    by_type: "By type", "بر پایه نوع";
+    choose_folder: "Choose folder", "انتخاب پوشه";
+    auto: "Automatic", "خودکار";
+    all_links: "All", "همه";
+    to_browser: "Back to browser", "بازگشت به مرورگر";
+    browser_gave_up: "The browser took it back", "مرورگر آن را پس گرفت";
+    from: "from", "از";
+
+    // pausing something that cannot resume
+    pause_warn: "This one cannot resume. After a pause it starts from zero.", "این دانلود ادامه‌پذیر نیست. پس از توقف از صفر شروع می‌شود.";
+    pause_anyway: "Pause anyway", "توقف";
+    keep_going: "Keep going", "ادامه دانلود";
+
+    // later
+    every_day: "Every day", "هر روز";
+    schedule: "Daily window", "بازه روزانه";
+    schedule_off: "Off", "خاموش";
+    until_empty: "Until done", "تا پایان لیست";
+    end_time: "End time", "ساعت پایان";
+    at_end: "At the end", "در پایان";
+    end_nothing: "Nothing", "هیچ";
+    end_sleep: "Sleep", "خواب";
+    end_shutdown: "Shut down", "خاموش کردن";
+    end_exit: "Close RDM", "بستن RDM";
+    start_list: "Start now", "شروع لیست";
+    stop_list: "Stop", "توقف لیست";
+    later_empty: "Nothing planned", "چیزی برنامه‌ریزی نشده";
+
+    // finished
+    today: "Today", "امروز";
+    yesterday: "Yesterday", "دیروز";
+    this_week: "This week", "این هفته";
+    earlier: "Earlier", "قدیمی‌تر";
+    by_day: "By day", "بر پایه روز";
+    by_size: "By size", "بر پایه حجم";
+    by_name: "By name", "بر پایه نام";
+    clear: "Clear", "پاک کردن";
+    fin_empty: "Nothing finished yet", "هنوز چیزی تمام نشده";
+    no_match: "No match", "نتیجه‌ای نیست";
+    clear_search: "Clear search", "پاک کردن جستجو";
+
+    // settings
+    general: "General", "عمومی";
+    downloads: "Downloads", "دانلود";
+    browser: "Browser", "مرورگر";
+    network: "Network", "شبکه";
+    advanced: "Advanced", "پیشرفته";
+    language: "Language", "زبان";
+    theme: "Theme", "پوسته";
+    system: "System", "سیستم";
+    light: "Light", "روشن";
+    dark: "Dark", "تیره";
+    accent: "Colour", "رنگ";
+    autostart: "Start with Windows", "اجرا با ویندوز";
+    keep_tray: "Close to the tray", "بستن به سینی سیستم";
+    notify: "Notifications", "اعلان‌ها";
+    n_finished: "Finished", "تمام شد";
+    n_failed: "Failed", "ناموفق";
+    n_later: "Later list done", "پایان لیست بعداً";
+    dl_folder: "Download folder", "پوشه دانلود";
+    sort_type: "Sort into folders by type", "پوشه جدا برای هر نوع";
+    at_once: "At the same time", "دانلود همزمان";
+    per_download: "Connections per download", "اتصال برای هر دانلود";
+    resume_start: "Continue when RDM starts", "ادامه هنگام اجرا";
+    auto_retry: "Try again by itself", "تلاش دوباره خودکار";
+    tries: "Tries", "تعداد تلاش";
+    unlimited: "Unlimited", "نامحدود";
+    keep_awake: "Keep the PC awake", "بیدار ماندن رایانه";
+    connected: "Connected", "متصل";
+    not_connected: "Not connected", "متصل نیست";
+    connect: "Connect", "اتصال";
+    ask_each: "Ask before each download", "پرسش پیش از هر دانلود";
+    step1: "Copy the address and open it in the browser", "نشانی را کپی و در مرورگر باز کنید";
+    step2: "Switch on Developer mode", "Developer mode را روشن کنید";
+    step3: "Drag this folder onto the page", "این پوشه را روی صفحه بکشید";
+    copy: "Copy", "کپی";
+    open_folder: "Open folder", "باز کردن پوشه";
+    ext_missing: "The extension folder is missing. Install RDM again.", "پوشه افزونه پیدا نشد. RDM را دوباره نصب کنید.";
+    proxy: "Proxy", "پروکسی";
+    direct: "Direct", "مستقیم";
+    host: "Host", "میزبان";
+    port: "Port", "درگاه";
+    user: "User", "کاربر";
+    password: "Password", "گذرواژه";
+    test: "Test", "آزمایش";
+    testing: "Testing", "در حال آزمایش";
+    test_ok: "Works", "کار می‌کند";
+    test_bad: "No connection through the proxy", "از راه پروکسی اتصالی نیست";
+    host_bad: "The host is missing", "میزبان خالی است";
+    port_bad: "1 to 65535", "۱ تا ۶۵۵۳۵";
+    smart_route: "Proxy only for filtered sites", "پروکسی فقط برای سایت‌های فیلترشده";
+    min_part: "Smallest part", "کوچک‌ترین بخش";
+    net_tries: "Tries per connection", "تلاش هر اتصال";
+    timeout: "Wait for an answer", "انتظار برای پاسخ";
+    save_every: "Save progress every", "ذخیره پیشرفت هر";
+    seconds: "s", "ثانیه";
+    user_agent: "User agent", "User agent";
+    log_file: "Log file", "فایل گزارش";
+    restore_def: "Restore defaults", "بازگشت به پیش‌فرض";
+
+    // tray and notifications
+    open_rdm: "Open RDM", "باز کردن RDM";
+    quit: "Quit", "خروج";
+    nothing_runs: "Nothing is downloading", "دانلودی در جریان نیست";
+    tray_note: "RDM keeps working here", "RDM اینجا به کار ادامه می‌دهد";
+    done: "Finished", "تمام شد";
+    downloading_name: "Downloading", "در حال دانلود";
+    later_summary: "The Later list is done", "لیست بعداً تمام شد";
+    downloading_n: "downloading", "در حال دانلود";
+    failed_n: "failed", "ناموفق";
+    finished_n: "finished", "تمام‌شده";
+
+    // edit menu
+    m_undo: "Undo", "برگرداندن";
+    m_cut: "Cut", "برش";
+    m_copy: "Copy", "کپی";
+    m_paste: "Paste", "چسباندن";
+    m_delete: "Delete", "پاک کردن";
+    m_all: "Select all", "انتخاب همه";
+
+    // details
+    added: "Added", "افزوده";
+    src_user: "by you", "دستی";
+    src_browser: "from the browser", "از مرورگر";
+    src_cli: "from the command line", "از خط فرمان";
+    src_agent: "by", "توسط";
+    size: "Size", "حجم";
+    working: "working", "فعال";
+    err_empty_name: "The name is empty", "نام خالی است";
+}
 
 pub fn tr(lang: Lang) -> &'static T {
     if lang.fa() { &FA } else { &EN }
 }
 
-/// Index of a category key in `T::kinds` (and the settings folder rows).
+/// Place of a category in `T::kinds`.
 pub fn kind_index(cat: &str) -> usize {
     match cat {
         "video" => 0,
@@ -677,4 +289,16 @@ pub fn kind_index(cat: &str) -> usize {
     }
 }
 
-pub const KIND_KEYS: [&str; 6] = ["video", "music", "document", "archive", "program", "image"];
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn persian_has_no_middle_dot_and_no_banned_word() {
+        let all = [FA.pause_warn, FA.step1, FA.step2, FA.step3, FA.smart_route, FA.cleared, FA.why_web_page];
+        for s in all {
+            assert!(!s.contains('·') && !s.contains("ویژگی"), "{s}");
+        }
+        assert_eq!(kind_index("program"), 4);
+    }
+}

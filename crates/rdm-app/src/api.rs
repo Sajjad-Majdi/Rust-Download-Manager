@@ -1,0 +1,54 @@
+//! The border between the screens and the rest: the engine is reached through `Backend`, the system (files, clipboard,
+//! dialogs) through `Sys`, so tests and the pictures tool can drive the same screens with fakes (fake.rs).
+
+use std::path::{Path, PathBuf};
+
+use rdm_core::{AddRequest, DownloadId, DownloadInfo, Lane, ProxyConfig, Settings};
+
+/// The engine, as the UI uses it.
+pub trait Backend {
+    fn list(&self) -> Vec<DownloadInfo>;
+    fn settings(&self) -> Settings;
+    fn later_running(&self) -> bool;
+    fn update_settings(&self, s: Settings) -> Result<(), String>;
+    fn pause(&self, id: DownloadId) -> Result<(), String>;
+    fn resume(&self, id: DownloadId) -> Result<(), String>;
+    fn start_now(&self, id: DownloadId) -> Result<(), String>;
+    fn pause_all(&self);
+    fn resume_all(&self);
+    fn remove(&self, id: DownloadId, delete_file: bool) -> Result<(), String>;
+    fn undo_remove(&self, id: DownloadId) -> Result<(), String>;
+    fn set_lane(&self, id: DownloadId, lane: Lane) -> Result<(), String>;
+    fn move_to(&self, id: DownloadId, index: usize) -> Result<(), String>;
+    fn rename(&self, id: DownloadId, name: &str) -> Result<(), String>;
+    fn set_link(&self, id: DownloadId, url: &str) -> Result<(), String>;
+    fn set_speed_limit(&self, id: DownloadId, bps: u64) -> Result<(), String>;
+    fn set_global_limit(&self, bps: u64) -> Result<(), String>;
+    fn start_later(&self);
+    fn stop_later(&self);
+    fn verify(&self, id: DownloadId, checksum: &str) -> Result<(), String>;
+    fn add(&self, req: AddRequest) -> Result<DownloadId, String>;
+    fn find_duplicates(&self, url: &str, name: Option<&str>) -> Vec<DownloadInfo>;
+    /// Ask the server about a link; the answer comes back through a `Letter` (backend.rs).
+    fn probe(&self, req: AddRequest, tag: u64);
+    /// Reach a known page through `proxy`; the answer comes back through a `Letter` (backend.rs).
+    fn test_proxy(&self, proxy: ProxyConfig, tag: u64);
+    fn log_path(&self) -> PathBuf;
+    fn check_files(&self);
+}
+
+/// What the app asks of the system.
+pub trait Sys {
+    fn open(&self, path: &Path);
+    fn show_in_folder(&self, path: &Path);
+    fn open_url(&self, url: &str);
+    fn clipboard(&self) -> Option<String>;
+    fn set_clipboard(&self, text: &str);
+    fn pick_folder(&self, start: &Path) -> Option<PathBuf>;
+    fn set_autostart(&self, on: bool);
+    fn free_space(&self, dir: &Path) -> Option<u64>;
+    fn bridge_state(&self) -> [bool; 2];
+    fn register_bridge(&self) -> bool;
+    fn extension_dir(&self) -> Option<PathBuf>;
+    fn system_dark(&self) -> bool;
+}

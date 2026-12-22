@@ -1,5 +1,5 @@
-//! A link dragged from a browser (or any app) onto the main window: a glass drop panel shows, and the dropped links
-//! go into the omnibox's add card. OLE drag and drop, as in Rust Taskbar's dnd.rs.
+//! A link dragged from a browser (or any app) onto the main window: a frame says where to drop, and the dropped links
+//! open the add form. OLE drag and drop, as in Rust Taskbar's dnd.rs.
 
 use std::cell::{Cell, RefCell};
 

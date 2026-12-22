@@ -1,20 +1,20 @@
 //! RDM's desktop app: Win32 + Direct2D, drawn by hand, every element animated.
 
-pub mod add_view;
 pub mod anim;
+pub mod api;
 pub mod app;
 pub mod backend;
-pub mod details;
+pub mod card;
 pub mod dnd;
 pub mod fake;
 pub mod field;
 pub mod fmt;
-pub mod frame;
 pub mod gfx;
 pub mod i18n;
 pub mod input;
 pub mod model;
 pub mod os;
+pub mod over;
 pub mod prefs;
 pub mod settings_view;
 pub mod theme;

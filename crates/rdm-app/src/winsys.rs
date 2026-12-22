@@ -1,4 +1,4 @@
-//! `app::Sys` on Windows: files, folders, links, clipboard, the folder picker, autostart, free space and the
+//! `api::Sys` on Windows: files, folders, links, clipboard, the folder picker, autostart, free space and the
 //! browser bridge's registry entries.
 
 use std::path::{Path, PathBuf};
@@ -7,7 +7,7 @@ use windows::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
 use windows::Win32::System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_SZ, RegGetValueW};
 use windows::core::{HSTRING, PCWSTR};
 
-use crate::app::Sys;
+use crate::api::Sys;
 use crate::os;
 
 pub struct WinSys {

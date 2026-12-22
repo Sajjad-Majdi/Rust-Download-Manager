@@ -164,11 +164,15 @@ pub struct Anims {
     why: Cell<Option<&'static std::panic::Location<'static>>>,
     /// Pictures: every value is already at its target.
     pub instant: bool,
+    /// Height of the button lines in the opened row, as the last frame laid them out.
+    pub last_flow: f32,
+    /// Texts that change: key -> (the one before, the one now, when it changed).
+    texts: HashMap<u64, (String, String, f64)>,
 }
 
 impl Default for Anims {
     fn default() -> Self {
-        Anims { map: HashMap::new(), frame: 0, now: now(), active: Cell::new(false), wake: Cell::new(f64::INFINITY), why: Cell::new(None), instant: false }
+        Anims { map: HashMap::new(), frame: 0, now: now(), active: Cell::new(false), wake: Cell::new(f64::INFINITY), why: Cell::new(None), instant: false, texts: HashMap::new(), last_flow: 34.0 }
     }
 }
 
@@ -189,6 +193,9 @@ impl Anims {
         if self.frame.is_multiple_of(600) {
             let f = self.frame;
             self.map.retain(|_, e| f - e.used < 600);
+            if self.texts.len() > 800 {
+                self.texts.clear();
+            }
         }
     }
 
@@ -261,6 +268,19 @@ impl Anims {
         let v = tw.at(now);
         if tw.running(now) {
             self.keep();
+        }
+        v
+    }
+
+    /// A slow glide between two engine ticks (bars, numbers): it asks for a calm 30 frames a second, so a running
+    /// download costs next to nothing.
+    pub fn glide(&mut self, k: u64, target: f32) -> f32 {
+        let was = (self.active.get(), self.why.get());
+        let v = self.tween(k, target, GLIDE, Ease::Linear);
+        if self.active.get() && !was.0 {
+            self.active.set(false);
+            self.why.set(was.1);
+            self.wake_at(self.now + 1.0 / 31.0);
         }
         v
     }
@@ -356,6 +376,29 @@ impl Anims {
     /// Jump a value to `v` (no motion), e.g. when a list is rebuilt.
     pub fn snap(&mut self, k: u64, v: f32) {
         self.map.insert(k, Entry { kind: Kind::Tw(Tween { from: v, to: v, t0: self.now, dur: 0.0, ease: Ease::Out }), used: self.frame });
+    }
+
+    /// A text that cross-fades when it changes: (the old one while it leaves, 0..1 of the way).
+    #[track_caller]
+    pub fn text(&mut self, k: u64, s: &str) -> (Option<String>, f32) {
+        let now = self.now;
+        let e = self.texts.entry(k).or_insert_with(|| (String::new(), s.to_string(), f64::MIN));
+        if e.1 != s {
+            e.0 = std::mem::replace(&mut e.1, s.to_string());
+            e.2 = now;
+        }
+        let t = ((now - e.2) as f32 / 0.2).clamp(0.0, 1.0);
+        if t >= 1.0 || self.instant {
+            return (None, 1.0);
+        }
+        let old = e.0.clone();
+        self.keep();
+        (Some(old), ease(Ease::Out, t))
+    }
+
+    /// Seconds since the text under `k` changed last.
+    pub fn text_age(&self, k: u64) -> f64 {
+        self.texts.get(&k).map(|e| self.now - e.2).unwrap_or(f64::MAX)
     }
 
     pub fn forget(&mut self, k: u64) {

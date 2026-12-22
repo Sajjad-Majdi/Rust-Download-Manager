@@ -2,7 +2,7 @@
 //! line, the order of the Queue and the groups of the Finished page, search matches, links in pasted text and the
 //! segment map. Pure functions: every rule here has a unit test.
 
-use rdm_core::{DownloadId, DownloadInfo, ErrorKind, Lane, Schedule, SourceKind, Status};
+use rdm_core::{DownloadId, DownloadInfo, ErrorKind, Lane, Schedule, Status};
 
 use crate::fmt::{self, Lang};
 use crate::i18n::{T, tr};
@@ -156,67 +156,6 @@ pub fn schedule_text(s: &Schedule, lang: Lang) -> String {
     }
 }
 
-/// The second line of a row.
-pub fn status_line(i: &DownloadInfo, s: RowState, lang: Lang, line_pos: Option<usize>, sched: &Schedule, later_open: bool) -> String {
-    let t = tr(lang);
-    let sep = fmt::sep(lang);
-    let by = match (i.source.kind, i.source.by.as_deref()) {
-        (SourceKind::Agent, Some(name)) => format!("{sep}{} {name}", t.by),
-        _ => String::new(),
-    };
-    let done_of = |i: &DownloadInfo| match i.total {
-        Some(total) if total > 0 => fmt::size_of(i.downloaded, total, lang),
-        _ => fmt::size(i.downloaded, lang),
-    };
-    let body = match s {
-        RowState::Running => {
-            let mut parts = vec![done_of(i), fmt::speed(i.speed, lang)];
-            if let Some(e) = i.eta.filter(|_| i.total.is_some()) {
-                parts.push(fmt::eta(e, lang));
-            }
-            parts.join(sep)
-        }
-        RowState::Connecting => t.connecting.to_string(),
-        RowState::Retrying => match i.retry {
-            Some(r) => retry_text(r, lang),
-            None => t.connecting.to_string(),
-        },
-        RowState::Verifying => t.checking.to_string(),
-        RowState::Waiting => match line_pos {
-            Some(n) if lang.fa() => format!("{}{sep}نفر {} {}", t.waiting, fmt::ordinal(n, lang), t.in_line),
-            Some(n) => format!("{} · {} {}", t.waiting, fmt::ordinal(n, lang), t.in_line),
-            None => t.waiting.to_string(),
-        },
-        RowState::Paused => match i.progress() {
-            Some(p) if i.downloaded > 0 => format!("{} {}{sep}{}", t.paused_at, fmt::percent(p, lang), done_of(i)),
-            _ => t.paused.to_string(),
-        },
-        RowState::Failed => fail_reason(i.error_kind, t).to_string(),
-        RowState::Later => {
-            if later_open {
-                t.waiting.to_string()
-            } else if sched.enabled {
-                format!("{} {}", t.starts_at, fmt::clock(sched.start_minute as i64, lang))
-            } else {
-                t.starts_with_list.to_string()
-            }
-        }
-        RowState::Done => {
-            let mut parts = vec![];
-            if let Some(total) = i.total {
-                parts.push(fmt::size(total, lang));
-            }
-            parts.push(tr(lang).kinds[crate::i18n::kind_index(&i.category)].to_string());
-            if let Some(at) = i.completed_at {
-                parts.push(fmt::time_of(at, lang));
-            }
-            parts.join(sep)
-        }
-        RowState::Missing => t.file_missing.to_string(),
-    };
-    format!("{body}{by}")
-}
-
 pub fn retry_text(r: rdm_core::RetryInfo, lang: Lang) -> String {
     let n = |v: u64| fmt::int(v as i64, lang);
     match (lang.fa(), r.of, r.in_secs) {
@@ -262,9 +201,24 @@ pub fn queue_order(infos: &[DownloadInfo]) -> (Vec<DownloadId>, Vec<DownloadId>)
 pub enum Sort {
     #[default]
     Newest,
-    Oldest,
-    Name,
+    Type,
     Size,
+    Name,
+}
+
+impl Sort {
+    pub const ALL: [Sort; 4] = [Sort::Newest, Sort::Type, Sort::Size, Sort::Name];
+    pub fn key(self) -> &'static str {
+        match self {
+            Sort::Newest => "newest",
+            Sort::Type => "type",
+            Sort::Size => "size",
+            Sort::Name => "name",
+        }
+    }
+    pub fn from_key(s: &str) -> Sort {
+        Sort::ALL.into_iter().find(|x| x.key() == s).unwrap_or_default()
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -273,6 +227,8 @@ pub enum Group {
     Yesterday,
     Week,
     Earlier,
+    /// A file type (place in `T::kinds`).
+    Kind(usize),
 }
 
 pub fn group_label(g: Group, t: &T) -> &'static str {
@@ -281,6 +237,7 @@ pub fn group_label(g: Group, t: &T) -> &'static str {
         Group::Yesterday => t.yesterday,
         Group::Week => t.this_week,
         Group::Earlier => t.earlier,
+        Group::Kind(k) => t.kinds[k.min(6)],
     }
 }
 
@@ -299,12 +256,16 @@ pub fn finished_order(infos: &[DownloadInfo], sort: Sort, now: i64) -> Vec<(Opti
     let at = |i: &DownloadInfo| i.completed_at.unwrap_or(i.added_at);
     match sort {
         Sort::Newest => v.sort_by_key(|i| (std::cmp::Reverse(at(i)), std::cmp::Reverse(i.id))),
-        Sort::Oldest => v.sort_by_key(|i| (at(i), i.id)),
+        Sort::Type => v.sort_by_key(|i| (crate::i18n::kind_index(&i.category), std::cmp::Reverse(at(i)), std::cmp::Reverse(i.id))),
         Sort::Name => v.sort_by_key(|i| (display_name(i).to_lowercase(), i.id)),
         Sort::Size => v.sort_by_key(|i| (std::cmp::Reverse(i.total.unwrap_or(i.downloaded)), i.id)),
     }
-    let dated = matches!(sort, Sort::Newest | Sort::Oldest);
-    v.into_iter().map(|i| (dated.then(|| group_of(at(i), now)), i.id)).collect()
+    let group = |i: &DownloadInfo| match sort {
+        Sort::Newest => Some(group_of(at(i), now)),
+        Sort::Type => Some(Group::Kind(crate::i18n::kind_index(&i.category))),
+        _ => None,
+    };
+    v.into_iter().map(|i| (group(i), i.id)).collect()
 }
 
 /// Where `query` occurs in `name` (case-insensitive), as UTF-16 ranges; None when neither the name nor the link
@@ -381,113 +342,123 @@ fn bare_host_path(w: &str) -> bool {
     tld.len() >= 2 && tld.chars().all(|c| c.is_ascii_alphabetic()) && host.chars().all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '-')
 }
 
-/// True when the omnibox text is links (add), false when it is words (search).
-pub fn is_links(text: &str) -> bool {
-    !parse_links(text).is_empty()
+/// The category key of a file extension (the engine's own list), "other" when none holds it.
+pub fn cat_of_ext(ext: &str) -> &'static str {
+    static CATS: std::sync::OnceLock<Vec<rdm_core::Category>> = std::sync::OnceLock::new();
+    let cats = CATS.get_or_init(rdm_core::default_categories);
+    let e = ext.to_ascii_lowercase();
+    cats.iter().find(|c| c.extensions.iter().any(|x| *x == e)).map(|c| c.key.as_str()).unwrap_or("other")
 }
 
-/// The segment map in `n` cells: how full each cell is (0..1) and whether a connection works in it now.
-pub fn cells(i: &DownloadInfo, n: usize) -> Vec<(f32, bool)> {
-    let n = n.max(1);
-    let Some(total) = i.total.filter(|t| *t > 0) else {
-        let p = 0.0;
-        return vec![(p, false); n];
-    };
-    if row_state(i) == RowState::Done || i.status == Status::Completed {
-        return vec![(1.0, false); n];
+/// One part of the file from `x0` to `x1` (0..1 of its length), filled to `level` (0..1).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Part {
+    /// Stays the same while the part lives (its first byte), so the picture can move from one layout to the next.
+    pub key: u64,
+    pub x0: f32,
+    pub x1: f32,
+    pub level: f32,
+    /// A connection fills it now.
+    pub active: bool,
+}
+
+/// A bar with more parts than this shows them joined.
+pub const MAX_PARTS: usize = 24;
+
+/// The parts of the file from left to right. The filled area (sum of width x level) is the progress.
+pub fn parts(i: &DownloadInfo) -> Vec<Part> {
+    let whole = |level: f32, active: bool| vec![Part { key: 0, x0: 0.0, x1: 1.0, level, active }];
+    if i.status == Status::Completed || i.status == Status::Verifying {
+        return whole(1.0, false);
     }
-    let cell = total as f64 / n as f64;
-    let mut missing = vec![0.0f64; n];
-    let mut active = vec![false; n];
-    // Before the engine knows the pieces, the file is one piece from the start.
-    let segs: Vec<(u64, u64, bool)> = if i.segments.is_empty() {
-        if i.downloaded >= total { vec![] } else { vec![(i.downloaded, total, i.status == Status::Running)] }
-    } else {
-        i.segments.iter().map(|s| (s.pos.min(s.end), s.end.min(total), s.active)).collect()
+    let Some(total) = i.total.filter(|t| *t > 0) else { return whole(0.0, i.status == Status::Running) };
+    let t = total as f64;
+    if i.segments.is_empty() {
+        return whole((i.downloaded as f64 / t).clamp(0.0, 1.0) as f32, i.status == Status::Running && i.connections > 0);
+    }
+    let mut segs: Vec<_> = i.segments.iter().filter(|s| s.end > s.start).copied().collect();
+    segs.sort_by_key(|s| s.start);
+    let mut v: Vec<Part> = vec![];
+    let mut at = 0u64;
+    let done = |v: &mut Vec<Part>, a: u64, b: u64| {
+        if b > a {
+            v.push(Part { key: a, x0: (a as f64 / t) as f32, x1: (b as f64 / t) as f32, level: 1.0, active: false });
+        }
     };
-    for (pos, end, act) in segs {
-        if end <= pos {
+    for s in segs {
+        let (a, b) = (s.start.max(at), s.end.min(total));
+        if b <= a {
             continue;
         }
-        let (a, b) = (pos as f64, end as f64);
-        let first = ((a / cell) as usize).min(n - 1);
-        let last = (((b - 1.0) / cell) as usize).min(n - 1);
-        for (c, m) in missing.iter_mut().enumerate().take(last + 1).skip(first) {
-            let (ca, cb) = (c as f64 * cell, (c + 1) as f64 * cell);
-            *m += (b.min(cb) - a.max(ca)).max(0.0);
-        }
-        if act {
-            active[first] = true;
-        }
+        done(&mut v, at, a);
+        let level = ((s.pos.clamp(a, b) - a) as f64 / (b - a) as f64) as f32;
+        v.push(Part { key: a, x0: (a as f64 / t) as f32, x1: (b as f64 / t) as f32, level, active: s.active });
+        at = b;
     }
-    (0..n).map(|c| ((1.0 - missing[c] / cell).clamp(0.0, 1.0) as f32, active[c])).collect()
+    done(&mut v, at, total);
+    // too many parts to tell apart: join neighbours, narrowest pair first; the area stays the same
+    while v.len() > MAX_PARTS {
+        let w = |c: &Part| c.x1 - c.x0;
+        let k = (0..v.len() - 1).min_by(|a, b| (w(&v[*a]) + w(&v[*a + 1])).total_cmp(&(w(&v[*b]) + w(&v[*b + 1])))).unwrap_or(0);
+        let (a, b) = (v[k], v.remove(k + 1));
+        let width = b.x1 - a.x0;
+        v[k] = Part { key: a.key, x0: a.x0, x1: b.x1, level: (a.level * w(&a) + b.level * w(&b)) / width.max(1e-6), active: a.active || b.active };
+    }
+    v
 }
 
-/// For the thin row bar: the parts already downloaded (as 0..1 spans) and the heads of working connections.
-pub fn bar_parts(i: &DownloadInfo) -> (Vec<(f32, f32)>, Vec<f32>) {
-    let Some(total) = i.total.filter(|t| *t > 0) else { return (vec![], vec![]) };
-    let t = total as f64;
-    if i.status == Status::Completed || i.segments.is_empty() {
-        let p = (i.downloaded as f64 / t).clamp(0.0, 1.0) as f32;
-        let heads = if i.status == Status::Running && p < 1.0 { vec![p] } else { vec![] };
-        return (vec![(0.0, p)], heads);
-    }
-    // missing ranges -> done spans are the gaps between them
-    let mut missing: Vec<(f64, f64)> = i.segments.iter().filter(|s| s.end > s.pos).map(|s| (s.pos.min(s.end) as f64 / t, s.end.min(total) as f64 / t)).collect();
-    missing.sort_by(|a, b| a.0.total_cmp(&b.0));
-    let mut done = vec![];
-    let mut at = 0.0;
-    for (a, b) in &missing {
-        if *a > at + 1e-6 {
-            done.push((at as f32, *a as f32));
-        }
-        at = at.max(*b);
-    }
-    if at < 1.0 - 1e-6 {
-        done.push((at as f32, 1.0));
-    }
-    let heads = i.segments.iter().filter(|s| s.active && s.pos < s.end).map(|s| (s.pos as f64 / t) as f32).collect();
-    (done, heads)
-}
-
-/// Header summary of the Queue: "2 downloading · 14.2 MB/s · 1 failed".
-pub fn queue_summary(infos: &[DownloadInfo], lang: Lang) -> String {
+/// The state of a row in one line.
+pub fn still_text(i: &DownloadInfo, s: RowState, lang: Lang, line_pos: Option<usize>, sched: &Schedule, later_open: bool) -> String {
     let t = tr(lang);
-    let mut running = 0;
-    let mut failed = 0;
-    let mut waiting = 0;
-    let mut paused = 0;
-    let mut speed = 0.0;
-    for i in infos {
-        match row_state(i) {
-            RowState::Running | RowState::Connecting | RowState::Retrying | RowState::Verifying => {
-                running += 1;
-                speed += i.speed;
-            }
-            RowState::Failed => failed += 1,
-            RowState::Waiting | RowState::Later => waiting += 1,
-            RowState::Paused => paused += 1,
-            _ => {}
+    let sep = fmt::sep(lang);
+    let size = i.total.map(|x| fmt::size(x, lang));
+    let with = |a: String, b: Option<String>| match b {
+        Some(b) => format!("{a}{sep}{b}"),
+        None => a,
+    };
+    match s {
+        RowState::Waiting => {
+            let a = match line_pos {
+                Some(1) => t.next_in_line.to_string(),
+                Some(n) if lang.fa() => format!("نفر {} صف", fmt::ordinal(n, lang)),
+                Some(n) => format!("{} {}", fmt::ordinal(n, lang), t.in_line),
+                None => t.waiting.to_string(),
+            };
+            with(a, size)
         }
-    }
-    let n = |v: usize| fmt::int(v as i64, lang);
-    let mut parts = vec![];
-    if running > 0 {
-        parts.push(format!("{} {}", n(running), t.downloading_n));
-        if speed > 0.0 {
-            parts.push(fmt::speed(speed, lang));
+        RowState::Paused => match i.progress() {
+            Some(p) if i.downloaded > 0 => with(format!("{} {}", t.paused_at, fmt::percent(p, lang)), size),
+            _ => with(t.paused.to_string(), size),
+        },
+        RowState::Failed => fail_reason(i.error_kind, t).to_string(),
+        RowState::Later => {
+            let a = if later_open {
+                t.waiting.to_string()
+            } else if sched.enabled {
+                format!("{} {}", t.starts_at, fmt::clock(sched.start_minute as i64, lang))
+            } else {
+                t.planned.to_string()
+            };
+            with(a, size)
         }
+        RowState::Done => {
+            let at = i.completed_at.map(|at| fmt::time_of(at, lang));
+            with(size.unwrap_or_else(|| fmt::size(i.downloaded, lang)), at)
+        }
+        RowState::Missing => t.file_missing.to_string(),
+        RowState::Connecting => t.connecting.to_string(),
+        RowState::Verifying => t.checking.to_string(),
+        RowState::Retrying => i.retry.map(|r| retry_text(r, lang)).unwrap_or_else(|| t.connecting.to_string()),
+        RowState::Running => fmt::speed(i.speed, lang),
     }
-    if waiting > 0 {
-        parts.push(format!("{} {}", n(waiting), t.waiting_n));
-    }
-    if paused > 0 {
-        parts.push(format!("{} {}", n(paused), t.paused_n));
-    }
-    if failed > 0 {
-        parts.push(format!("{} {}", n(failed), t.failed_n));
-    }
-    parts.join(fmt::sep(lang))
+}
+
+/// The host of a link ("mirrors.example.org").
+pub fn host_of(url: &str) -> String {
+    let s = url.split_once("://").map(|x| x.1).unwrap_or(url);
+    let h = s.split(['/', '?', '#']).next().unwrap_or(s);
+    let h = h.rsplit_once('@').map(|x| x.1).unwrap_or(h);
+    h.strip_prefix("www.").unwrap_or(h).to_string()
 }
 
 /// Totals over running downloads: (count, bytes per second, overall progress 0..1 when known, seconds left).
@@ -567,37 +538,6 @@ mod tests {
     }
 
     #[test]
-    fn status_lines_in_both_languages() {
-        let s = Schedule::default();
-        let mut i = info(1, Status::Running);
-        i.total = Some(5_046_586_573);
-        i.downloaded = 2_254_857_830;
-        i.speed = 12.4 * 1024.0 * 1024.0;
-        i.eta = Some(240);
-        assert_eq!(status_line(&i, RowState::Running, Lang::En, None, &s, false), "2.1 of 4.7 GB · 12.4 MB/s · 4 min left");
-        assert_eq!(status_line(&i, RowState::Running, Lang::Fa, None, &s, false), "۲٫۱ از ۴٫۷ GB\u{200F}، ۱۲٫۴ MB/s\u{200F}، ۴ دقیقه مانده");
-        let w = info(2, Status::Queued);
-        assert_eq!(status_line(&w, RowState::Waiting, Lang::En, Some(2), &s, false), "Waiting · 2nd in line");
-        let mut p = info(3, Status::Paused);
-        p.downloaded = 450;
-        assert_eq!(status_line(&p, RowState::Paused, Lang::En, None, &s, false), "Paused at 45% · 450 of 1000 B".replace("450 of 1000 B", "0.4 of 1 KB"));
-        let mut f = info(4, Status::Failed);
-        f.error_kind = Some(ErrorKind::LinkExpired);
-        assert_eq!(status_line(&f, RowState::Failed, Lang::Fa, None, &s, false), "لینک منقضی شده");
-        let mut r = info(5, Status::Running);
-        r.retry = Some(RetryInfo { attempt: 3, of: 8, in_secs: 8, whole: true });
-        assert_eq!(status_line(&r, RowState::Retrying, Lang::En, None, &s, false), "Try 3 of 8 in 8 s");
-        let mut l = info(6, Status::Queued);
-        l.lane = Lane::Later;
-        let on = Schedule { enabled: true, ..Schedule::default() };
-        assert_eq!(status_line(&l, RowState::Later, Lang::En, None, &on, false), "Starts 02:00");
-        assert_eq!(status_line(&l, RowState::Later, Lang::Fa, None, &on, false), "شروع ۰۲:۰۰");
-        let mut a = info(7, Status::Queued);
-        a.source = Source { kind: SourceKind::Agent, by: Some("Claude".into()) };
-        assert_eq!(status_line(&a, RowState::Waiting, Lang::En, None, &s, false), "Waiting · by Claude");
-    }
-
-    #[test]
     fn schedule_texts() {
         let mut s = Schedule { enabled: true, start_minute: 120, stop_minute: Some(480), days: vec![] };
         assert_eq!(schedule_text(&s, Lang::En), "Every day 02:00–08:00");
@@ -605,7 +545,7 @@ mod tests {
         s.stop_minute = None;
         assert_eq!(schedule_text(&s, Lang::En), "Sat Mon 02:00");
         s.enabled = false;
-        assert_eq!(schedule_text(&s, Lang::Fa), "زمان‌بندی خاموش");
+        assert_eq!(schedule_text(&s, Lang::Fa), "خاموش");
     }
 
     #[test]
@@ -655,44 +595,58 @@ mod tests {
         assert_eq!(parse_links("example.com/file.zip\nhttps://b.org/2.mp4, https://b.org/2.mp4"), vec!["https://example.com/file.zip", "https://b.org/2.mp4"]);
         assert!(parse_links("ubuntu.iso").is_empty());
         assert!(parse_links("ubuntu desktop").is_empty());
-        assert!(is_links("HTTP://A.COM/B"));
-        assert!(!is_links("1.5 GB/s"));
         assert_eq!(name_from_url("https://x.org/a/My%20File.zip?x=1"), "My File.zip");
     }
 
     #[test]
-    fn segment_map_and_bar() {
+    fn parts_cover_the_file_and_their_area_is_the_progress() {
         let mut i = info(1, Status::Running);
         i.total = Some(1000);
         i.segments = vec![
-            SegmentView { start: 0, pos: 250, end: 500, active: true },
-            SegmentView { start: 500, pos: 900, end: 1000, active: false },
+            SegmentView { start: 100, pos: 250, end: 500, active: true },
+            SegmentView { start: 600, pos: 700, end: 1000, active: false },
         ];
-        let c = cells(&i, 4);
-        assert_eq!(c[0], (1.0, false));
-        assert_eq!(c[1], (0.0, true));
-        assert_eq!(c[2], (1.0, false));
-        assert!((c[3].0 - 0.6).abs() < 1e-4);
-        let (done, heads) = bar_parts(&i);
-        assert_eq!(done, vec![(0.0, 0.25), (0.5, 0.9)]);
-        assert_eq!(heads, vec![0.25]);
-        let mut d = info(2, Status::Completed);
-        d.downloaded = 1000;
-        assert!(cells(&d, 3).iter().all(|x| x.0 == 1.0));
+        i.downloaded = 1000 - 250 - 300;
+        let c = parts(&i);
+        assert_eq!(c.len(), 4, "done, working, done, waiting part");
+        assert_eq!((c[0].level, c[0].active), (1.0, false));
+        assert!((c[1].level - 0.375).abs() < 1e-5 && c[1].active);
+        let area: f32 = c.iter().map(|c| (c.x1 - c.x0) * c.level).sum();
+        assert!((area as f64 - i.progress().unwrap()).abs() < 1e-5);
+        // many parts are joined, the area stays
+        i.segments = (0..60).map(|k| SegmentView { start: k * 10, pos: k * 10 + 5, end: k * 10 + 10, active: k % 3 == 0 }).collect();
+        i.downloaded = 1000 - 300;
+        let c = parts(&i);
+        assert!(c.len() <= MAX_PARTS);
+        let area: f32 = c.iter().map(|c| (c.x1 - c.x0) * c.level).sum();
+        assert!((area as f64 - i.progress().unwrap()).abs() < 1e-4);
+        assert!((c[0].x0, c.last().unwrap().x1) == (0.0, 1.0));
+        assert!(c.windows(2).all(|w| (w[0].x1 - w[1].x0).abs() < 1e-5));
         let mut u = info(3, Status::Running);
         u.total = None;
-        assert!(bar_parts(&u).0.is_empty());
+        assert_eq!(parts(&u)[0].level, 0.0);
+        assert_eq!(parts(&info(4, Status::Completed))[0].level, 1.0);
     }
 
     #[test]
-    fn summary_and_totals() {
-        let mut a = info(1, Status::Running);
-        a.speed = 1024.0 * 1024.0;
-        let v = vec![a, info(2, Status::Failed), info(3, Status::Queued)];
-        assert_eq!(queue_summary(&v, Lang::En), "1 downloading · 1 MB/s · 1 waiting · 1 failed");
-        assert_eq!(queue_summary(&v, Lang::Fa).replace('\u{200F}', ""), "۱ در حال دانلود، ۱ MB/s، ۱ در انتظار، ۱ ناموفق");
-        let (n, s, p, _) = totals(&v);
-        assert_eq!((n, s as u64), (1, 1024 * 1024));
-        assert!((p.unwrap() - 0.4).abs() < 1e-9);
+    fn still_texts() {
+        let s = Schedule::default();
+        let mut w = info(2, Status::Queued);
+        w.total = Some(140 * 1024 * 1024);
+        assert_eq!(still_text(&w, RowState::Waiting, Lang::En, Some(1), &s, false), "Next in line · 140 MB");
+        assert_eq!(still_text(&w, RowState::Waiting, Lang::En, Some(3), &s, false), "3rd in line · 140 MB");
+        assert_eq!(still_text(&w, RowState::Waiting, Lang::Fa, Some(3), &s, false).replace('\u{200F}', ""), "نفر سوم صف، ۱۴۰ MB");
+        let mut f = info(4, Status::Failed);
+        f.error_kind = Some(ErrorKind::LinkExpired);
+        assert_eq!(still_text(&f, RowState::Failed, Lang::Fa, None, &s, false), "لینک منقضی شده");
+        let mut r = info(5, Status::Running);
+        r.retry = Some(RetryInfo { attempt: 3, of: 8, in_secs: 8, whole: true });
+        assert_eq!(still_text(&r, RowState::Retrying, Lang::En, None, &s, false), "Try 3 of 8 in 8 s");
+        let on = Schedule { enabled: true, ..Schedule::default() };
+        w.lane = Lane::Later;
+        assert_eq!(still_text(&w, RowState::Later, Lang::En, None, &on, false), "Starts 02:00 · 140 MB");
+        assert_eq!(host_of("https://user:x@www.a.org:8080/x?y=/z"), "a.org:8080");
+        assert_eq!(cat_of_ext("MKV"), "video");
+        assert_eq!(cat_of_ext("xyz"), "other");
     }
 }

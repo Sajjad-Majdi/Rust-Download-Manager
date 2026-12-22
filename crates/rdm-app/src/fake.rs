@@ -10,7 +10,7 @@ use rdm_core::{
     SourceKind, StartMode, Status,
 };
 
-use crate::app::{Backend, Sys};
+use crate::api::{Backend, Sys};
 
 #[derive(Default)]
 pub struct FakeState {
@@ -167,7 +167,7 @@ impl Backend for FakeBackend {
         let name = req.file_name.clone().unwrap_or_else(|| crate::model::name_from_url(&req.url));
         let mut i = info(id.0, &name, "other", None, 0, Status::Queued);
         i.url = req.url.clone();
-        i.category = crate::add_view::cat_of_ext(name.rsplit_once('.').map(|x| x.1).unwrap_or("")).into();
+        i.category = crate::model::cat_of_ext(name.rsplit_once('.').map(|x| x.1).unwrap_or("")).into();
         i.status = if req.start == StartMode::Paused { Status::Paused } else { Status::Queued };
         i.lane = if req.start == StartMode::Later { Lane::Later } else { Lane::Now };
         i.source = req.source.clone();
@@ -359,7 +359,7 @@ pub fn sample() -> Vec<DownloadInfo> {
 }
 
 pub fn probe_of(name: &str, size: u64, resumable: bool) -> FileProbe {
-    let cat = crate::add_view::cat_of_ext(name.rsplit_once('.').map(|x| x.1).unwrap_or(""));
+    let cat = crate::model::cat_of_ext(name.rsplit_once('.').map(|x| x.1).unwrap_or(""));
     FileProbe {
         file_name: name.into(),
         size: Some(size),

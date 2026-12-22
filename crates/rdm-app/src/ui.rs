@@ -1,730 +1,708 @@
-//! The drawing context of one frame and every control of the app (buttons, switches, segmented controls, check
-//! boxes, steppers, dropdown buttons, text fields, menus, tooltips, spinners). Immediate mode: a view draws a control
-//! and registers its hit box; the window finds the hit under the pointer from the last frame. Every control moves:
-//! hover plates fade, presses scale, focus rings grow, knobs and thumbs spring, ticks draw themselves.
+//! The drawing context of one frame and every control of the app. A control draws itself, moves by itself (hover,
+//! press, focus, value) and registers where it can be hit.
 
 use std::collections::HashMap;
 
-use crate::anim::{self, Anims, Ease, Spring, key};
-use crate::field::Field;
-use crate::fmt::Lang;
-use crate::gfx::{Align, C, Canvas, R, has_fa, is_rtl_text};
-use crate::i18n::T;
-use crate::theme::{Theme, ico};
 use rdm_core::DownloadId;
 
-/// Pages of the main window.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Default)]
-pub enum Page {
-    #[default]
-    Queue,
-    Finished,
-}
+use crate::anim::{self, Anims, Ease, FAST, NORMAL, Spring, key};
+use crate::field::Field;
+use crate::fmt::Lang;
+use crate::gfx::{Align, C, Canvas, R};
+use crate::i18n::{T, tr};
+use crate::theme::Theme;
 
-/// Text fields, by what they hold.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum FieldId {
-    Omni,
-    AddName(u64, usize),
-    AddChecksum(u64),
-    AddLimit(u64),
-    NewLink(DownloadId),
-    Checksum(DownloadId),
-    OwnLimit(DownloadId),
-    Rename(DownloadId),
-    CustomLimit,
-    KindFolder(usize),
-    ProxyHost,
-    ProxyUser,
-    ProxyPass,
-    UserAgent,
-    Timeout,
-    MinPart,
-    Retries,
-}
+/// Segoe Fluent Icons.
+pub mod ic {
+    pub const PAUSE: u32 = 0xE769;
+    pub const PLAY: u32 = 0xE768;
+    pub const ADD: u32 = 0xE710;
+    pub const MINUS: u32 = 0xE738;
+    pub const SEARCH: u32 = 0xE721;
+    pub const GEAR: u32 = 0xE713;
+    pub const X: u32 = 0xE711;
+    pub const W_MIN: u32 = 0xE921;
+    pub const W_MAX: u32 = 0xE922;
+    pub const W_RESTORE: u32 = 0xE923;
+    pub const W_CLOSE: u32 = 0xE8BB;
+    pub const FOLDER: u32 = 0xE8B7;
+    pub const FOLDER_OPEN: u32 = 0xE838;
+    pub const TRASH: u32 = 0xE74D;
+    pub const COPY: u32 = 0xE8C8;
+    pub const CUT: u32 = 0xE8C6;
+    pub const PASTE: u32 = 0xE77F;
+    pub const LINK: u32 = 0xE71B;
+    pub const RETRY: u32 = 0xE72C;
+    pub const OPEN: u32 = 0xE8A7;
+    pub const EDIT: u32 = 0xE70F;
+    pub const SPEED: u32 = 0xEC4A;
+    pub const CLOCK: u32 = 0xE823;
+    pub const CHECK: u32 = 0xE73E;
+    pub const DOWN: u32 = 0xE70D;
+    pub const UP: u32 = 0xE70E;
+    pub const INFO: u32 = 0xE946;
+    pub const WARN: u32 = 0xE7BA;
+    pub const EYE: u32 = 0xE7B3;
+    pub const EYE_OFF: u32 = 0xED1A;
+    pub const UNDO: u32 = 0xE7A7;
+    pub const GLOBE: u32 = 0xE774;
+    pub const TOP: u32 = 0xE74A;
+    pub const BOTTOM: u32 = 0xE74B;
+    pub const POWER: u32 = 0xE7E8;
+    pub const ALL: u32 = 0xE8B3;
+    pub const TUNE: u32 = 0xE9E9;
+    pub const SORT: u32 = 0xE8CB;
+    pub const BROOM: u32 = 0xEA99;
+    pub const SHIELD: u32 = 0xEA18;
+    pub const PLUG: u32 = 0xE839;
 
-impl FieldId {
-    pub fn secret(self) -> bool {
-        self == FieldId::ProxyPass
-    }
-    /// Links, paths, hashes and numbers never read right to left.
-    pub fn ltr(self) -> bool {
-        !matches!(self, FieldId::Omni | FieldId::AddName(_, _) | FieldId::Rename(_) | FieldId::KindFolder(_))
-    }
-    pub fn max(self) -> usize {
-        match self {
-            FieldId::Omni => 32 * 1024,
-            FieldId::NewLink(_) => 32 * 1024,
-            FieldId::UserAgent => 512,
-            FieldId::AddChecksum(_) | FieldId::Checksum(_) => 160,
-            FieldId::AddLimit(_) | FieldId::OwnLimit(_) | FieldId::CustomLimit | FieldId::Timeout | FieldId::MinPart | FieldId::Retries => 8,
-            FieldId::ProxyHost => 255,
-            _ => 240,
+    pub fn kind(cat: &str) -> u32 {
+        match cat {
+            "video" => 0xE714,
+            "music" => 0xE8D6,
+            "document" => 0xE8A5,
+            "archive" => 0xE7B8,
+            "program" => 0xECAA,
+            "image" => 0xE8B9,
+            _ => 0xE7C3,
         }
     }
 }
 
-/// Everything clickable.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum Hit {
-    Caption,
-    Tab(Page),
-    Gear,
-    Back,
-    WinMin,
-    WinMax,
-    WinClose,
-    Field(FieldId),
-    FieldClear(FieldId),
-    FieldEye(FieldId),
-    Row(DownloadId),
-    RowMain(DownloadId),
-    RowMore(DownloadId),
-    Detail(DownloadId, u8),
-    PauseAll,
-    ResumeAll,
-    LimitBtn,
-    LaterSchedule,
-    LaterRun,
-    SortBtn,
-    ClearList,
-    MenuItem(u16),
-    Scrim,
-    SelAction(u8),
-    UndoBtn,
-    EmptyAction(u8),
-    Scroll,
-    AddBtn(u8),
-    AddCheck(usize),
-    Set(u16),
-    SetIdx(u16, u16),
-    Tray(u8),
-    TrayRow(DownloadId),
-    Nothing,
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Default)]
+pub enum Page {
+    #[default]
+    Now,
+    Later,
+    Finished,
+    Settings,
 }
 
-impl Hit {
-    /// Takes keyboard focus with Tab.
-    pub fn focusable(self) -> bool {
-        !matches!(self, Hit::Caption | Hit::Scrim | Hit::Scroll | Hit::Nothing | Hit::Row(_) | Hit::FieldClear(_))
+impl Page {
+    pub fn index(self) -> usize {
+        self as usize
     }
 }
 
-/// A text field's own state: the EDIT model plus its error and the eye.
-#[derive(Clone, Debug, Default)]
-pub struct FieldState {
-    pub f: Field,
-    pub err: Option<(String, f64)>,
-    pub shown: bool,
-    pub last_input: f64,
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum FieldId {
+    /// "Paste a link" at the top of Now and Later.
+    Add,
+    Search,
+    CardName(u64),
+    CardLimit(u64),
+    CardSum(u64),
+    DetName,
+    DetLink,
+    DetSum,
+    /// The own value in the limit popover.
+    Limit,
+    ProxyHost,
+    ProxyPort,
+    ProxyUser,
+    ProxyPass,
+    Agent,
 }
 
-/// A pointer press waiting for the field that holds the keys (it needs the text measured): x, shift, kind
-/// (0 press, 1 drag, 2 double-click).
-pub type FieldPtr = (f32, bool, u8);
+/// What can be done with downloads.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum Act {
+    Main,
+    Pause,
+    Resume,
+    StartNow,
+    Retry,
+    NewLink,
+    Open,
+    Folder,
+    Again,
+    Details,
+    Rename,
+    Limit,
+    Checksum,
+    Copy,
+    ToLater,
+    ToNow,
+    First,
+    Last,
+    Remove,
+    RemoveFile,
+}
 
-pub struct Ui<'a, 'b> {
-    pub cv: &'a Canvas<'b>,
-    pub t: Theme,
-    pub a: &'a mut Anims,
-    pub hits: Vec<(R, Hit)>,
+/// Switches and lists of the settings.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum Set {
+    Section(u8),
+    Lang(u8),
+    Theme(u8),
+    Accent(u8),
+    Autostart,
+    KeepTray,
+    NotifyFinished,
+    NotifyFailed,
+    NotifyLater,
+    Folder,
+    SortType,
+    AtOnce(i8),
+    Conns(i8),
+    ResumeStart,
+    AutoRetry,
+    Tries,
+    KeepAwake,
+    AskEach,
+    Browser(u8),
+    CopyAddress,
+    OpenExt,
+    Proxy(u8),
+    ProxyTest,
+    SmartRoute,
+    MinPart,
+    NetTries,
+    Timeout,
+    SaveEvery,
+    Log,
+    Defaults,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum CardHit {
+    Close,
+    Start,
+    Later,
+    Paused,
+    Folder,
+    More,
+    Conns(i8),
+    Link(u16),
+    AllLinks,
+    ShowDup,
+    ToBrowser,
+    Body,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum Hit {
+    Nothing,
+    Caption,
+    WinMin,
+    WinMax,
+    WinClose,
+    Tab(Page),
+    Gear,
+    SearchBtn,
+    Field(FieldId),
+    FieldClear(FieldId),
+    FieldEye(FieldId),
+    /// The link in the clipboard, offered in the field.
+    AddClip,
+    AddGo,
+    LimitBtn,
+    PauseAll,
+    Row(DownloadId),
+    RowMain(DownloadId),
+    RowFolder(DownloadId),
+    /// The bar of several selected rows.
+    Bar(Act),
+    BarClose,
+    Undo,
+    ToastClose,
+    MenuRow(u8),
+    Backdrop,
+    PopBody,
+    Preset(u8),
+    LimitSet,
+    PauseAnyway,
+    KeepGoing,
+    Card(u64, CardHit),
+    /// The opened row.
+    Det(Act),
+    DetBody,
+    DetSaveLink,
+    // the Later page
+    SchedOn,
+    /// A digit pair of the alarm clock: 0 from-hour, 1 from-minute, 2 to-hour, 3 to-minute; the change per click.
+    Clock(u8),
+    ClockStep(u8, i8),
+    SchedDay(u8),
+    SchedEndless,
+    SchedAction,
+    LaterRun,
+    // Finished
+    SortBtn,
+    ClearFinished,
+    ClearSearch,
+    ConnectBrowser,
+    Set(Set),
+    Scrollbar,
+    // tray panel and menu
+    TrayOpen,
+    TrayRow(DownloadId),
+    TrayAct(DownloadId),
+    TrayMenu(u8),
+}
+
+impl Hit {
+    /// Tab stops here.
+    pub fn focusable(self) -> bool {
+        !matches!(
+            self,
+            Hit::Nothing
+                | Hit::Caption
+                | Hit::WinMin
+                | Hit::WinMax
+                | Hit::WinClose
+                | Hit::Backdrop
+                | Hit::PopBody
+                | Hit::DetBody
+                | Hit::Scrollbar
+                | Hit::Card(_, CardHit::Body)
+                | Hit::FieldClear(_)
+                | Hit::FieldEye(_)
+                | Hit::RowMain(_)
+                | Hit::RowFolder(_)
+                | Hit::ClockStep(..)
+                | Hit::ToastClose
+        )
+    }
+}
+
+/// The topmost hit at a point (the last one registered wins).
+pub fn hit_at(hits: &[(R, Hit)], x: f32, y: f32) -> Option<Hit> {
+    hits.iter().rev().find(|(r, _)| r.has(x, y)).map(|x| x.1)
+}
+
+/// The pointer and window state a frame draws with.
+#[derive(Clone, Copy, Debug)]
+pub struct Input {
+    pub size: (f32, f32),
     pub hover: Option<Hit>,
     pub pressed: Option<Hit>,
     pub kb_focus: Option<Hit>,
     pub mouse: (f32, f32),
-    pub lang: Lang,
-    pub tr: &'static T,
-    /// The window has the keyboard (else no caret).
     pub active: bool,
-    pub size: (f32, f32),
-    /// Tooltip to show: text and anchor.
-    pub tip: Option<(String, R)>,
-    pub cursor_ibeam: Vec<R>,
+    /// Since when the pointer rests on `hover`.
+    pub hover_t: f64,
 }
 
-pub enum BtnKind {
-    Primary,
-    Secondary,
-    Ghost,
-    Danger,
+#[derive(Default)]
+pub struct FState {
+    pub f: Field,
+    /// An error text and when it came (the box shakes).
+    pub err: Option<(String, f64)>,
+    pub shown: bool,
 }
 
-impl<'a, 'b> Ui<'a, 'b> {
-    pub fn hit(&mut self, r: R, h: Hit) {
-        if r.w > 0.0 && r.h > 0.0 {
-            self.hits.push((r, h));
-        }
-    }
-
-    /// A colour that cross-fades to `c` whenever it changes (state colours).
-    pub fn color(&mut self, k: u64, c: C) -> C {
-        let d = anim::NORMAL * 1.6;
-        C(
-            self.a.tween(k ^ 0x11, c.0, d, Ease::InOut),
-            self.a.tween(k ^ 0x22, c.1, d, Ease::InOut),
-            self.a.tween(k ^ 0x33, c.2, d, Ease::InOut),
-            self.a.tween(k ^ 0x44, c.3, d, Ease::InOut),
-        )
-    }
-
-    pub fn is_hover(&self, h: Hit) -> bool {
-        self.hover == Some(h)
-    }
-
-    /// Hover amount (0..1, eased).
-    pub fn hov(&mut self, h: Hit) -> f32 {
-        let on = self.hover == Some(h);
-        self.a.fade(key(("hov", h)), on, anim::FAST, anim::NORMAL)
-    }
-
-    /// Press amount (0..1, eased): the pointer is down on it and still over it.
-    pub fn prs(&mut self, h: Hit) -> f32 {
-        let on = self.pressed == Some(h) && self.hover == Some(h);
-        self.a.fade(key(("prs", h)), on, 0.06, anim::NORMAL)
-    }
-
-    /// Keyboard focus ring amount.
-    pub fn foc(&mut self, h: Hit) -> f32 {
-        let on = self.kb_focus == Some(h);
-        self.a.fade(key(("foc", h)), on, anim::NORMAL, anim::FAST)
-    }
-
-    pub fn focus_ring(&mut self, h: Hit, r: R, rad: f32) {
-        let f = self.foc(h);
-        if f > 0.001 {
-            let g = 2.0 + 2.0 * f;
-            self.cv.stroke_round(r.grow(g), rad + g, self.t.accent.fade(f * 0.9), 2.0);
-        }
-    }
-
-    pub fn tooltip(&mut self, h: Hit, text: &str, anchor: R) {
-        if self.hover == Some(h) && self.pressed.is_none() {
-            self.tip = Some((text.to_string(), anchor));
-        }
-    }
-
-    /// A text button; returns its rect after the press scale.
-    pub fn button(&mut self, r: R, h: Hit, label: &str, kind: BtnKind, icon: Option<u32>) {
-        let hv = self.hov(h);
-        let pr = self.prs(h);
-        let t = self.t;
-        let k = 1.0 - 0.04 * pr;
-        let rr = r.scale(k);
-        let rad = (r.h / 2.0).min(10.0);
-        let (fill, text) = match kind {
-            BtnKind::Primary => (t.accent.mix(t.accent_hi, hv * 0.18 - pr * 0.1), t.on_accent),
-            BtnKind::Secondary => (t.surface2.mix(t.text, 0.03 + 0.05 * hv + 0.05 * pr), t.text),
-            BtnKind::Ghost => (t.text.a((0.06 * hv + 0.06 * pr) * if t.dark { 1.2 } else { 1.0 }), t.text),
-            BtnKind::Danger => (t.fail.mix(t.text, hv * 0.08), C(1.0, 1.0, 1.0, 1.0)),
-        };
-        if matches!(kind, BtnKind::Primary | BtnKind::Danger) {
-            self.cv.shadow(rr, rad, 2.0, 6.0, t.shadow * 0.25 * (0.6 + hv * 0.4));
-        }
-        self.cv.fill_round(rr, rad, fill);
-        if matches!(kind, BtnKind::Secondary) {
-            self.cv.stroke_round(rr, rad, t.line2.mix(t.text3, hv * 0.4), 1.0);
-        }
-        let lw = self.cv.measure(label, 13.0, 600);
-        let iw = if icon.is_some() { 20.0 } else { 0.0 };
-        let total = lw + iw;
-        let x0 = rr.cx() - total / 2.0;
-        if let Some(g) = icon {
-            self.cv.glyph(g, R::new(x0, rr.y, 16.0, rr.h), 14.0, text);
-        }
-        self.cv.text(label, R::new(x0 + iw, rr.y, lw + 2.0, rr.h), 13.0, 600, Align::Center, text);
-        self.focus_ring(h, r, rad);
-        self.hit(r, h);
-    }
-
-    /// Width a button needs for its label.
-    pub fn button_w(&self, label: &str, icon: bool) -> f32 {
-        self.cv.measure(label, 13.0, 600) + if icon { 20.0 } else { 0.0 } + 28.0
-    }
-
-    /// A round icon button. `turn` rotates the glyph on hover (degrees).
-    pub fn icon_button(&mut self, r: R, h: Hit, glyph: u32, size: f32, c: C, turn: f32) {
-        let hv = self.hov(h);
-        let pr = self.prs(h);
-        let rr = r.scale(1.0 - 0.06 * pr);
-        let rad = rr.w.min(rr.h) / 2.0;
-        self.cv.fill_round(rr, rad, self.t.text.a(0.07 * hv + 0.07 * pr));
-        if turn != 0.0 {
-            let old = self.cv.push_rotate(turn * hv, rr.cx(), rr.cy());
-            self.cv.glyph(glyph, rr, size, c);
-            self.cv.set_transform(old);
-        } else {
-            self.cv.glyph(glyph, rr, size, c);
-        }
-        self.focus_ring(h, r, rad);
-        self.hit(r, h);
-    }
-
-    /// An on/off switch (36 x 20): the knob slides with a spring, the track colour fades.
-    pub fn switch(&mut self, r: R, h: Hit, on: bool) {
-        let t = self.t;
-        let hv = self.hov(h);
-        let pr = self.prs(h);
-        let p = self.a.spring(key(("sw", h)), if on { 1.0 } else { 0.0 }, Spring::Bouncy);
-        let tr = R::new(r.r() - 38.0, r.cy() - 10.0, 38.0, 20.0);
-        let off_c = if t.dark { t.line2 } else { t.line2.mix(t.bg, 0.2) };
-        self.cv.fill_round(tr, 10.0, off_c.mix(t.accent, p.clamp(0.0, 1.0)));
-        if p < 0.98 {
-            self.cv.stroke_round(tr, 10.0, t.text3.fade((1.0 - p).clamp(0.0, 1.0) * 0.5), 1.0);
-        }
-        let kw = 14.0 + 4.0 * pr;
-        let kx = tr.x + 3.0 + (tr.w - 6.0 - kw) * p;
-        let knob = R::new(kx, tr.cy() - 7.0, kw, 14.0);
-        self.cv.shadow(knob, 7.0, 1.0, 3.0, 0.2 * t.shadow);
-        let kc = if t.dark { C(0.96, 0.97, 0.97, 1.0).mix(t.on_accent, p * 0.0) } else { t.surface2 };
-        self.cv.fill_round(knob.scale(1.0 + 0.06 * hv), 7.0, kc);
-        self.focus_ring(h, tr, 10.0);
-        self.hit(r, h);
-    }
-
-    /// A segmented control; the thumb slides to the chosen one. `h(i)` names each part.
-    pub fn segmented(&mut self, r: R, labels: &[&str], sel: usize, h: impl Fn(usize) -> Hit) {
-        let t = self.t;
-        let n = labels.len().max(1);
-        self.cv.fill_round(r, r.h / 2.0, t.text.a(if t.dark { 0.06 } else { 0.05 }));
-        let w = r.w / n as f32;
-        let x = self.a.spring(key(("seg", h(0))), r.x + w * sel as f32, Spring::Bouncy);
-        let thumb = R::new(x + 3.0, r.y + 3.0, w - 6.0, r.h - 6.0);
-        self.cv.shadow(thumb, thumb.h / 2.0, 1.0, 4.0, t.shadow * 0.3);
-        self.cv.fill_round(thumb, thumb.h / 2.0, t.surface2);
-        for (i, l) in labels.iter().enumerate() {
-            let cell = R::new(r.x + w * i as f32, r.y, w, r.h);
-            let hv = self.hov(h(i));
-            let on = self.a.fade(key(("segon", h(i))), i == sel, anim::NORMAL, anim::NORMAL);
-            let c = t.text2.mix(t.text, (on + hv * 0.5).min(1.0));
-            self.cv.text(l, cell, 12.5, if i == sel { 600 } else { 500 }, Align::Center, c);
-            self.focus_ring(h(i), cell.inset(2.0, 2.0), cell.h / 2.0);
-            self.hit(cell, h(i));
-        }
-    }
-
-    /// A check box with a tick that draws itself.
-    pub fn checkbox(&mut self, r: R, h: Hit, on: bool, label: &str) {
-        let t = self.t;
-        let hv = self.hov(h);
-        let pr = self.prs(h);
-        let p = self.a.tween(key(("chk", h)), if on { 1.0 } else { 0.0 }, anim::NORMAL, Ease::Out);
-        let b = R::new(r.x, r.cy() - 9.0, 18.0, 18.0).scale(1.0 - 0.08 * pr);
-        self.cv.fill_round(b, 5.0, t.field.mix(t.accent, p));
-        self.cv.stroke_round(b, 5.0, t.line2.mix(t.text3, hv * 0.6).fade(1.0 - p), 1.2);
-        if p > 0.01 {
-            let pts = [(b.x + 4.5, b.cy() + 0.2), (b.x + 7.8, b.cy() + 3.4), (b.r() - 4.2, b.y + 5.2)];
-            self.cv.polyline(&pts, p, t.on_accent, 1.8);
-        }
-        if !label.is_empty() {
-            self.cv.text(label, R::new(b.r() + 10.0, r.y, r.w - 28.0, r.h), 13.0, 400, Align::Left, t.text.mix(t.text2, 0.15 - hv * 0.15));
-        }
-        self.focus_ring(h, b, 5.0);
-        self.hit(r, h);
-    }
-
-    /// A number with - and + buttons; the number rolls when it changes.
-    pub fn stepper(&mut self, r: R, minus: Hit, plus: Hit, value: i64) {
-        let t = self.t;
-        self.cv.fill_round(r, r.h / 2.0, t.field);
-        self.cv.stroke_round(r, r.h / 2.0, t.line2, 1.0);
-        let bw = r.h;
-        self.icon_button(R::new(r.x, r.y, bw, r.h), minus, ico::MINUS, 11.0, t.text2, 0.0);
-        self.icon_button(R::new(r.r() - bw, r.y, bw, r.h), plus, ico::ADD, 11.0, t.text2, 0.0);
-        let mid = R::new(r.x + bw, r.y, r.w - 2.0 * bw, r.h);
-        let v = self.a.tween(key(("step", minus)), value as f32, anim::NORMAL, Ease::Out);
-        let base = v.floor();
-        let frac = v - base;
-        self.cv.clip(mid);
-        let d = mid.h * 0.8;
-        let num = |x: f32| crate::fmt::int(x as i64, self.lang);
-        if frac < 0.001 {
-            self.cv.text_num(&num(base), mid, 13.0, 600, Align::Center, t.text);
-        } else {
-            self.cv.text_num(&num(base), mid.shift(0.0, -d * frac), 13.0, 600, Align::Center, t.text.fade(1.0 - frac));
-            self.cv.text_num(&num(base + 1.0), mid.shift(0.0, d * (1.0 - frac)), 13.0, 600, Align::Center, t.text.fade(frac));
-        }
-        self.cv.unclip();
-    }
-
-    /// A button that opens a dropdown: label and a chevron that turns while open.
-    pub fn dropdown(&mut self, r: R, h: Hit, label: &str, open: bool, icon: Option<(u32, C)>) {
-        let t = self.t;
-        let hv = self.hov(h);
-        let pr = self.prs(h);
-        let rr = r.scale(1.0 - 0.03 * pr);
-        let rad = 8.0f32.min(rr.h / 2.0);
-        self.cv.fill_round(rr, rad, t.field.mix(t.text, 0.02 * hv));
-        self.cv.stroke_round(rr, rad, t.line2.mix(t.accent, if open { 0.8 } else { hv * 0.3 }), 1.0);
-        let mut x = rr.x + 12.0;
-        if let Some((g, c)) = icon {
-            self.cv.glyph(g, R::new(x - 2.0, rr.y, 18.0, rr.h), 13.0, c);
-            x += 20.0;
-        }
-        self.cv.text(label, R::new(x, rr.y, rr.r() - x - 30.0, rr.h), 13.0, 500, Align::Left, t.text);
-        let turn = self.a.spring(key(("ddv", h)), if open { 180.0 } else { 0.0 }, Spring::Snappy);
-        let c = R::new(rr.r() - 28.0, rr.y, 20.0, rr.h);
-        let old = self.cv.push_rotate(turn, c.cx(), c.cy());
-        self.cv.glyph(ico::DOWN, c, 10.0, t.text2);
-        self.cv.set_transform(old);
-        self.focus_ring(h, r, rad);
-        self.hit(r, h);
-    }
-
-    /// A spinner (turning arc).
-    pub fn spinner(&mut self, cx: f32, cy: f32, rad: f32, c: C) {
-        let p = self.a.phase(0.9);
-        let len = 0.25 + 0.15 * (p * std::f32::consts::TAU).sin().abs();
-        self.cv.arc(cx, cy, rad, p, len, c, 2.0);
-    }
-
-    /// A text field (border, focus ring, hover, caret, selection, placeholder, clear, eye, error, disabled).
-    /// `ptr` is the pending pointer press for the field that holds the keys.
-    pub fn field(&mut self, id: FieldId, r: R, st: &mut FieldState, focused: bool, ptr: Option<FieldPtr>, o: FieldOpts) {
-        let t = self.t;
-        let h = Hit::Field(id);
-        let hv = if o.disabled { 0.0 } else { self.hov(h) };
-        let foc = self.a.fade(key(("ffoc", id)), focused, anim::NORMAL, anim::NORMAL);
-        let dis = self.a.fade(key(("fdis", id)), o.disabled, anim::NORMAL, anim::NORMAL);
-        let err_t = st.err.as_ref().map(|e| e.1);
-        let err = self.a.fade(key(("ferr", id)), err_t.is_some(), anim::NORMAL, anim::NORMAL);
-        let sx = err_t.map(|t0| anim::shake((self.a.now - t0) as f32)).unwrap_or(0.0);
-        if err_t.is_some_and(|t0| self.a.now - t0 < 0.4) {
-            self.a.keep();
-        }
-        let r = r.shift(sx, 0.0);
-        let rad = if o.pill { r.h / 2.0 } else { 8.0 };
-        if !o.bare {
-            if foc > 0.001 {
-                let ring = t.fail.mix(t.accent, 1.0 - err).fade(foc * 0.28);
-                self.cv.stroke_round(r.grow(3.0 * foc), rad + 3.0 * foc, ring, 3.0);
-            }
-            let bg = t.field.mix(t.text, 0.015 * hv + 0.0 * foc);
-            self.cv.fill_round(r, rad, bg.fade(1.0 - 0.4 * dis));
-            let border = t.line2.mix(t.text3, hv * 0.5).mix(t.accent, foc).mix(t.fail, err);
-            self.cv.stroke_round(r, rad, border.fade(1.0 - 0.5 * dis), 1.0 + 0.3 * foc);
-        }
-        let mut view = R::new(r.x + o.pad_l, r.y, r.w - o.pad_l - o.pad_r, r.h);
-        if let Some(g) = o.icon {
-            self.cv.glyph(g, R::new(r.x + 10.0, r.y, 20.0, r.h), 14.0, t.text2.mix(t.accent, foc * 0.8).fade(1.0 - 0.5 * dis));
-        }
-        // the clear and eye buttons take room on the right
-        let empty = st.f.text.is_empty();
-        let clear_on = o.clear && !empty && !o.disabled && (focused || hv > 0.0 || o.clear_always);
-        let cl = self.a.fade(key(("fclr", id)), clear_on, anim::NORMAL, anim::FAST);
-        let mut right = view.r();
-        if o.eye {
-            let er = R::new(right - 26.0, r.cy() - 13.0, 26.0, 26.0);
-            let g = if st.shown { ico::EYE_OFF } else { ico::EYE };
-            self.icon_button(er, Hit::FieldEye(id), g, 13.0, t.text2, 0.0);
-            right -= 30.0;
-        }
-        if cl > 0.001 {
-            let cr = R::new(right - 24.0, r.cy() - 12.0, 24.0, 24.0);
-            let old = self.cv.push_scale(0.6 + 0.4 * cl, cr.cx(), cr.cy());
-            self.cv.push_opacity(cl);
-            self.icon_button(cr, Hit::FieldClear(id), ico::CLOSE, 10.0, t.text2, 0.0);
-            self.cv.pop_layer();
-            self.cv.set_transform(old);
-            right -= 26.0 * cl;
-        }
-        view.w = (right - view.x).max(10.0);
-        let size = o.size;
-        let secret = id.secret() && !st.shown;
-        let shown = if secret { st.f.masked() } else { st.f.text.clone() };
-        let rtl = !id.ltr() && !secret && is_rtl_text(&shown);
-        // placeholder: slides a little and fades as text comes in
-        // (it leaves fast, so typed text never reads over it; it comes back softly)
-        let ph = self.a.fade(key(("fph", id)), empty, anim::FAST, 0.05);
-        if ph > 0.001 && !o.placeholder.is_empty() {
-            let dx = (1.0 - ph) * 10.0 + foc * 2.0;
-            let pc = t.text3.fade(ph * ph * (1.0 - 0.5 * dis));
-            let pr = view.shift(if has_fa(o.placeholder) && is_rtl_text(o.placeholder) { -dx } else { dx }, 0.0);
-            self.cv.text(o.placeholder, pr, size, 400, Align::Left, pc);
-        }
-        // a press waiting for this field lands on the character under it
-        let start_x = |tw: f32, scroll: f32| if tw <= view.w { if rtl { view.r() - tw } else { view.x } } else { view.x - scroll };
-        if let Some((px, shift, kind)) = ptr.filter(|_| focused) {
-            let (tw, _) = self.cv.field_caret(&shown, size, 0, false);
-            let (i, lead) = self.cv.field_index(&shown, size, px - start_x(tw, st.f.scroll));
-            match kind {
-                0 => st.f.click(i, shift, lead),
-                1 => st.f.drag(i, lead),
-                _ => {
-                    st.f.click(i, false, lead);
-                    st.f.double_click(false);
-                }
-            }
-            st.last_input = self.a.now;
-        }
-        let (tw, cx) = self.cv.field_caret(&shown, size, st.f.caret, st.f.lead);
-        if focused {
-            st.f.scroll = if tw <= view.w { 0.0 } else { st.f.scroll_for(cx, tw, view.w) };
-        }
-        let x0 = start_x(tw, st.f.scroll);
-        let sel = if focused { st.f.sel_range() } else { (0, 0) };
-        let sel_a = self.a.fade(key(("fsel", id)), sel.1 > sel.0, anim::FAST, anim::FAST);
-        let sel_c = t.accent.fade(if t.dark { 0.42 } else { 0.28 } * sel_a.max(if sel.1 > sel.0 { 0.3 } else { 0.0 }));
-        let tc = o.color.unwrap_or(t.text).fade(1.0 - 0.45 * dis);
-        if !focused && !shown.is_empty() && !o.keep_scroll {
-            // resting: the start of the text, trimmed
-            let al = if rtl { Align::Right } else { Align::Left };
-            if id.ltr() || secret {
-                self.cv.text_ltr(&shown, view, size, 400, al, tc);
-            } else {
-                self.cv.text(&shown, view, size, 400, al, tc);
-            }
-        } else {
-            self.cv.field_text(&shown, x0, view, size, tc, sel, sel_c);
-        }
-        if focused && self.active {
-            // smooth blink, solid after 5 s without input (as Windows does)
-            let since = (self.a.now - st.last_input) as f32;
-            let alpha = if since > 5.0 || anim::reduced() {
-                1.0
-            } else {
-                let p = (since / 1.06).fract();
-                let edge = 0.1;
-                let v = if p < 0.5 - edge {
-                    1.0
-                } else if p < 0.5 {
-                    (0.5 - p) / edge
-                } else if p < 1.0 - edge {
-                    0.0
-                } else {
-                    (p - (1.0 - edge)) / edge
-                };
-                if (0.5 - edge..0.5).contains(&p) || p >= 1.0 - edge {
-                    self.a.keep();
-                } else {
-                    let base = st.last_input + ((since / 1.06).floor() as f64) * 1.06;
-                    self.a.wake_at(if p < 0.5 { base + 1.06 * (0.5 - edge as f64) } else { base + 1.06 * (1.0 - edge as f64) });
-                }
-                if since <= 5.0 {
-                    self.a.wake_at(st.last_input + 5.01);
-                }
-                v
-            };
-            let x = (x0 + cx).clamp(view.x - 1.0, view.r() + 1.0);
-            let ch = (size * 1.35).round();
-            self.cv.fill(R::new(self.cv.px(x), view.cy() - ch / 2.0, 1.5, ch), t.accent.fade(alpha * foc.max(0.3)));
-        }
-        if let Some((msg, _)) = &st.err {
-            let mr = R::new(r.x + 4.0, r.b() + 2.0, r.w - 8.0, 18.0);
-            self.cv.text(msg, mr.shift(0.0, (1.0 - err) * -4.0), 11.5, 500, Align::Left, t.fail.fade(err));
-        }
-        if !o.disabled {
-            self.cursor_ibeam.push(view);
-            self.hit(r, h);
-        }
-    }
-
-    /// A menu (or the inside of a dropdown) at `r`, opened at `t0`; returns nothing: rows register
-    /// `Hit::MenuItem(i)`. The hover plate glides between rows.
-    pub fn menu(&mut self, r: R, t0: f64, rows: &[MenuRow], kind_key: u64) {
-        let t = self.t;
-        let open = ((self.a.now - t0) as f32 / 0.17).clamp(0.0, 1.0);
-        if open < 1.0 && !self.a.instant {
-            self.a.keep();
-        }
-        let e = if self.a.instant { 1.0 } else { anim::ease(Ease::Out, open) };
-        let old = self.cv.push_scale(0.96 + 0.04 * e, r.cx(), r.y);
-        let old2 = self.cv.push_shift(0.0, (1.0 - e) * -6.0);
-        self.cv.push_opacity(e);
-        self.cv.shadow(r, 12.0, 6.0, 18.0, t.shadow * 0.7);
-        self.cv.fill_round(r, 12.0, t.surface2);
-        self.cv.stroke_round(r, 12.0, t.line, 1.0);
-        let mut y = r.y + 6.0;
-        let hov_i = rows.iter().position(|m| self.hover == Some(Hit::MenuItem(m.id)));
-        if let Some(i) = hov_i {
-            let ry = r.y + 6.0 + rows[..i].iter().map(|m| m.h()).sum::<f32>();
-            let py = self.a.spring(key(("menuhov", kind_key)), ry, Spring::Snappy);
-            let pa = self.a.fade(key(("menuhova", kind_key)), true, anim::FAST, anim::FAST);
-            self.cv.fill_round(R::new(r.x + 6.0, py, r.w - 12.0, 32.0), 7.0, t.text.a(0.07 * pa));
-        } else {
-            let pa = self.a.fade(key(("menuhova", kind_key)), false, anim::FAST, anim::FAST);
-            if pa > 0.001 {
-                let py = self.a.spring(key(("menuhov", kind_key)), r.y + 6.0, Spring::Snappy);
-                self.cv.fill_round(R::new(r.x + 6.0, py, r.w - 12.0, 32.0), 7.0, t.text.a(0.07 * pa));
-            }
-        }
-        for (i, m) in rows.iter().enumerate() {
-            if m.sep {
-                self.cv.fill(R::new(r.x + 12.0, y + 4.0, r.w - 24.0, self.cv.hair()), t.line);
-                y += 9.0;
-                continue;
-            }
-            let stagger = ((self.a.now - t0) as f32 - i as f32 * 0.015).max(0.0) / 0.14;
-            let sa = if self.a.instant { 1.0 } else { stagger.min(1.0) };
-            let row = R::new(r.x + 6.0, y, r.w - 12.0, 32.0);
-            let c = if m.danger { t.fail } else if m.disabled { t.text3 } else { t.text };
-            let ic = R::new(row.x + 6.0, row.y, 22.0, row.h);
-            if m.check {
-                self.cv.glyph(ico::CHECK, ic, 12.0, t.accent.fade(sa));
-            } else if let Some(g) = m.icon {
-                self.cv.glyph(g, ic, 14.0, c.mix(t.text2, 0.3).fade(sa));
-            }
-            self.cv.text(&m.label, R::new(row.x + 34.0, row.y + (1.0 - sa) * 3.0, row.w - 44.0, row.h), 13.0, if m.check { 600 } else { 400 }, Align::Left, c.fade(sa));
-            if let Some(k) = &m.keys {
-                self.cv.text_ltr(k, R::new(row.r() - 90.0, row.y, 82.0, row.h), 11.5, 400, Align::Right, t.text3.fade(sa));
-            }
-            if !m.disabled {
-                self.hit(row, Hit::MenuItem(m.id));
-            }
-            y += 32.0;
-        }
-        self.cv.pop_layer();
-        self.cv.set_transform(old2);
-        self.cv.set_transform(old);
-    }
-
-    /// The tooltip of this frame (drawn last, over everything).
-    pub fn draw_tip(&mut self) {
-        let Some((text, anchor)) = self.tip.take() else {
-            self.a.fade(key("tipa"), false, anim::FAST, anim::FAST);
-            return;
-        };
-        let k = key(("tip", &text));
-        // shows after a short rest of the pointer
-        if !self.a.has(k) {
-            self.a.snap(k, 0.0);
-        }
-        let started = self.a.tween_from(key(("tipt", &text)), 0.0, 1.0, 0.45, Ease::Linear);
-        if started < 1.0 {
-            return;
-        }
-        let a = self.a.appear(key(("tipa2", &text)), true, anim::NORMAL);
-        let t = self.t;
-        let w = self.cv.measure(&text, 12.0, 400) + 20.0;
-        let mut x = anchor.cx() - w / 2.0;
-        x = x.clamp(6.0, self.size.0 - w - 6.0);
-        let below = anchor.b() + 6.0 + 26.0 < self.size.1;
-        let y = if below { anchor.b() + 6.0 } else { anchor.y - 32.0 } + (1.0 - a) * 4.0;
-        let r = R::new(x, y, w, 26.0);
-        self.cv.push_opacity(a);
-        self.cv.shadow(r, 7.0, 3.0, 8.0, t.shadow * 0.5);
-        self.cv.fill_round(r, 7.0, t.surface2.mix(t.text, if t.dark { 0.06 } else { 0.0 }));
-        self.cv.stroke_round(r, 7.0, t.line, 1.0);
-        self.cv.text(&text, r, 12.0, 400, Align::Center, t.text);
-        self.cv.pop_layer();
-    }
-}
-
-#[derive(Clone, Copy)]
-pub struct FieldOpts<'p> {
-    pub placeholder: &'p str,
-    pub icon: Option<u32>,
-    pub clear: bool,
-    pub clear_always: bool,
-    pub eye: bool,
-    pub disabled: bool,
-    pub pill: bool,
-    pub bare: bool,
-    pub size: f32,
-    pub pad_l: f32,
-    pub pad_r: f32,
-    pub color: Option<C>,
-    pub keep_scroll: bool,
-}
-
-impl Default for FieldOpts<'_> {
-    fn default() -> Self {
-        FieldOpts {
-            placeholder: "",
-            icon: None,
-            clear: true,
-            clear_always: false,
-            eye: false,
-            disabled: false,
-            pill: false,
-            bare: false,
-            size: 13.0,
-            pad_l: 10.0,
-            pad_r: 6.0,
-            color: None,
-            keep_scroll: false,
-        }
-    }
-}
-
-#[derive(Clone, Debug, Default)]
-pub struct MenuRow {
-    pub id: u16,
-    pub label: String,
-    pub icon: Option<u32>,
-    pub keys: Option<String>,
-    pub check: bool,
-    pub danger: bool,
-    pub disabled: bool,
-    pub sep: bool,
-}
-
-impl MenuRow {
-    pub fn new(id: u16, label: &str, icon: Option<u32>) -> MenuRow {
-        MenuRow { id, label: label.into(), icon, ..Default::default() }
-    }
-    pub fn sep() -> MenuRow {
-        MenuRow { sep: true, ..Default::default() }
-    }
-    pub fn keys(mut self, k: &str) -> MenuRow {
-        self.keys = Some(k.into());
-        self
-    }
-    pub fn check(mut self, on: bool) -> MenuRow {
-        self.check = on;
-        self
-    }
-    pub fn danger(mut self) -> MenuRow {
-        self.danger = true;
-        self
-    }
-    pub fn h(&self) -> f32 {
-        if self.sep { 9.0 } else { 32.0 }
-    }
-}
-
-/// Height of a menu with these rows.
-pub fn menu_h(rows: &[MenuRow]) -> f32 {
-    rows.iter().map(MenuRow::h).sum::<f32>() + 12.0
-}
-
-/// The topmost hit at a point.
-pub fn hit_at(hits: &[(R, Hit)], x: f32, y: f32) -> Option<Hit> {
-    hits.iter().rev().find(|(r, _)| r.has(x, y)).map(|(_, h)| *h)
-}
-
-/// The rect of a hit in the last frame.
-pub fn rect_of(hits: &[(R, Hit)], h: Hit) -> Option<R> {
-    hits.iter().rev().find(|(_, x)| *x == h).map(|(r, _)| *r)
-}
-
-/// Text fields by id, created on first use.
 #[derive(Default)]
 pub struct Fields {
-    pub map: HashMap<FieldId, FieldState>,
+    pub map: HashMap<FieldId, FState>,
 }
 
 impl Fields {
-    pub fn get(&mut self, id: FieldId, init: impl FnOnce() -> String) -> &mut FieldState {
-        self.map.entry(id).or_insert_with(|| FieldState { f: Field::new(&init()), ..Default::default() })
-    }
     pub fn text(&self, id: FieldId) -> String {
         self.map.get(&id).map(|s| s.f.text.clone()).unwrap_or_default()
     }
     pub fn set(&mut self, id: FieldId, s: &str) {
-        let st = self.map.entry(id).or_default();
-        st.f.set(s);
-        st.err = None;
+        let e = self.map.entry(id).or_default();
+        e.f.set(s);
+        e.err = None;
     }
-    pub fn error(&mut self, id: FieldId, msg: &str, now: f64) {
-        let st = self.map.entry(id).or_default();
-        st.err = Some((msg.to_string(), now));
+    pub fn fail(&mut self, id: FieldId, s: &str) {
+        self.map.entry(id).or_default().err = Some((s.to_string(), anim::now()));
     }
-    pub fn clear_error(&mut self, id: FieldId) {
-        if let Some(st) = self.map.get_mut(&id) {
-            st.err = None;
+}
+
+/// A pointer event on the focused field: it needs the text layout, so the next frame works it out.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum FPtr {
+    Press { x: f32, shift: bool, double: bool },
+    Drag { x: f32 },
+}
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Btn {
+    Primary,
+    Tonal,
+    Plain,
+    Danger,
+}
+
+pub struct FieldOpts<'s> {
+    pub hint: &'s str,
+    pub secret: bool,
+    pub icon: u32,
+    pub size: f32,
+    pub suffix: &'s str,
+}
+
+impl Default for FieldOpts<'_> {
+    fn default() -> Self {
+        FieldOpts { hint: "", secret: false, icon: 0, size: 14.0, suffix: "" }
+    }
+}
+
+pub struct Ui<'a> {
+    pub cv: &'a Canvas<'static>,
+    pub a: &'a mut Anims,
+    pub th: Theme,
+    pub lang: Lang,
+    pub tr: &'static T,
+    pub inp: Input,
+    pub hits: Vec<(R, Hit)>,
+    pub ibeam: Vec<R>,
+    /// Hits only count inside this box (scrolled lists).
+    pub hit_clip: Option<R>,
+    /// Drawing moved by this much: hits move with it.
+    pub shift: (f32, f32),
+    /// Leaving pages draw but cannot be hit.
+    pub dead: bool,
+    pub tip: Option<(R, String)>,
+}
+
+impl<'a> Ui<'a> {
+    pub fn new(cv: &'a Canvas<'static>, a: &'a mut Anims, th: Theme, lang: Lang, inp: Input) -> Ui<'a> {
+        cv.fa_ui.set(lang.fa());
+        Ui { cv, a, th, lang, tr: tr(lang), inp, hits: vec![], ibeam: vec![], hit_clip: None, shift: (0.0, 0.0), dead: false, tip: None }
+    }
+
+    pub fn hit(&mut self, r: R, h: Hit) {
+        if self.dead {
+            return;
+        }
+        let mut r = r.shift(self.shift.0, self.shift.1);
+        if let Some(c) = self.hit_clip {
+            let (x0, y0, x1, y1) = (r.x.max(c.x), r.y.max(c.y), r.r().min(c.r()), r.b().min(c.b()));
+            if x1 <= x0 || y1 <= y0 {
+                return;
+            }
+            r = R::new(x0, y0, x1 - x0, y1 - y0);
+        }
+        self.hits.push((r, h));
+    }
+
+    /// How much a thing is hovered and pressed right now (0..1 each, moving).
+    pub fn hot(&mut self, h: Hit) -> (f32, f32) {
+        let on = !self.dead && self.inp.hover == Some(h);
+        let down = on && self.inp.pressed == Some(h);
+        let hv = self.a.fade(key(("hv", h)), on, FAST, NORMAL);
+        let pr = self.a.fade(key(("pr", h)), down, 0.06, NORMAL);
+        (hv, pr)
+    }
+
+    pub fn tip(&mut self, h: Hit, r: R, text: &str) {
+        if self.inp.hover == Some(h) && self.inp.pressed.is_none() && !self.dead {
+            self.tip = Some((r.shift(self.shift.0, self.shift.1), text.to_string()));
         }
     }
-    pub fn remove(&mut self, id: FieldId) {
-        self.map.remove(&id);
+
+    /// The keyboard focus ring: grows in around the control.
+    pub fn ring(&mut self, h: Hit, r: R, rad: f32) {
+        let t = self.a.fade(key(("ring", h)), self.inp.kb_focus == Some(h), NORMAL, NORMAL);
+        if t > 0.01 {
+            let g = 2.5 + (1.0 - t) * 4.0;
+            self.cv.stroke_round(r.grow(g), rad + g, self.th.accent.fade(t), 2.0);
+        }
+    }
+
+    // ---- text
+
+    pub fn text(&self, s: &str, r: R, size: f32, weight: u32, align: Align, c: C) {
+        self.cv.text(s, r, size, weight, align, c);
+    }
+
+    /// Text that changes with a cross-fade: the old one leaves upwards, the new one comes from below.
+    pub fn swap(&mut self, k: u64, s: &str, r: R, size: f32, weight: u32, align: Align, c: C) {
+        let (old, t) = self.a.text(k, s);
+        if let Some(o) = old {
+            let d = if anim::reduced() { 0.0 } else { 5.0 };
+            self.cv.text(&o, r.shift(0.0, -d * t), size, weight, align, c.fade((1.0 - t * 1.6).max(0.0)));
+            self.cv.text(s, r.shift(0.0, d * (1.0 - t)), size, weight, align, c.fade(t));
+        } else {
+            self.cv.text(s, r, size, weight, align, c);
+        }
+    }
+
+    /// A file name: its end stays readable (long names are cut in the middle).
+    pub fn name(&self, s: &str, r: R, size: f32, weight: u32, c: C, marks: &[(usize, usize)], mark: C) {
+        if !marks.is_empty() && self.cv.measure(s, size, weight + 100) <= r.w {
+            self.cv.text_marked(s, r, size, weight, c, mark, marks);
+            return;
+        }
+        let s = self.middle(s, r.w, size, weight);
+        self.cv.text_ltr(&s, r, size, weight, Align::Left, c);
+    }
+
+    pub fn middle(&self, s: &str, w: f32, size: f32, weight: u32) -> String {
+        if self.cv.measure(s, size, weight) <= w {
+            return s.to_string();
+        }
+        let ch: Vec<char> = s.chars().collect();
+        let tail: usize = 10.min(ch.len() / 3);
+        let end: String = ch[ch.len() - tail..].iter().collect();
+        let (mut lo, mut hi) = (1usize, ch.len() - tail);
+        while lo < hi {
+            let mid = (lo + hi).div_ceil(2);
+            let head: String = ch[..mid].iter().collect();
+            if self.cv.measure(&format!("{}\u{2026}{end}", head.trim_end()), size, weight) <= w { lo = mid } else { hi = mid - 1 }
+        }
+        let head: String = ch[..lo].iter().collect();
+        format!("{}\u{2026}{end}", head.trim_end())
+    }
+
+    // ---- buttons
+
+    /// A round icon button. Its icon changes with a small turn-over.
+    pub fn icon_btn(&mut self, h: Hit, r: R, glyph: u32, size: f32, c: C, tip: &str) {
+        let (hv, pr) = self.hot(h);
+        let k = 1.0 - 0.08 * pr;
+        self.cv.fill_round(r.scale(k), r.h / 2.0, self.th.text.a((0.09 * hv + 0.07 * pr) * c.3));
+        self.glyph_swap(key(("ig", h)), glyph, r, size * k, c.mix(self.th.text.a(c.3), hv));
+        self.ring(h, r, r.h / 2.0);
+        self.hit(r, h);
+        if !tip.is_empty() {
+            self.tip(h, r, tip);
+        }
+    }
+
+    pub fn glyph_swap(&mut self, k: u64, glyph: u32, r: R, size: f32, c: C) {
+        let (old, t) = self.a.text(k, &glyph.to_string());
+        if let Some(o) = old.and_then(|o| o.parse().ok()) {
+            self.cv.glyph(o, r, size * (1.0 - 0.35 * t), c.fade(1.0 - t));
+        }
+        self.cv.glyph(glyph, r, size * (0.65 + 0.35 * t), c.fade(t));
+    }
+
+    pub fn btn_w(&self, label: &str, icon: u32) -> f32 {
+        (self.cv.measure(label, 13.0, 600) + 30.0 + if icon != 0 { 22.0 } else { 0.0 }).ceil()
+    }
+
+    /// A button with a label and an optional icon.
+    pub fn btn(&mut self, h: Hit, r: R, icon: u32, label: &str, kind: Btn) {
+        self.btn_a(h, r, icon, label, kind, 1.0);
+    }
+
+    pub fn btn_a(&mut self, h: Hit, r: R, icon: u32, label: &str, kind: Btn, alpha: f32) {
+        let (hv, pr) = self.hot(h);
+        let r2 = r.scale(1.0 - 0.03 * pr);
+        let th = &self.th;
+        let (bg, fg) = match kind {
+            Btn::Primary => (th.accent.mix(th.accent_hi, hv), th.on_accent),
+            Btn::Tonal => (th.tint.mix(th.tint_hi, (hv + pr).min(1.0)), th.text),
+            Btn::Plain => (th.text.a(0.08 * hv + 0.06 * pr), th.text2.mix(th.text, hv)),
+            Btn::Danger => (th.bad.a(0.13 * hv + 0.08 * pr), th.bad_text),
+        };
+        self.cv.fill_round(r2, 8.0, bg.fade(alpha));
+        let w = self.cv.measure(label, 13.0, 600) + if icon != 0 { 22.0 } else { 0.0 };
+        let mut x = r2.cx() - w / 2.0;
+        if icon != 0 {
+            self.cv.glyph(icon, R::new(x - 1.0, r2.y, 16.0, r2.h), 14.0, fg.fade(alpha));
+            x += 22.0;
+        }
+        self.swap(key(("bt", h)), label, R::new(x, r2.y, r2.r() - x - 4.0, r2.h), 13.0, 600, Align::Left, fg.fade(alpha));
+        self.ring(h, r, 8.0);
+        self.hit(r, h);
+    }
+
+    /// A switch at the right end of its row `r`; the whole row can be hit.
+    pub fn switch(&mut self, h: Hit, r: R, on: bool) {
+        let (hv, pr) = self.hot(h);
+        let s = R::new(r.r() - 40.0, r.cy() - 10.5, 40.0, 21.0);
+        let t = self.a.spring(key(("sw", h)), if on { 100.0 } else { 0.0 }, Spring::Bouncy) / 100.0;
+        let tc = t.clamp(0.0, 1.0);
+        let th = &self.th;
+        self.cv.fill_round(s, 10.5, th.track.mix(th.line2, 0.5 + hv * 0.5).mix(th.accent.mix(th.accent_hi, hv), tc));
+        // the knob stretches while pressed
+        let w = 15.0 + 4.0 * pr;
+        let x = s.x + 3.0 + (s.w - 6.0 - w) * t;
+        self.cv.fill_round(R::new(x, s.y + 3.0, w, 15.0), 7.5, th.raised.mix(th.on_accent, tc).mix(th.text2, if th.dark { 1.0 - tc } else { 0.0 }));
+        self.ring(h, s, 10.5);
+        self.hit(r, h);
+    }
+
+    /// Choices side by side with a thumb that slides.
+    pub fn seg(&mut self, hits: &[Hit], labels: &[&str], sel: usize, r: R) {
+        let n = hits.len().max(1) as f32;
+        let w = r.w / n;
+        self.cv.fill_round(r, 9.0, self.th.track.mix(self.th.field, 0.45));
+        let x = self.a.spring(key(("seg", hits[0])), r.x + sel as f32 * w, Spring::Bouncy);
+        let tr = R::new(x + 3.0, r.y + 3.0, w - 6.0, r.h - 6.0);
+        self.cv.shadow(tr, 6.5, 1.0, 3.0, if self.th.dark { 0.25 } else { 0.08 });
+        self.cv.fill_round(tr, 6.5, if self.th.dark { self.th.line2 } else { self.th.card_hi });
+        for (i, h) in hits.iter().enumerate() {
+            let b = R::new(r.x + i as f32 * w, r.y, w, r.h);
+            let (hv, _) = self.hot(*h);
+            let on = self.a.fade(key(("sgo", *h)), i == sel, NORMAL, NORMAL);
+            let c = self.th.text2.mix(self.th.text, on.max(hv));
+            self.cv.text(labels[i], b, 13.0, if on > 0.5 { 600 } else { 400 }, Align::Center, c);
+            self.ring(*h, b.inset(3.0, 3.0), 6.5);
+            self.hit(b, *h);
+        }
+    }
+
+    /// A button that opens a list: the value and a small arrow that turns while it is open.
+    pub fn drop(&mut self, h: Hit, r: R, icon: u32, label: &str, open: bool) {
+        let (hv, pr) = self.hot(h);
+        let o = self.a.fade(key(("dro", h)), open, NORMAL, NORMAL);
+        let th = &self.th;
+        self.cv.fill_round(r, 8.0, th.field.mix(th.tint, (hv * 0.5 + pr * 0.4).min(1.0)));
+        self.cv.stroke_round(r, 8.0, th.line2.mix(th.text3, hv * 0.4).mix(th.accent, o), 1.0 + 0.5 * o);
+        let mut x = r.x + 11.0;
+        if icon != 0 {
+            self.cv.glyph(icon, R::new(x - 1.0, r.y, 16.0, r.h), 14.0, self.th.text2);
+            x += 23.0;
+        }
+        self.swap(key(("drt", h)), label, R::new(x, r.y, r.r() - x - 26.0, r.h), 13.0, 400, Align::Left, self.th.text);
+        let c = R::new(r.r() - 24.0, r.y, 14.0, r.h);
+        let old = self.cv.push_rotate(180.0 * o, c.cx(), c.cy());
+        self.cv.glyph(ic::DOWN, c, 9.0, self.th.text2);
+        self.cv.set_transform(old);
+        self.ring(h, r, 8.0);
+        self.hit(r, h);
+    }
+
+    pub fn drop_w(&self, label: &str, icon: u32) -> f32 {
+        (self.cv.measure(label, 13.0, 400) + 40.0 + if icon != 0 { 23.0 } else { 0.0 }).ceil()
+    }
+
+    /// A tick box; `r` is its row.
+    pub fn check(&mut self, h: Hit, r: R, on: bool) {
+        let (hv, pr) = self.hot(h);
+        let b = R::new(r.x, r.cy() - 9.0, 18.0, 18.0).scale(1.0 - 0.08 * pr);
+        let t = self.a.tween(key(("ck", h)), if on { 1.0 } else { 0.0 }, NORMAL, Ease::Out);
+        self.cv.fill_round(b, 5.0, self.th.field.mix(self.th.accent, t));
+        self.cv.stroke_round(b, 5.0, self.th.line2.mix(self.th.accent, t.max(hv * 0.6)), 1.4);
+        self.cv.polyline(&[(b.x + 4.4, b.y + 9.4), (b.x + 7.7, b.y + 12.6), (b.x + 13.6, b.y + 5.9)], t, self.th.on_accent, 1.8);
+        self.ring(h, b, 5.0);
+        self.hit(r, h);
+    }
+
+    /// - value +
+    pub fn stepper(&mut self, minus: Hit, plus: Hit, r: R, value: &str) {
+        self.cv.fill_round(r, 8.0, self.th.field);
+        self.cv.stroke_round(r, 8.0, self.th.line2, 1.0);
+        let b = r.h - 6.0;
+        let c = self.th.text2;
+        self.icon_btn(minus, R::new(r.x + 3.0, r.y + 3.0, b, b), ic::MINUS, 11.0, c, "");
+        self.icon_btn(plus, R::new(r.r() - 3.0 - b, r.y + 3.0, b, b), ic::ADD, 11.0, c, "");
+        self.swap(key(("st", plus)), value, R::new(r.x + b, r.y, r.w - 2.0 * b, r.h), 13.0, 600, Align::Center, self.th.text);
+    }
+
+    /// A full one-line text box: see field.rs for its rules. `focused` = it has the keys.
+    pub fn field(&mut self, id: FieldId, r: R, o: FieldOpts, fields: &mut Fields, focused: bool, fptr: &mut Option<FPtr>) {
+        let h = Hit::Field(id);
+        let (hv, _) = self.hot(h);
+        let now = self.a.now;
+        let st = fields.map.entry(id).or_default();
+        let fo = self.a.fade(key(("ff", id)), focused, NORMAL, NORMAL);
+        let er = self.a.fade(key(("fe", id)), st.err.is_some(), NORMAL, NORMAL);
+        let mut r = r;
+        if let Some((_, t0)) = &st.err {
+            let t = self.a.since(*t0, 0.36);
+            r.x += anim::shake(t);
+        }
+        let th = self.th.clone();
+        let rad = 8.0f32;
+        self.cv.stroke_round(r.grow(3.0 * fo), rad + 3.0 * fo, th.accent.mix(th.bad, er).a(0.24 * fo), 3.0);
+        self.cv.fill_round(r, rad, th.field.mix(th.card_hi, fo.max(hv * 0.6)));
+        self.cv.stroke_round(r, rad, th.line2.mix(th.text3, hv * 0.45).mix(th.accent, fo).mix(th.bad, er), 1.0 + 0.6 * fo.max(er));
+        let mut x0 = r.x + 11.0;
+        if o.icon != 0 {
+            self.cv.glyph(o.icon, R::new(x0 - 1.0, r.y, 16.0, r.h), 14.0, th.text3.mix(th.accent, fo));
+            x0 += 25.0;
+        }
+        self.hit(r, h);
+        let mut x1 = r.r() - 11.0;
+        let bw = 24.0f32.min(r.h - 6.0);
+        let empty = st.f.text.is_empty();
+        if o.secret {
+            let b = R::new(x1 - bw + 5.0, r.cy() - bw / 2.0, bw, bw);
+            let shown = self.a.fade(key(("feye", id)), !empty, NORMAL, NORMAL);
+            if shown > 0.02 {
+                self.icon_btn(Hit::FieldEye(id), b, if st.shown { ic::EYE_OFF } else { ic::EYE }, 13.0, th.text2.fade(shown), "");
+            }
+            x1 = b.x - 2.0;
+        }
+        if !o.suffix.is_empty() {
+            let w = self.cv.measure(o.suffix, 12.5, 400);
+            self.cv.text(o.suffix, R::new(x1 - w, r.y, w + 2.0, r.h), 12.5, 400, Align::Left, th.text3);
+            x1 -= w + 6.0;
+        }
+        let on_it = self.inp.hover == Some(h) || self.inp.hover == Some(Hit::FieldClear(id));
+        let cx = self.a.fade(key(("fx", id)), !empty && (focused || on_it), NORMAL, NORMAL);
+        let b = R::new(x1 - bw + 5.0, r.cy() - bw / 2.0, bw, bw);
+        if !empty {
+            x1 = b.x - 2.0;
+        }
+        if cx > 0.02 {
+            self.icon_btn(Hit::FieldClear(id), b.scale(0.6 + 0.4 * cx), ic::X, 9.5, th.text2.fade(cx), "");
+        }
+        let view = R::new(x0, r.y + 2.0, (x1 - x0).max(8.0), r.h - 4.0);
+        if !self.dead {
+            self.ibeam.push(view.shift(self.shift.0, self.shift.1));
+        }
+        let shown = if o.secret && !st.shown { st.f.masked() } else { st.f.text.clone() };
+        // the hint slides away when text comes
+        let hint = self.a.fade(key(("fh", id)), empty, NORMAL, FAST);
+        if hint > 0.02 {
+            self.cv.text(o.hint, view.shift(8.0 * (1.0 - hint), 0.0), o.size, 400, Align::Left, th.text3.fade(hint));
+        }
+        if focused && let Some(p) = fptr.take() {
+            let vx = view.x + self.shift.0;
+            let ox = vx - st.f.scroll;
+            match p {
+                FPtr::Press { x, shift, double } => {
+                    let (i, lead) = self.cv.field_index(&shown, o.size, x - ox);
+                    st.f.click(i, shift, lead);
+                    if double {
+                        st.f.double_click(shift);
+                    }
+                }
+                FPtr::Drag { x } => {
+                    if x < vx || x > vx + view.w {
+                        // outside: the text scrolls under the pointer step by step
+                        let left = x < vx;
+                        let edge = self.cv.field_index(&shown, o.size, if left { vx - ox } else { vx + view.w - ox }).0;
+                        st.f.drag_out(edge, left);
+                        *fptr = Some(p);
+                        self.a.wake_at(now + 0.05);
+                    } else {
+                        let (i, lead) = self.cv.field_index(&shown, o.size, x - ox);
+                        st.f.drag(i, lead);
+                    }
+                }
+            }
+        }
+        let (tw, caret_x) = self.cv.field_caret(&shown, o.size, st.f.caret, st.f.lead);
+        st.f.scroll = if focused { st.f.scroll_for(caret_x, tw, view.w - 2.0) } else { 0.0 };
+        let sc = self.a.tween(key(("fs", id)), st.f.scroll, FAST, Ease::Out);
+        let sel = if fo > 0.02 { st.f.sel_range() } else { (0, 0) };
+        self.cv.field_text(&shown, view.x - sc, view, o.size, th.text, sel, th.sel.fade(fo));
+        if focused && self.inp.active {
+            // the caret glides to its place and blinks softly; it stays solid right after it moved
+            let k = key(("fcm", id));
+            let _ = self.a.text(k, &format!("{}:{}", st.f.caret, shown.len()));
+            let x = self.a.tween(key(("fcx", id)), caret_x, 0.07, Ease::Out);
+            let since = self.a.text_age(k);
+            let blink = if since < 0.5 || self.a.instant { 1.0 } else { ((((since - 0.5) as f32 * std::f32::consts::PI / 0.55).cos() + 1.0) * 0.8 - 0.3).clamp(0.0, 1.0) };
+            self.a.wake_at(now + 0.05);
+            let cxp = (view.x - sc + x).clamp(view.x, view.r() - 1.0);
+            self.cv.fill_round(R::new(self.cv.px(cxp), view.cy() - o.size * 0.66, 1.6, o.size * 1.32), 0.8, th.accent.a(blink * fo));
+        }
+        if let Some((e, _)) = &st.err
+            && !e.is_empty()
+        {
+            // the reason sits on the lower edge of the box
+            let w = self.cv.measure(e, 12.0, 500) + 14.0;
+            let lb = R::new(r.x + 10.0, r.b() - 9.0, w.min(r.w - 20.0), 18.0);
+            self.cv.fill_round(lb, 6.0, th.bad_bg.fade(er));
+            self.cv.stroke_round(lb, 6.0, th.bad.fade(er), 1.0);
+            self.cv.text(e, lb.inset(7.0, 0.0), 12.0, 500, Align::Left, th.bad_text.fade(er));
+        }
+    }
+
+    /// An arc that turns while something is on its way.
+    pub fn spinner(&mut self, cx: f32, cy: f32, r: f32, c: C, w: f32) {
+        let p = self.a.phase(1.0);
+        let len = 0.28 + 0.14 * (p * std::f32::consts::TAU).sin();
+        self.cv.arc(cx, cy, r, p, len, c, w);
     }
 }

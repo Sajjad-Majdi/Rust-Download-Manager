@@ -1,1029 +1,990 @@
-//! What a click, a key, a typed letter or the wheel does, for every window. The windows find the hit under the
-//! pointer and call in here; the app's actions live in app.rs.
+//! What clicks, keys, the wheel and drags do.
 
-use rdm_core::{Lane, LaterEndAction, StartMode};
+use rdm_core::{Settings, StartMode};
 
-use crate::add_view::btn;
 use crate::anim;
-use crate::app::{App, DropId, Out, Popup};
-use crate::details::{act, sch};
-use crate::fmt::Lang;
-use crate::model::{self, RowState};
-use crate::settings_view::{proxy_from, proxy_parts, s};
-use crate::ui::{FieldId, Hit, Page};
-use crate::view::{LIMITS, page_i};
+use crate::app::{App, Drag, Item, LimitOf, Out, Pick, PickFor, PopKind, Win};
+use crate::gfx::R;
+use crate::model::{self, RowState, Sort};
+use crate::over::PRESETS;
+use crate::settings_view;
+use crate::theme::ACCENTS;
+use crate::ui::{Act, CardHit, FPtr, FieldId, Hit, Page, Set, ic};
 
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Default, Debug, PartialEq)]
 pub struct Mods {
     pub ctrl: bool,
     pub shift: bool,
     pub alt: bool,
 }
 
-/// Which window a hit came from.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub enum Win {
-    Main,
-    /// An Add window, by its card id.
-    Ask(u64),
-    Tray,
-    TrayMenu,
+pub mod vk {
+    pub const BACK: u16 = 0x08;
+    pub const TAB: u16 = 0x09;
+    pub const RETURN: u16 = 0x0D;
+    pub const ESCAPE: u16 = 0x1B;
+    pub const SPACE: u16 = 0x20;
+    pub const PRIOR: u16 = 0x21;
+    pub const NEXT: u16 = 0x22;
+    pub const END: u16 = 0x23;
+    pub const HOME: u16 = 0x24;
+    pub const UP: u16 = 0x26;
+    pub const DOWN: u16 = 0x28;
+    pub const DELETE: u16 = 0x2E;
+    pub const APPS: u16 = 0x5D;
+    pub const F2: u16 = 0x71;
+    pub const F10: u16 = 0x79;
+    pub const COMMA: u16 = 0xBC;
 }
 
-// virtual keys
-const VK_BACK: u16 = 0x08;
-const VK_TAB: u16 = 0x09;
-const VK_RETURN: u16 = 0x0D;
-const VK_ESCAPE: u16 = 0x1B;
-const VK_SPACE: u16 = 0x20;
-const VK_UP: u16 = 0x26;
-const VK_DOWN: u16 = 0x28;
-const VK_INSERT: u16 = 0x2D;
-const VK_DELETE: u16 = 0x2E;
-const VK_F2: u16 = 0x71;
-const VK_HOME: u16 = 0x24;
-const VK_END: u16 = 0x23;
 
-/// The pointer went down on a text field: it takes the keys; the press lands on a character at the next paint.
-pub fn field_press(app: &mut App, f: FieldId, x: f32, shift: bool, kind: u8) {
-    if app.focus != Some(f) {
-        app.focus_field(f);
-        if kind == 0 && !shift && f == FieldId::Omni {
-            // first click into the omnibox selects what is in it (as a browser's address bar does)
-            let st = app.fields.get(f, String::new);
-            if !st.f.text.is_empty() {
-                st.f.select_all();
-                return;
+// ------------------------------------------------------------------------------------------------ pointer
+
+/// The button went down.
+pub fn press(app: &mut App, hit: Option<Hit>, x: f32, y: f32, m: Mods, double: bool) {
+    let Some(h) = hit else { return };
+    if !matches!(h, Hit::Clock(_) | Hit::ClockStep(..)) {
+        app.clock_typed = None;
+    }
+    match h {
+        Hit::Field(f) | Hit::FieldClear(f) | Hit::FieldEye(f) => {
+            if app.focus != Some(f) {
+                app.blur();
+                app.focus = Some(f);
+                app.fields.map.entry(f).or_default();
+            }
+            if matches!(h, Hit::Field(_)) {
+                app.fptr = Some(FPtr::Press { x, shift: m.shift, double });
             }
         }
-    }
-    app.fptr = Some((x, shift, kind));
-}
-
-pub fn click(app: &mut App, hit: Hit, m: Mods, win: Win) {
-    match win {
-        Win::Ask(card) => return ask_click(app, hit, card),
-        Win::Tray => return tray_click(app, hit),
-        Win::TrayMenu => return tray_menu(app, hit),
-        Win::Main => {}
-    }
-    if !matches!(hit, Hit::Field(_) | Hit::FieldClear(_) | Hit::FieldEye(_) | Hit::MenuItem(_) | Hit::Nothing | Hit::Set(_) | Hit::SetIdx(..) | Hit::AddBtn(_) | Hit::AddCheck(_)) {
-        // a click elsewhere takes the keys from the fields (and applies settings fields)
-        if app.focus.is_some() && !matches!(hit, Hit::Scrim) {
+        Hit::PopBody | Hit::MenuRow(_) | Hit::Preset(_) | Hit::LimitSet | Hit::Det(Act::Checksum) | Hit::DetSaveLink | Hit::LimitBtn => {}
+        Hit::Scrollbar if app.anchors.get(&Hit::Scrollbar).is_some_and(|v| x > v.r() - 14.0) => {
+            app.drag = Some(Drag::Scroll { y0: y, s0: app.scroll[app.page.index()] });
+        }
+        Hit::Row(id) => {
             app.blur();
-        }
-    }
-    match hit {
-        Hit::Tab(p) => app.go(p),
-        Hit::Gear => {
-            if app.settings_open {
-                app.close_settings();
-            } else {
-                app.open_settings();
+            let movable = matches!(app.state(id), Some(RowState::Waiting | RowState::Later)) && !m.ctrl && !m.shift;
+            if let Some(r) = app.rects.get(&id).copied().filter(|_| movable && app.query().is_empty()) {
+                app.drag = Some(Drag::Row { id, dy: y - r.y, y, y0: y, moved: false });
             }
         }
-        Hit::Back => app.close_settings(),
+        _ => {
+            if !matches!(h, Hit::Card(..) | Hit::Backdrop) {
+                app.blur();
+            }
+        }
+    }
+}
+
+/// The pointer moved with the button down. True when something follows it.
+pub fn drag(app: &mut App, x: f32, y: f32) -> bool {
+    if app.focus.is_some() && app.drag.is_none() {
+        app.fptr = Some(FPtr::Drag { x });
+        return true;
+    }
+    match &mut app.drag {
+        Some(Drag::Scroll { y0, s0 }) => {
+            let (y0, s0) = (*y0, *s0);
+            let Some(v) = app.anchors.get(&Hit::Scrollbar).copied() else { return false };
+            let p = app.page.index();
+            let max = app.scroll_max[p];
+            let h = (v.h * v.h / (v.h + max)).max(32.0);
+            app.scroll[p] = (s0 + (y - y0) * max / (v.h - h).max(1.0)).clamp(0.0, max);
+            app.scroll_t = anim::now();
+            true
+        }
+        Some(Drag::Row { id, dy, y: py, y0, moved }) => {
+            *py = y;
+            if (y - *y0).abs() > 5.0 {
+                *moved = true;
+            }
+            if !*moved {
+                return false;
+            }
+            let (id, top) = (*id, y - *dy);
+            app.open_row(None);
+            // the rows of the same line, as they stand now
+            let state = app.state(id);
+            let line: Vec<_> = app.order().into_iter().filter(|x| app.state(*x) == state).collect();
+            let Some(me) = line.iter().position(|x| *x == id) else { return true };
+            let h = app.rects.get(&id).map(|r| r.h).unwrap_or(54.0);
+            let mid = top + h / 2.0;
+            let rect = |k: usize| -> Option<R> { app.rects.get(&line[k]).copied() };
+            let target = if me > 0 && rect(me - 1).is_some_and(|r| mid < r.y + r.h * 0.55) {
+                Some(line[me - 1])
+            } else if me + 1 < line.len() && rect(me + 1).is_some_and(|r| mid > r.y + r.h * 0.45) {
+                Some(line[me + 1])
+            } else {
+                None
+            };
+            if let Some(o) = target
+                && let Some(at) = app.infos.iter().position(|i| i.id == o)
+            {
+                if let Err(e) = app.be.move_to(id, at) {
+                    app.error(&e);
+                }
+                app.refresh();
+            }
+            true
+        }
+        None => false,
+    }
+}
+
+/// The button went up. True when a drag ended (then it was no click).
+pub fn release(app: &mut App) -> bool {
+    if let Some(f) = app.focus
+        && let Some(s) = app.fields.map.get_mut(&f)
+    {
+        s.f.end_drag();
+        app.fptr = app.fptr.filter(|p| matches!(p, FPtr::Press { .. }));
+    }
+    match app.drag.take() {
+        Some(Drag::Row { moved, .. }) => moved,
+        Some(Drag::Scroll { .. }) => true,
+        None => false,
+    }
+}
+
+pub fn click(app: &mut App, h: Hit, m: Mods, win: Win) {
+    match h {
         Hit::WinMin => app.out.push(Out::Minimize),
         Hit::WinMax => app.out.push(Out::MaxToggle),
         Hit::WinClose => app.out.push(Out::Close),
+        Hit::Tab(p) => app.go(p),
+        Hit::Gear => {
+            let to = if app.page == Page::Settings { app.page_back } else { Page::Settings };
+            app.go(to);
+        }
+        Hit::SearchBtn => open_search(app),
         Hit::FieldClear(f) => {
-            app.fields.set(f, "");
-            app.focus_field(f);
-            app.field_changed(f);
-            if f == FieldId::Omni {
-                app.omni_add = None;
+            if f == FieldId::Search && app.fields.text(f).is_empty() {
+                close_search(app);
+            } else {
+                let e = app.fields.map.entry(f).or_default();
+                e.f.select_all();
+                e.f.delete_sel();
+                app.field_changed(f);
+                app.focus = Some(f);
             }
         }
         Hit::FieldEye(f) => {
-            let st = app.fields.get(f, String::new);
-            st.shown = !st.shown;
+            if let Some(s) = app.fields.map.get_mut(&f) {
+                s.shown = !s.shown;
+            }
         }
-        Hit::Row(id) => app.click_row(id, m.ctrl, m.shift),
-        Hit::RowMain(id) => app.main_action(id),
-        Hit::RowMore(id) => app.open_popup(Popup::RowMenu(id), Hit::RowMore(id)),
-        Hit::Detail(id, code) => detail(app, id, code),
+        Hit::AddClip => {
+            if let Some(c) = app.clip.clone() {
+                app.add_text(&c.join("\n"));
+            }
+        }
+        Hit::AddGo => app.add_typed(),
+        Hit::LimitBtn => {
+            if app.popup.as_ref().is_some_and(|p| p.owner == h && p.leave.is_none()) {
+                app.close_popup();
+            } else {
+                app.show_popup(PopKind::Limit(LimitOf::Total), h, None, win);
+            }
+        }
         Hit::PauseAll => {
-            app.be.pause_all();
-            app.refresh();
+            if app.popup_open() {
+                app.close_popup();
+            } else {
+                app.pause_all();
+            }
         }
-        Hit::ResumeAll => {
-            app.be.resume_all();
-            app.refresh();
+        Hit::Row(id) => {
+            if m.ctrl || m.shift {
+                app.open_row(None);
+                app.select(id, m.ctrl, m.shift);
+            } else {
+                let was = app.open == Some(id);
+                app.select(id, false, false);
+                app.open_row(if was { None } else { Some(id) });
+            }
         }
-        Hit::LimitBtn => app.open_popup(Popup::Limit, Hit::LimitBtn),
-        Hit::LaterSchedule => app.open_popup(Popup::Schedule, Hit::LaterSchedule),
+        Hit::RowMain(id) => app.act(Act::Main, &[id]),
+        Hit::RowFolder(id) => app.act(Act::Folder, &[id]),
+        Hit::Bar(a) => {
+            let ids = app.sel.clone();
+            if a == Act::Limit && app.popup.as_ref().is_some_and(|p| p.owner == h && p.leave.is_none()) {
+                app.close_popup();
+            } else {
+                app.act(a, &ids);
+            }
+        }
+        Hit::BarClose => app.sel.clear(),
+        Hit::Undo => app.undo_remove(),
+        Hit::ToastClose => {
+            if let Some(t) = app.toast.as_mut()
+                && t.leave.is_none()
+            {
+                t.leave = Some(anim::now());
+            }
+        }
+        Hit::MenuRow(n) => pick(app, n as usize),
+        Hit::Backdrop => app.close_popup(),
+        Hit::Preset(n) => app.set_limit(PRESETS[n as usize % PRESETS.len()] * 1024),
+        Hit::LimitSet => app.set_own_limit(),
+        Hit::PauseAnyway => {
+            if let Some(PopKind::Warn(ids)) = app.popup.as_ref().map(|p| p.kind.clone()) {
+                app.close_popup();
+                app.pause_now(&ids);
+            }
+        }
+        Hit::KeepGoing => app.close_popup(),
+        Hit::Card(id, c) => card(app, id, c, win),
+        Hit::Det(Act::Checksum) => app.save_checksum(),
+        Hit::Det(Act::Limit) if app.popup.as_ref().is_some_and(|p| p.owner == h && p.leave.is_none()) => app.close_popup(),
+        Hit::Det(a) => {
+            if let Some(id) = app.open {
+                app.act(a, &[id]);
+            }
+        }
+        Hit::DetSaveLink => app.save_link(),
+        Hit::SchedOn => app.change(|s| s.schedule.enabled = !s.schedule.enabled),
+        Hit::ClockStep(k, d) => app.step_clock(k, d as i32),
+        Hit::SchedDay(d) => app.toggle_day(d),
+        Hit::SchedEndless => app.change(|s| s.schedule.stop_minute = if s.schedule.stop_minute.is_some() { None } else { Some(8 * 60) }),
+        Hit::SchedAction => {
+            let items = settings_view::end_menu(app);
+            app.toggle_menu(h, items, win);
+        }
         Hit::LaterRun => {
-            if app.later_open {
+            if app.later_running {
                 app.be.stop_later();
             } else {
                 app.be.start_later();
             }
             app.refresh();
         }
-        Hit::SortBtn => app.open_popup(Popup::Sort, Hit::SortBtn),
-        Hit::ClearList => app.clear_finished(),
-        Hit::MenuItem(i) => menu_item(app, i),
-        Hit::Scrim => {
-            app.close_popup();
-            if matches!(app.focus, Some(FieldId::NewLink(_) | FieldId::Rename(_) | FieldId::CustomLimit)) {
-                app.blur();
-            }
+        Hit::SortBtn => {
+            let t = app.t();
+            let cur = Sort::from_key(&app.prefs.sort);
+            let items = [(Sort::Newest, t.by_day), (Sort::Type, t.by_type), (Sort::Size, t.by_size), (Sort::Name, t.by_name)].into_iter().map(|(s, l)| Item::new(0, l, Pick::Sort(s)).check(s == cur)).collect();
+            app.toggle_menu(h, items, win);
         }
-        Hit::SelAction(a) => match a {
-            0 | 1 => {
-                let ids = app.sel.clone();
-                for id in ids {
-                    let r = if a == 0 { app.be.pause(id) } else { app.be.resume(id) };
-                    if let Err(e) = r {
-                        app.error(&e);
-                    }
-                }
-                app.refresh();
-            }
-            2 => {
-                let ids = app.sel.clone();
-                app.set_lane(&ids, Lane::Later);
-            }
-            3 => {
-                app.remove_file = false;
-                let ids = app.sel.clone();
-                app.open_popup(Popup::Remove(ids), Hit::SelAction(3));
-            }
-            _ => app.sel.clear(),
-        },
-        Hit::UndoBtn => app.undo_remove(),
-        Hit::EmptyAction(n) => match n {
-            0 => {
-                app.fields.set(FieldId::Omni, "");
-                app.field_changed(FieldId::Omni);
-            }
-            1 => {
-                app.sys.register_bridge();
-                app.settings_sec = 2;
-                app.open_settings();
-            }
-            _ => change_download_dir(app),
-        },
-        Hit::AddBtn(n) => match n {
-            90 => app.paste_to_omni(),
-            40 => app.remove_file = !app.remove_file,
-            41 => {
-                if let Some(Popup::Remove(ids)) = app.popup.as_ref().map(|p| p.p.clone()) {
-                    let del = app.remove_file;
-                    app.remove(ids, del);
-                }
-            }
-            42 => app.close_popup(),
-            _ => {
-                if let Some(id) = app.omni_add.as_ref().map(|c| c.id) {
-                    card_button(app, id, n);
-                }
-            }
-        },
-        Hit::AddCheck(i) => {
-            if let Some(c) = app.omni_add.as_mut()
-                && let Some(l) = c.links.get_mut(i)
-            {
-                l.on = !l.on;
-            }
+        Hit::ClearFinished => app.clear_finished(),
+        Hit::ClearSearch => close_search(app),
+        Hit::ConnectBrowser => {
+            app.go(Page::Settings);
+            app.section = 2;
         }
-        Hit::Set(code) => set_click(app, code),
-        Hit::SetIdx(g, i) => set_idx(app, g, i as usize),
-        _ => {}
-    }
-}
-
-fn change_download_dir(app: &mut App) {
-    let start = app.settings.download_dir.clone();
-    if let Some(d) = app.sys.pick_folder(&start) {
-        let mut s = app.settings.clone();
-        s.download_dir = d;
-        app.apply_settings(s);
-    }
-}
-
-fn detail(app: &mut App, id: rdm_core::DownloadId, code: u8) {
-    let Some(info) = app.info(id).cloned() else { return };
-    match code {
-        act::REMOVE => {
-            app.remove_file = false;
-            app.open_popup(Popup::Remove(vec![id]), Hit::Detail(id, act::REMOVE));
-        }
-        act::COPY_LINK => app.copy_link(id),
-        act::FOLDER | act::OPEN_DIR => {
-            if let Some(p) = &info.path {
-                app.sys.show_in_folder(p);
-            }
-        }
-        act::OPEN => {
-            if let Some(p) = &info.path {
-                app.sys.open(p);
-            }
-        }
-        act::MAIN => app.main_action(id),
-        act::LATER => {
-            let lane = if info.lane == Lane::Now { Lane::Later } else { Lane::Now };
-            app.set_lane(&[id], lane);
-        }
-        act::RENAME => {
-            let name = model::display_name(&info);
-            app.fields.set(FieldId::Rename(id), &name);
-            app.open_popup(Popup::Rename(id), Hit::Detail(id, act::RENAME));
-            select_stem(app, FieldId::Rename(id));
-        }
-        act::VERIFY => {
-            let cs = app.fields.text(FieldId::Checksum(id));
-            match app.be.verify(id, cs.trim()) {
-                Ok(()) => app.refresh(),
-                Err(e) => app.fields.error(FieldId::Checksum(id), &e, anim::now()),
-            }
-        }
-        act::NEW_LINK => apply_new_link(app, id),
-        90 => app.pause_now(id),
-        91 => {
-            if let Some(r) = &info.referrer {
-                app.sys.open_url(r);
-            }
-        }
-        92 => apply_rename(app, id),
-        _ => {}
-    }
-}
-
-/// The rename box opens with the name selected up to its extension (as Explorer does).
-fn select_stem(app: &mut App, f: FieldId) {
-    app.focus_field(f);
-    let st = app.fields.get(f, String::new);
-    let n16 = st.f.len16();
-    let stem = st.f.text.rsplit_once('.').map(|(a, _)| a.encode_utf16().count()).unwrap_or(n16);
-    st.f.select(0, stem);
-}
-
-fn apply_new_link(app: &mut App, id: rdm_core::DownloadId) {
-    let f = FieldId::NewLink(id);
-    let text = app.fields.text(f);
-    let links = model::parse_links(&text);
-    let Some(url) = links.first() else {
-        let m = app.t().bad_link;
-        app.fields.error(f, m, anim::now());
-        return;
-    };
-    match app.be.set_link(id, url).and_then(|_| app.be.resume(id)) {
-        Ok(()) => {
-            app.fields.remove(f);
-            app.close_popup();
-            app.blur();
-            app.refresh();
-        }
-        Err(e) => app.fields.error(f, &e, anim::now()),
-    }
-}
-
-fn apply_rename(app: &mut App, id: rdm_core::DownloadId) {
-    let f = FieldId::Rename(id);
-    let name = app.fields.text(f);
-    match app.be.rename(id, &name) {
-        Ok(()) => {
-            app.fields.remove(f);
-            app.close_popup();
-            app.blur();
-            app.refresh();
-        }
-        Err(e) => app.fields.error(f, &e, anim::now()),
-    }
-}
-
-fn menu_item(app: &mut App, i: u16) {
-    let Some(ps) = app.popup.clone() else { return };
-    match ps.p {
-        Popup::RowMenu(id) => {
-            app.close_popup();
-            let Some(info) = app.info(id).cloned() else { return };
-            match i {
-                1 => detail(app, id, act::OPEN),
-                2 => detail(app, id, act::FOLDER),
-                3 => {
-                    let name = model::display_name(&info);
-                    app.fields.set(FieldId::Rename(id), &name);
-                    app.popup = Some(crate::app::PopupState { p: Popup::Rename(id), anchor: ps.anchor, t0: anim::now() });
-                    select_stem(app, FieldId::Rename(id));
-                }
-                4 => app.download_again(&info),
-                5 => app.copy_link(id),
-                6 => {
-                    app.remove_file = false;
-                    app.popup = Some(crate::app::PopupState { p: Popup::Remove(vec![id]), anchor: ps.anchor, t0: anim::now() });
-                }
-                10 => {
-                    if let Err(e) = app.be.pause(id) {
-                        app.error(&e);
-                    }
-                    app.refresh();
-                }
-                11 => {
-                    if let Err(e) = app.be.resume(id) {
-                        app.error(&e);
-                    }
-                    app.refresh();
-                }
-                12 => {
-                    if let Err(e) = app.be.start_now(id) {
-                        app.error(&e);
-                    }
-                    app.refresh();
-                }
-                13 => app.set_lane(&[id], Lane::Later),
-                14 => app.set_lane(&[id], Lane::Now),
-                15 => app.reorder(id, -1),
-                16 => app.reorder(id, 1),
-                17 => {
-                    app.fields.set(FieldId::NewLink(id), "");
-                    app.popup = Some(crate::app::PopupState { p: Popup::NewLink(id), anchor: ps.anchor, t0: anim::now() });
-                    app.focus_field(FieldId::NewLink(id));
-                }
-                _ => {}
-            }
-        }
-        Popup::Limit => {
-            if i == 50 {
-                app.fields.set(FieldId::CustomLimit, "");
-                app.focus_field(FieldId::CustomLimit);
-            } else if let Some(l) = LIMITS.get(i as usize) {
-                app.set_global_limit(*l);
-            }
-        }
-        Popup::Sort => {
-            let s = [model::Sort::Newest, model::Sort::Oldest, model::Sort::Name, model::Sort::Size];
-            if let Some(v) = s.get(i as usize) {
-                app.set_sort(*v);
-            }
-        }
-        Popup::EditMenu(f) => {
-            app.close_popup();
-            app.focus_field(f);
-            let vk = match i {
-                0 => (0x5A, true, false),
-                1 => (0x58, true, false),
-                2 => (0x43, true, false),
-                3 => (0x56, true, false),
-                4 => (VK_DELETE, false, false),
-                _ => (0x41, true, false),
-            };
-            field_key(app, f, vk.0, Mods { ctrl: vk.1, shift: vk.2, alt: false });
-        }
-        Popup::Drop(d) => {
-            app.close_popup();
-            match d {
-                DropId::Language => app.set_language(if i == 1 { Lang::Fa } else { Lang::En }),
-                DropId::LaterEnd => {
-                    let a = [LaterEndAction::Nothing, LaterEndAction::Sleep, LaterEndAction::Shutdown, LaterEndAction::Exit];
-                    if let Some(a) = a.get(i as usize) {
-                        app.set_later_end(*a);
-                    }
-                    // back to the schedule popover it came from
-                    app.popup = Some(crate::app::PopupState { p: Popup::Schedule, anchor: app.anchor_rect.get(&Hit::LaterSchedule).copied().unwrap_or(ps.anchor), t0: anim::now() - 1.0 });
-                }
-                DropId::AddFolder(card) => {
-                    let dir = match i {
-                        0 => Some(None),
-                        1 => {
-                            let start = app.settings.download_dir.clone();
-                            app.sys.pick_folder(&start).map(Some)
-                        }
-                        n => app.prefs.recent_dirs.get((n - 10) as usize).cloned().map(Some),
-                    };
-                    if let Some(d) = dir
-                        && let Some(c) = app.card_by_id_mut(card)
-                    {
-                        c.dir = d;
-                    }
-                }
-                _ => {}
-            }
-        }
-        _ => app.close_popup(),
-    }
-}
-
-/// A button of an add card (omnibox or Add window).
-pub fn card_button(app: &mut App, card_id: u64, n: u8) {
-    let in_omni = app.omni_add.as_ref().is_some_and(|c| c.id == card_id);
-    match n {
-        btn::DOWNLOAD | btn::LATER => {
-            let later = n == btn::LATER;
-            if in_omni {
-                app.omni_submit(later);
+        Hit::Set(s) => set(app, s, h, win),
+        Hit::TrayOpen => app.out.push(Out::Show),
+        Hit::TrayRow(id) => {
+            if app.state(id).is_some_and(model::finished) {
+                app.act(Act::Open, &[id]);
+                app.out.push(Out::CloseTray);
             } else {
-                answer_ask(app, card_id, later);
+                app.go(Page::Now);
+                app.sel = vec![id];
+                app.open_row(Some(id));
+                app.out.push(Out::Show);
             }
         }
-        btn::CANCEL => {
-            if !in_omni {
-                decline_ask(app, card_id);
+        Hit::TrayAct(id) => app.act(Act::Main, &[id]),
+        Hit::TrayMenu(n) => tray_menu(app, n),
+        Hit::Nothing | Hit::Scrollbar | Hit::Caption => {
+            if !m.ctrl && !m.shift {
+                app.sel.clear();
             }
         }
-        btn::MORE => {
-            if let Some(c) = app.card_by_id_mut(card_id) {
+        Hit::PopBody | Hit::DetBody | Hit::Clock(_) | Hit::Field(_) => {}
+    }
+}
+
+/// Rows of the tray icon's right-click menu: (what, icon, label).
+pub fn tray_items(app: &App) -> Vec<(u8, u32, String)> {
+    let t = app.t();
+    let mut v = vec![(0, ic::OPEN, t.open_rdm.to_string())];
+    if app.sys.clipboard().is_some_and(|c| c.len() < 64 * 1024 && !model::parse_links(&c).is_empty()) {
+        v.push((1, ic::LINK, t.paste_link.to_string()));
+    }
+    if app.anything_runs() {
+        v.push((2, ic::PAUSE, t.pause_all.to_string()));
+    } else if app.infos.iter().any(|i| matches!(i.status, rdm_core::Status::Paused | rdm_core::Status::Failed)) {
+        v.push((2, ic::PLAY, t.resume_all.to_string()));
+    }
+    v.push((3, ic::GEAR, t.settings.to_string()));
+    v.push((4, ic::POWER, t.quit.to_string()));
+    v
+}
+
+fn tray_menu(app: &mut App, what: u8) {
+    match what {
+        1 => {
+            if let Some(c) = app.sys.clipboard() {
+                app.out.push(Out::Show);
+                app.add_text(&c);
+            }
+        }
+        2 => {
+            if app.anything_runs() {
+                app.be.pause_all();
+            } else {
+                app.be.resume_all();
+            }
+            app.refresh();
+        }
+        3 => {
+            app.go(Page::Settings);
+            app.out.push(Out::Show);
+        }
+        4 => app.out.push(Out::Quit),
+        _ => app.out.push(Out::Show),
+    }
+    app.out.push(Out::CloseTray);
+}
+
+fn card(app: &mut App, id: u64, c: CardHit, win: Win) {
+    let owner = Hit::Card(id, c);
+    match c {
+        CardHit::Close => app.close_card(),
+        CardHit::Start => app.finish_card(id, StartMode::Now),
+        CardHit::Later => app.finish_card(id, StartMode::Later),
+        CardHit::Paused => app.finish_card(id, StartMode::Paused),
+        CardHit::ToBrowser => app.decline(id),
+        CardHit::More => {
+            if let Some(c) = app.card_mut(id) {
                 c.more = !c.more;
             }
         }
-        btn::FOLDER => {
-            let h = Hit::AddBtn(btn::FOLDER);
-            app.open_popup(Popup::Drop(DropId::AddFolder(card_id)), h);
-        }
-        btn::ALL => {
-            if let Some(c) = app.card_by_id_mut(card_id) {
-                let all = c.links.iter().all(|l| l.on);
-                for l in c.links.iter_mut() {
-                    l.on = !all;
-                }
+        CardHit::Conns(d) => {
+            let max = app.settings.connections;
+            if let Some(c) = app.card_mut(id) {
+                c.conns = Some((c.conns.unwrap_or(max) as i32 + d as i32).clamp(1, 32) as usize);
             }
         }
-        btn::PAUSED => {
-            if let Some(c) = app.card_by_id_mut(card_id) {
-                c.paused = !c.paused;
-            }
-        }
-        btn::CONN_MINUS | btn::CONN_PLUS => {
-            if let Some(c) = app.card_by_id_mut(card_id) {
-                let d: i64 = if n == btn::CONN_PLUS { 1 } else { -1 };
-                c.connections = (c.connections as i64 + d).clamp(1, 32) as usize;
-            }
-        }
-        btn::DUP_OPEN => {
-            let p = app.card_by_id(card_id).and_then(|c| c.dups.first()).and_then(|d| d.path.clone());
-            if let Some(p) = p {
-                app.sys.open(&p);
-            }
-        }
-        _ => {}
-    }
-}
-
-/// The Add window's Download / Later: the requests go back to the engine side (rdm-control adds them).
-pub fn answer_ask(app: &mut App, card_id: u64, later: bool) {
-    let Some(pos) = app.asks.iter().position(|a| a.0.id == card_id) else { return };
-    let card = app.asks[pos].0.clone();
-    if card.withdrawn.is_some() {
-        app.out.push(Out::CloseAsk(card_id));
-        return;
-    }
-    let reqs = app.add_from_card(&card, later);
-    app.ask_answers.push((card_id, reqs));
-    app.out.push(Out::CloseAsk(card_id));
-}
-
-pub fn decline_ask(app: &mut App, card_id: u64) {
-    app.ask_answers.push((card_id, vec![]));
-    app.out.push(Out::CloseAsk(card_id));
-}
-
-fn ask_click(app: &mut App, hit: Hit, card: u64) {
-    match hit {
-        Hit::AddBtn(n) => card_button(app, card, n),
-        Hit::AddCheck(i) => {
-            if let Some(c) = app.card_by_id_mut(card)
-                && let Some(l) = c.links.get_mut(i)
-            {
+        CardHit::Link(k) => {
+            if let Some(l) = app.card_mut(id).and_then(|c| c.links.get_mut(k as usize)) {
                 l.on = !l.on;
             }
         }
-        Hit::FieldClear(f) => {
-            app.fields.set(f, "");
-            app.focus_field(f);
-            app.field_changed(f);
-        }
-        Hit::MenuItem(i) => menu_item(app, i),
-        Hit::Scrim => app.close_popup(),
-        _ => {}
-    }
-}
-
-fn tray_click(app: &mut App, hit: Hit) {
-    match hit {
-        Hit::Tray(0) => {
-            app.tray_open = None;
-            app.out.push(Out::Show);
-        }
-        Hit::Tray(1) => {
-            app.be.pause_all();
-            app.refresh();
-        }
-        Hit::Tray(2) => {
-            app.be.resume_all();
-            app.refresh();
-        }
-        Hit::Tray(n) if n >= 10 => {
-            let fin = model::finished_order(&app.infos, model::Sort::Newest, chrono::Local::now().timestamp());
-            if let Some((_, id)) = fin.get((n - 10) as usize)
-                && let Some(p) = app.info(*id).and_then(|i| i.path.clone())
-            {
-                app.sys.open(&p);
+        CardHit::AllLinks => {
+            if let Some(c) = app.card_mut(id) {
+                let on = c.picked() < c.links.len();
+                c.links.iter_mut().for_each(|l| l.on = on);
             }
         }
-        Hit::TrayRow(id) => app.main_action(id),
-        _ => {}
-    }
-}
-
-fn tray_menu(app: &mut App, hit: Hit) {
-    let Hit::MenuItem(i) = hit else { return };
-    match i {
-        0 => {
-            if let Some(l) = app.clipboard_link() {
-                app.open_ask_local(vec![l]);
+        CardHit::ShowDup => {
+            let Some(d) = app.card_ref(id).and_then(|c| c.dups.first()).map(|d| d.id) else { return };
+            let page = match app.state(d) {
+                Some(RowState::Later) => Page::Later,
+                Some(s) if model::finished(s) => Page::Finished,
+                _ => Page::Now,
+            };
+            app.close_card();
+            app.go(page);
+            app.sel = vec![d];
+            app.sel_anchor = Some(d);
+            app.open_row(Some(d));
+        }
+        CardHit::Folder => {
+            let t = app.t();
+            let Some(c) = app.card_ref(id) else { return };
+            let auto = c.auto_dir().filter(|_| !c.many());
+            let auto_label = auto.as_ref().map(|d| d.display().to_string()).unwrap_or_else(|| if app.settings.sort_by_type { t.by_type.to_string() } else { app.settings.download_dir.display().to_string() });
+            let cur = c.dir.clone();
+            let mut v = vec![Item::new(ic::FOLDER, &auto_label, Pick::Dir(id, None)).check(cur.is_none())];
+            for d in app.prefs.recent_dirs.iter().filter(|d| Some(*d) != auto.as_ref()).take(4) {
+                v.push(Item::new(ic::FOLDER, &d.display().to_string(), Pick::Dir(id, Some(d.clone()))).check(cur.as_ref() == Some(d)));
             }
+            if let Some(d) = cur.filter(|d| !app.prefs.recent_dirs.contains(d)) {
+                v.push(Item::new(ic::FOLDER, &d.display().to_string(), Pick::Dir(id, Some(d.clone()))).check(true));
+            }
+            v.push(Item::new(ic::FOLDER_OPEN, t.choose_folder, Pick::ChooseDir(id)).line());
+            app.toggle_menu(owner, v, win);
         }
-        1 => {
-            app.be.pause_all();
-            app.refresh();
-        }
-        2 => {
-            app.be.resume_all();
-            app.refresh();
-        }
-        3 => app.out.push(Out::Show),
-        4 => app.out.push(Out::Quit),
-        n @ 10..=13 => {
-            let l = [0u64, 1 << 20, 2 << 20, 5 << 20][(n - 10) as usize];
-            app.set_global_limit(l);
-        }
-        _ => {}
+        CardHit::Body => {}
     }
 }
 
-fn set_click(app: &mut App, code: u16) {
-    let mut st = app.settings.clone();
-    match code {
-        s::LANG => app.open_popup(Popup::Drop(DropId::Language), Hit::Set(s::LANG)),
-        s::AUTOSTART => {
+fn set(app: &mut App, s: Set, h: Hit, win: Win) {
+    match s {
+        Set::Section(k) => {
+            app.save_proxy();
+            app.section = k;
+            app.scroll[3] = 0.0;
+        }
+        Set::Lang(k) => {
+            app.change(|s| s.language = if k == 1 { "fa" } else { "en" }.into());
+            app.restyle();
+        }
+        Set::Theme(k) => {
+            app.change(|s| s.theme = [rdm_core::Theme::System, rdm_core::Theme::Light, rdm_core::Theme::Dark][k as usize % 3]);
+            app.restyle();
+        }
+        Set::Accent(k) => {
+            app.prefs.accent = ACCENTS[k as usize % ACCENTS.len()].0.into();
+            app.save_prefs();
+            app.restyle();
+        }
+        Set::Autostart => {
             app.prefs.autostart = !app.prefs.autostart;
             app.sys.set_autostart(app.prefs.autostart);
             app.save_prefs();
         }
-        s::TRAY => {
-            app.prefs.keep_in_tray = !app.prefs.keep_in_tray;
-            app.save_prefs();
+        Set::KeepTray => flip(app, |p| &mut p.keep_in_tray),
+        Set::NotifyFinished => flip(app, |p| &mut p.notify_finished),
+        Set::NotifyFailed => flip(app, |p| &mut p.notify_failed),
+        Set::NotifyLater => flip(app, |p| &mut p.notify_later),
+        Set::AskEach => flip(app, |p| &mut p.ask_each),
+        Set::Folder => app.out.push(Out::PickFolder(PickFor::Setting)),
+        Set::SortType => app.change(|s| s.sort_by_type = !s.sort_by_type),
+        Set::AtOnce(d) => app.change(|s| s.max_concurrent = (s.max_concurrent as i32 + d as i32).clamp(1, 32) as usize),
+        Set::Conns(d) => app.change(|s| s.connections = (s.connections as i32 + d as i32).clamp(1, 32) as usize),
+        Set::ResumeStart => app.change(|s| s.resume_on_start = !s.resume_on_start),
+        Set::AutoRetry => app.change(|s| s.auto_retry = !s.auto_retry),
+        Set::KeepAwake => app.change(|s| s.keep_awake = !s.keep_awake),
+        Set::SmartRoute => app.change(|s| s.smart_route = !s.smart_route),
+        Set::Tries | Set::MinPart | Set::NetTries | Set::Timeout | Set::SaveEvery => {
+            let items = settings_view::menu(app, s);
+            app.toggle_menu(h, items, win);
         }
-        s::N_DONE => {
-            app.prefs.notify_finished = !app.prefs.notify_finished;
-            app.save_prefs();
+        Set::Browser(k) => app.ext_browser = k,
+        Set::CopyAddress => {
+            app.sys.set_clipboard(if app.ext_browser == 0 { "chrome://extensions" } else { "edge://extensions" });
+            let t = app.t().copied_plain;
+            app.say(t, false);
         }
-        s::N_FAIL => {
-            app.prefs.notify_failed = !app.prefs.notify_failed;
-            app.save_prefs();
+        Set::OpenExt => {
+            if let Some(d) = app.sys.extension_dir() {
+                // the folder itself is dragged, so it is shown inside its parent
+                app.sys.show_in_folder(&d);
+            }
+            if !app.sys.register_bridge() {
+                let t = app.t().why_other;
+                app.error(t);
+            }
         }
-        s::N_LATER => {
-            app.prefs.notify_later = !app.prefs.notify_later;
-            app.save_prefs();
+        Set::Proxy(k) => {
+            app.blur();
+            app.proxy_kind = k;
+            app.proxy_test = None;
+            app.save_proxy();
+            if k >= 2 && app.fields.text(FieldId::ProxyHost).is_empty() {
+                app.focus_field(FieldId::ProxyHost);
+            }
         }
-        s::LOG => {
+        Set::ProxyTest => app.test_proxy(),
+        Set::Log => {
             let p = app.be.log_path();
             app.sys.open(&p);
         }
-        s::FOLDER => change_download_dir(app),
-        s::BY_TYPE => {
-            st.sort_by_type = !st.sort_by_type;
-            app.apply_settings(st);
+        Set::Defaults => {
+            let d = Settings::default();
+            app.change(|s| {
+                s.min_segment_size = d.min_segment_size;
+                s.max_retries = d.max_retries;
+                s.read_timeout_secs = d.read_timeout_secs;
+                s.checkpoint_secs = d.checkpoint_secs;
+                s.user_agent = d.user_agent.clone();
+            });
+            app.fields.set(FieldId::Agent, &app.settings.user_agent.clone());
         }
-        s::AT_ONCE_M | s::AT_ONCE_P => {
-            st.max_concurrent = (st.max_concurrent as i64 + if code == s::AT_ONCE_P { 1 } else { -1 }).clamp(1, 32) as usize;
-            app.apply_settings(st);
+    }
+}
+
+fn flip(app: &mut App, f: impl Fn(&mut crate::prefs::Prefs) -> &mut bool) {
+    let b = f(&mut app.prefs);
+    *b = !*b;
+    app.save_prefs();
+}
+
+/// A row of the open list was chosen.
+fn pick(app: &mut App, n: usize) {
+    let Some(PopKind::Menu(items)) = app.popup.as_ref().map(|p| p.kind.clone()) else { return };
+    let Some(i) = items.get(n) else { return };
+    let focus = app.focus;
+    app.close_popup();
+    match i.pick.clone() {
+        Pick::Act(a) => {
+            let ids = app.sel.clone();
+            if a == Act::Details {
+                if let Some(id) = ids.first() {
+                    app.open_row(Some(*id));
+                }
+            } else {
+                app.act(a, &ids);
+            }
         }
-        s::CONN_M | s::CONN_P => {
-            st.connections = (st.connections as i64 + if code == s::CONN_P { 1 } else { -1 }).clamp(1, 32) as usize;
-            app.apply_settings(st);
+        Pick::Edit(k) => {
+            app.focus = focus;
+            edit(app, k);
         }
-        s::RESUME => {
-            st.resume_on_start = !st.resume_on_start;
-            app.apply_settings(st);
-        }
-        s::AUTO_RETRY => {
-            st.auto_retry = !st.auto_retry;
-            app.apply_settings(st);
-        }
-        s::RETRY_M | s::RETRY_P => {
-            st.auto_retry_max = (st.auto_retry_max as i64 + if code == s::RETRY_P { 1 } else { -1 }).clamp(0, 999) as u32;
-            app.apply_settings(st);
-        }
-        s::AWAKE => {
-            st.keep_awake = !st.keep_awake;
-            app.apply_settings(st);
-        }
-        s::ASK => {
-            app.prefs.ask_each = !app.prefs.ask_each;
+        Pick::Sort(s) => {
+            app.prefs.sort = s.key().into();
             app.save_prefs();
         }
-        s::EXT_DIR => {
-            if let Some(d) = app.sys.extension_dir() {
-                app.sys.open(&d);
+        Pick::Dir(id, d) => {
+            if let Some(c) = app.card_mut(id) {
+                c.dir = d;
             }
         }
-        s::TEST => {
-            let tag = app.tag();
-            app.proxy_test = Some((tag, None));
-            let p = app.settings.proxy.clone();
-            app.be.test_proxy(p, tag);
-        }
-        s::SMART => {
-            st.smart_route = !st.smart_route;
-            app.apply_settings(st);
-        }
-        s::ADV => app.adv_open = !app.adv_open,
-        s::UA_RESET => {
-            st.user_agent = rdm_core::Settings::default().user_agent;
-            let ua = st.user_agent.clone();
-            app.apply_settings(st);
-            app.fields.set(FieldId::UserAgent, &ua);
-        }
-        // the schedule popover
-        sch::ON => {
-            st.schedule.enabled = !st.schedule.enabled;
-            app.apply_settings(st);
-        }
-        sch::START_MINUS | sch::START_PLUS => {
-            let d: i32 = if code == sch::START_PLUS { 15 } else { -15 };
-            st.schedule.start_minute = ((st.schedule.start_minute as i32 + d).rem_euclid(1440)) as u16;
-            app.apply_settings(st);
-        }
-        sch::STOP_ON => {
-            st.schedule.stop_minute = match st.schedule.stop_minute {
-                Some(_) => None,
-                None => Some((st.schedule.start_minute + 360) % 1440),
-            };
-            app.apply_settings(st);
-        }
-        sch::STOP_MINUS | sch::STOP_PLUS => {
-            let d: i32 = if code == sch::STOP_PLUS { 15 } else { -15 };
-            let cur = st.schedule.stop_minute.unwrap_or((st.schedule.start_minute + 360) % 1440);
-            st.schedule.stop_minute = Some(((cur as i32 + d).rem_euclid(1440)) as u16);
-            app.apply_settings(st);
-        }
-        c if (sch::DAY0..sch::DAY0 + 7).contains(&c) => {
-            let d = rdm_core::Weekday::ALL[(c - sch::DAY0) as usize];
-            let mut days = if st.schedule.days.is_empty() { rdm_core::Weekday::ALL.to_vec() } else { st.schedule.days.clone() };
-            if let Some(p) = days.iter().position(|x| *x == d) {
-                if days.len() > 1 {
-                    days.remove(p);
+        Pick::ChooseDir(id) => app.out.push(Out::PickFolder(PickFor::Card(id))),
+        Pick::EndAction(a) => app.change(|s| s.later_end_action = a),
+        Pick::Tries(v) => app.change(|s| s.auto_retry_max = v),
+        Pick::MinPart(v) => app.change(|s| s.min_segment_size = v),
+        Pick::NetTries(v) => app.change(|s| s.max_retries = v),
+        Pick::Timeout(v) => app.change(|s| s.read_timeout_secs = v),
+        Pick::SaveEvery(v) => app.change(|s| s.checkpoint_secs = v),
+    }
+}
+
+/// The edit commands of the focused box: 0 undo, 1 cut, 2 copy, 3 paste, 4 delete, 5 select all.
+pub fn edit(app: &mut App, what: u8) {
+    let Some(f) = app.focus else { return };
+    let secret = f == FieldId::ProxyPass && !app.fields.map.get(&f).is_some_and(|s| s.shown);
+    let mut changed = false;
+    match what {
+        0 => changed = app.fields.map.get_mut(&f).is_some_and(|s| s.f.undo()),
+        1 | 2 => {
+            let text = app.fields.map.get(&f).map(|s| s.f.selected()).unwrap_or_default();
+            if !text.is_empty() && !secret {
+                app.sys.set_clipboard(&text);
+                if what == 1 {
+                    if let Some(s) = app.fields.map.get_mut(&f) {
+                        s.f.delete_sel();
+                    }
+                    changed = true;
                 }
-            } else {
-                days.push(d);
-            }
-            days.sort_by_key(|x| rdm_core::Weekday::ALL.iter().position(|y| y == x));
-            st.schedule.days = if days.len() == 7 { vec![] } else { days };
-            app.apply_settings(st);
-        }
-        sch::END => {
-            let anchor = app.anchor_rect.get(&Hit::Set(sch::END)).copied();
-            app.popup = Some(crate::app::PopupState { p: Popup::Drop(DropId::LaterEnd), anchor: anchor.unwrap_or_default(), t0: anim::now() });
-        }
-        _ => {}
-    }
-}
-
-fn set_idx(app: &mut App, g: u16, i: usize) {
-    match g {
-        s::G_SECTION => {
-            app.blur();
-            app.settings_sec = i.min(3);
-            app.settings_scroll = 0.0;
-        }
-        s::G_THEME => app.set_theme_mode([rdm_core::Theme::System, rdm_core::Theme::Light, rdm_core::Theme::Dark][i.min(2)]),
-        s::G_ACCENT => app.set_accent(i),
-        s::G_BROWSER => {
-            if !app.sys.register_bridge() {
-                let m = if app.lang.fa() { "پل مرورگر پیدا نشد؛ RDM را دوباره نصب کنید" } else { "The browser bridge is missing; reinstall RDM" };
-                app.error(m);
-            } else if let Some(d) = app.sys.extension_dir() {
-                let sub = d.join(if i == 1 { "edge" } else { "chrome" });
-                app.sys.open(if sub.exists() { &sub } else { &d });
             }
         }
-        s::G_PROXY => {
-            let (_, host, user, pass) = proxy_parts(&app.settings.proxy);
-            let mut st = app.settings.clone();
-            let host = if i >= 2 && host.is_empty() { app.fields.text(FieldId::ProxyHost) } else { host };
-            st.proxy = if i >= 2 && host.trim().is_empty() {
-                // nothing to connect to yet: keep the choice, the address comes next
-                proxy_from(i, "127.0.0.1:10809", &user, &pass)
-            } else {
-                proxy_from(i, &host, &user, &pass)
-            };
-            let (_, h2, ..) = proxy_parts(&st.proxy);
-            app.apply_settings(st);
-            app.fields.set(FieldId::ProxyHost, &h2);
-            app.proxy_test = None;
-        }
-        _ => {}
-    }
-}
-
-pub fn double_click(app: &mut App, hit: Hit) {
-    if let Hit::Row(id) = hit {
-        app.double_click_row(id);
-    }
-}
-
-pub fn right_click(app: &mut App, hit: Hit, x: f32, y: f32) {
-    let anchor = crate::gfx::R::new(x, y, 1.0, 1.0);
-    match hit {
-        Hit::Row(id) | Hit::RowMain(id) | Hit::RowMore(id) => {
-            if !app.sel.contains(&id) {
-                app.sel = vec![id];
+        3 => {
+            if let Some(text) = app.sys.clipboard() {
+                // a link pasted into the box needs no Enter
+                if f == FieldId::Add && app.add_text(&text) {
+                    return;
+                }
+                let text = if matches!(f, FieldId::CardSum(_) | FieldId::DetSum | FieldId::DetLink) { text.trim().to_string() } else { text };
+                changed = app.fields.map.get_mut(&f).is_some_and(|s| s.f.type_in(&text, 4000));
             }
-            app.popup = Some(crate::app::PopupState { p: Popup::RowMenu(id), anchor, t0: anim::now() });
         }
-        Hit::Field(f) => {
-            app.focus_field(f);
-            app.popup = Some(crate::app::PopupState { p: Popup::EditMenu(f), anchor, t0: anim::now() });
+        4 => {
+            if let Some(s) = app.fields.map.get_mut(&f) {
+                s.f.delete_sel();
+            }
+            changed = true;
         }
-        _ => {}
+        _ => {
+            if let Some(s) = app.fields.map.get_mut(&f) {
+                s.f.select_all();
+            }
+        }
     }
-}
-
-pub fn wheel(app: &mut App, hit: Option<Hit>, delta: f32) {
-    app.scroll_t = anim::now();
-    if app.settings_open {
-        app.settings_scroll = (app.settings_scroll - delta).max(0.0);
-        return;
-    }
-    if matches!(hit, Some(Hit::Scroll | Hit::Row(_) | Hit::RowMain(_) | Hit::RowMore(_) | Hit::Detail(..) | Hit::Field(_))) || hit.is_none() {
-        let i = page_i(app.page);
-        app.scroll[i] = (app.scroll[i] - delta).clamp(0.0, app.scroll_max[i]);
-    }
-}
-
-/// A typed character (WM_CHAR). True when a field took it.
-pub fn char_in(app: &mut App, c: char) -> bool {
-    let Some(f) = app.focus else { return false };
-    let st = app.fields.get(f, String::new);
-    let before = st.f.text.clone();
-    match c {
-        '\u{8}' => {
-            st.f.key(VK_BACK, false, false);
-        }
-        '\u{7f}' => {
-            st.f.key(VK_BACK, true, false);
-        }
-        c if !c.is_control() => {
-            st.f.type_in(&c.to_string(), f.max());
-        }
-        _ => return false,
-    }
-    st.last_input = anim::now();
-    if st.f.text != before {
-        app.field_changed(f);
-    }
-    true
-}
-
-/// An editing key in the focused field (the EDIT rules plus the clipboard). None when it is not one.
-fn field_key(app: &mut App, f: FieldId, vk: u16, m: Mods) -> Option<bool> {
-    let copy = m.ctrl && !m.shift && (vk == 0x43 || vk == VK_INSERT);
-    let cut = (m.ctrl && !m.shift && vk == 0x58) || (m.shift && !m.ctrl && vk == VK_DELETE && app.fields.map.get(&f).is_some_and(|s| s.f.has_sel()));
-    let paste = (m.ctrl && !m.shift && vk == 0x56) || (m.shift && !m.ctrl && vk == VK_INSERT);
-    let clip = if paste { app.sys.clipboard() } else { None };
-    let st = app.fields.get(f, String::new);
-    let before = st.f.text.clone();
-    if copy || cut {
-        if f.secret() || !st.f.has_sel() {
-            return Some(false);
-        }
-        let sel = st.f.selected();
-        if cut {
-            st.f.delete_sel();
-        }
-        app.sys.set_clipboard(&sel);
-    } else if paste {
-        let t = clip.unwrap_or_default();
-        // the omnibox keeps every pasted link (one per line); others take the first line, as a one-line EDIT does
-        let text = if f == FieldId::Omni { t.split(['\r', '\n']).filter(|l| !l.trim().is_empty()).collect::<Vec<_>>().join(" ") } else { t.split(['\r', '\n']).next().unwrap_or_default().to_string() };
-        st.f.type_in(&text, f.max());
-    } else if !st.f.key(vk, m.ctrl, m.shift) {
-        return None;
-    }
-    let st = app.fields.get(f, String::new);
-    st.last_input = anim::now();
-    let changed = st.f.text != before;
     if changed {
         app.field_changed(f);
-        if paste && f == FieldId::Omni {
-            app.omni_changed = 0.0;
-            app.omni_links_changed();
-        }
     }
-    Some(changed)
 }
 
-/// A key press (WM_KEYDOWN) in the main window. True when used.
-pub fn key(app: &mut App, vk: u16, m: Mods) -> bool {
-    // a field holds the keys
-    if let Some(f) = app.focus {
-        match vk {
-            VK_RETURN => {
-                enter_in_field(app, f, m);
-                return true;
+pub fn right_click(app: &mut App, h: Hit, x: f32, y: f32, win: Win) {
+    let t = app.t();
+    match h {
+        Hit::Field(f) | Hit::FieldClear(f) => {
+            if app.focus != Some(f) {
+                app.focus_field(f);
             }
-            VK_ESCAPE => {
-                if app.popup.is_some() {
-                    app.close_popup();
-                    if matches!(f, FieldId::NewLink(_) | FieldId::Rename(_) | FieldId::CustomLimit) {
-                        app.blur();
-                    }
-                } else if f == FieldId::Omni && !app.fields.text(f).is_empty() {
-                    app.fields.set(f, "");
-                    app.field_changed(f);
-                    app.omni_add = None;
-                } else {
-                    app.blur();
+            let (sel, undo, empty) = app.fields.map.get(&f).map(|s| (s.f.has_sel(), s.f.can_undo(), s.f.text.is_empty())).unwrap_or_default();
+            let secret = f == FieldId::ProxyPass && !app.fields.map.get(&f).is_some_and(|s| s.shown);
+            let clip = app.sys.clipboard().is_some();
+            let mut v = vec![];
+            // only what can be done now
+            if undo {
+                v.push(Item::new(ic::UNDO, t.m_undo, Pick::Edit(0)).keys("Ctrl+Z"));
+            }
+            if sel && !secret {
+                v.push(Item::new(ic::CUT, t.m_cut, Pick::Edit(1)).keys("Ctrl+X"));
+                v.push(Item::new(ic::COPY, t.m_copy, Pick::Edit(2)).keys("Ctrl+C"));
+            }
+            if clip {
+                v.push(Item::new(ic::PASTE, t.m_paste, Pick::Edit(3)).keys("Ctrl+V"));
+            }
+            if sel {
+                v.push(Item::new(ic::TRASH, t.m_delete, Pick::Edit(4)).keys("Del"));
+            }
+            if !empty {
+                v.push(Item::new(ic::ALL, t.m_all, Pick::Edit(5)).keys("Ctrl+A"));
+            }
+            if !v.is_empty() {
+                let foc = app.focus;
+                app.show_popup(PopKind::Menu(v), h, Some((x, y)), win);
+                app.focus = foc;
+            }
+        }
+        Hit::Row(id) | Hit::RowMain(id) | Hit::RowFolder(id) => {
+            app.blur();
+            if !app.sel.contains(&id) {
+                app.sel = vec![id];
+                app.sel_anchor = Some(id);
+            }
+            let ids = app.sel.clone();
+            let mut v = vec![];
+            if ids.len() == 1 && app.open != Some(id) {
+                v.push(Item::new(ic::INFO, t.details, Pick::Act(Act::Details)));
+            }
+            for a in app.acts(&ids) {
+                let (g, l, k) = app.act_look(a);
+                let mut i = Item::new(g, l, Pick::Act(a)).keys(k);
+                if matches!(a, Act::Remove | Act::RemoveFile) {
+                    i = i.danger();
                 }
+                if matches!(a, Act::Copy | Act::First | Act::Remove) {
+                    i = i.line();
+                }
+                v.push(i);
+            }
+            app.show_popup(PopKind::Menu(v), h, Some((x, y)), win);
+        }
+        _ => {}
+    }
+}
+
+pub fn wheel(app: &mut App, hit: Option<Hit>, by: f32) {
+    if let Some(Hit::Clock(k) | Hit::ClockStep(k, _)) = hit {
+        app.step_clock(k, if by > 0.0 { 1 } else { -1 });
+        return;
+    }
+    if let Some(Hit::Card(id, _)) = hit
+        && let Some(c) = app.card_mut(id)
+        && c.many()
+        && crate::card::list_max(c) > 1.0
+    {
+        c.scroll = (c.scroll - by).clamp(0.0, crate::card::list_max(c));
+        return;
+    }
+    if app.popup_open() {
+        return;
+    }
+    let p = app.page.index();
+    app.scroll[p] = (app.scroll[p] - by).clamp(0.0, app.scroll_max[p]);
+    app.scroll_t = anim::now();
+}
+
+// ------------------------------------------------------------------------------------------------ keys
+
+pub fn open_search(app: &mut App) {
+    if app.page == Page::Settings {
+        app.go(app.page_back);
+    }
+    app.search_open = true;
+    app.focus_field(FieldId::Search);
+}
+
+pub fn close_search(app: &mut App) {
+    app.search_open = false;
+    if app.focus == Some(FieldId::Search) {
+        app.focus = None;
+    }
+    app.fields.set(FieldId::Search, "");
+}
+
+/// A key in the main window or in a question window. True when it was used.
+pub fn key(app: &mut App, k: u16, m: Mods, win: Win) -> bool {
+    // an open list takes the arrows
+    if app.popup_open() {
+        match k {
+            vk::ESCAPE => {
+                app.close_popup();
                 return true;
             }
-            VK_TAB => return false,
+            vk::UP | vk::DOWN | vk::RETURN => {
+                let p = app.popup.as_mut().unwrap_or_else(|| unreachable!());
+                if let PopKind::Menu(v) = &p.kind {
+                    let n = v.len();
+                    if k == vk::RETURN {
+                        if let Some(c) = p.cur {
+                            pick(app, c);
+                        }
+                    } else {
+                        p.cur = Some(match (p.cur, k == vk::DOWN) {
+                            (None, true) => 0,
+                            (None, false) => n - 1,
+                            (Some(c), true) => (c + 1) % n,
+                            (Some(c), false) => (c + n - 1) % n,
+                        });
+                    }
+                    return true;
+                }
+            }
             _ => {}
         }
-        if m.alt {
-            return false;
-        }
-        if field_key(app, f, vk, m).is_some() {
-            return true;
-        }
-        // the field takes every plain key (letters come as WM_CHAR)
-        if !m.ctrl {
-            return matches!(vk, 0x30..=0x5A | VK_SPACE);
+    }
+    // everywhere
+    if m.ctrl && !m.alt && !m.shift {
+        let page = match k {
+            0x31 => Some(Page::Now),
+            0x32 => Some(Page::Later),
+            0x33 => Some(Page::Finished),
+            vk::COMMA => Some(Page::Settings),
+            _ => None,
+        };
+        if win == Win::Main {
+            if let Some(p) = page {
+                app.go(p);
+                return true;
+            }
+            match k {
+                0x46 => {
+                    open_search(app);
+                    return true;
+                }
+                0x4E => {
+                    if matches!(app.page, Page::Settings | Page::Finished) {
+                        app.go(Page::Now);
+                    }
+                    if app.card.is_none() {
+                        app.focus_field(FieldId::Add);
+                    }
+                    return true;
+                }
+                _ => {}
+            }
         }
     }
-    let t_ctrl = m.ctrl && !m.alt;
-    match (vk, t_ctrl, m.shift, m.alt) {
-        (0x31, true, _, _) => app.go(Page::Queue),
-        (0x32, true, _, _) => app.go(Page::Finished),
-        (0xBC, true, _, _) => {
-            if app.settings_open {
-                app.close_settings()
+    if let Some(f) = app.focus {
+        return field_key(app, f, k, m, win);
+    }
+    if let Win::Ask(id) = win {
+        return match k {
+            vk::RETURN => {
+                app.finish_card(id, StartMode::Now);
+                true
+            }
+            vk::ESCAPE => {
+                app.decline(id);
+                true
+            }
+            _ => false,
+        };
+    }
+    let sel = app.sel.clone();
+    let one = sel.last().copied();
+    match k {
+        0x56 if m.ctrl => {
+            // paste anywhere adds
+            let ok = app.sys.clipboard().is_some_and(|c| app.add_text(&c));
+            if !ok {
+                if matches!(app.page, Page::Settings | Page::Finished) {
+                    app.go(Page::Now);
+                }
+                app.focus_field(FieldId::Add);
+                let e = app.t().not_link;
+                app.fields.fail(FieldId::Add, e);
+            }
+        }
+        0x41 if m.ctrl => {
+            app.open_row(None);
+            app.sel = app.order();
+        }
+        0x43 if m.ctrl => app.act(Act::Copy, &sel),
+        0x5A if m.ctrl => app.undo_remove(),
+        vk::UP | vk::DOWN if m.alt => move_in_line(app, if k == vk::UP { -1 } else { 1 }),
+        vk::HOME if m.alt => app.act(Act::First, &sel),
+        vk::END if m.alt => app.act(Act::Last, &sel),
+        vk::UP => app.move_cursor(-1, m.shift),
+        vk::DOWN => app.move_cursor(1, m.shift),
+        vk::PRIOR => app.move_cursor(-8, m.shift),
+        vk::NEXT => app.move_cursor(8, m.shift),
+        vk::HOME => app.move_cursor(i32::MIN / 2, m.shift),
+        vk::END => app.move_cursor(i32::MAX / 2, m.shift),
+        vk::SPACE if app.page != Page::Finished => app.act(Act::Main, &sel),
+        vk::RETURN => {
+            if let Some(c) = app.card.as_ref().filter(|c| c.leave.is_none()).map(|c| (c.id, c.later)) {
+                app.finish_card(c.0, if c.1 { StartMode::Later } else { StartMode::Now });
+                return true;
+            }
+            let Some(id) = one else { return false };
+            if app.state(id) == Some(RowState::Done) {
+                app.act(Act::Open, &[id]);
             } else {
-                app.open_settings()
+                app.open_row(if app.open == Some(id) { None } else { Some(id) });
             }
         }
-        (0x56, true, false, _) | (VK_INSERT, false, true, _) => {
-            if app.settings_open {
-                app.close_settings();
-            }
-            app.paste_to_omni();
-        }
-        (0x46, true, _, _) | (0x4C, true, _, _) => {
-            if app.settings_open {
-                app.close_settings();
-            }
-            app.focus_field(FieldId::Omni);
-            app.fields.get(FieldId::Omni, String::new).f.select_all();
-        }
-        (0x41, true, _, _) => app.select_all(),
-        (0x43, true, _, _) => {
-            if let Some(id) = app.sel.last().copied() {
-                app.copy_link(id);
+        vk::F2 => {
+            let Some(id) = one else { return false };
+            if app.acts(&[id]).contains(&Act::Rename) {
+                app.act(Act::Rename, &[id]);
             }
         }
-        (0x5A, true, _, _) => app.undo_remove(),
-        (VK_ESCAPE, ..) => {
-            if app.popup.is_some() {
-                app.close_popup();
-            } else if app.expanded.is_some() {
-                app.expanded = None;
+        vk::DELETE => app.act(if m.shift { Act::RemoveFile } else { Act::Remove }, &sel),
+        vk::APPS => return menu_key(app),
+        vk::F10 if m.shift => return menu_key(app),
+        vk::ESCAPE => {
+            if app.card.as_ref().is_some_and(|c| c.leave.is_none()) {
+                app.close_card();
+            } else if app.open.is_some() {
+                app.open_row(None);
             } else if !app.sel.is_empty() {
                 app.sel.clear();
-            } else if app.settings_open {
-                app.close_settings();
-            } else if !app.query().is_empty() {
-                app.fields.set(FieldId::Omni, "");
-                app.field_changed(FieldId::Omni);
+            } else if app.search_open {
+                close_search(app);
+            } else if app.page == Page::Settings {
+                app.go(app.page_back);
             } else {
                 return false;
             }
         }
-        (VK_DELETE, false, shift, false) => {
-            if !app.sel.is_empty() && !app.settings_open {
-                app.remove_file = shift;
-                let ids = app.sel.clone();
-                let anchor = ids.last().map(|id| Hit::RowMore(*id)).unwrap_or(Hit::Nothing);
-                app.open_popup(Popup::Remove(ids), anchor);
-            }
-        }
-        (VK_SPACE, false, _, false) => {
-            if !app.sel.is_empty() {
-                app.pause_or_resume_sel();
-            }
-        }
-        (VK_RETURN, ctrl, _, false) => {
-            if let Some(id) = app.sel.last().copied()
-                && let Some(i) = app.info(id).cloned()
-            {
-                if ctrl {
-                    if let Some(p) = &i.path {
-                        app.sys.show_in_folder(p);
-                    }
-                } else if model::row_state(&i) == RowState::Done {
-                    if let Some(p) = &i.path {
-                        app.sys.open(p);
-                    }
-                } else {
-                    app.expanded = if app.expanded == Some(id) { None } else { Some(id) };
-                }
-            }
-        }
-        (VK_F2, false, _, _) => {
-            if let Some(id) = app.sel.last().copied() {
-                detail(app, id, act::RENAME);
-            }
-        }
-        (VK_UP, false, _, true) | (VK_DOWN, false, _, true) => {
-            if let Some(id) = app.sel.last().copied() {
-                app.reorder(id, if vk == VK_UP { -1 } else { 1 });
-            }
-        }
-        (VK_UP, false, _, false) => app.move_sel(-1),
-        (VK_DOWN, false, _, false) => app.move_sel(1),
-        (VK_HOME, false, _, false) => {
-            let i = page_i(app.page);
-            app.scroll[i] = 0.0;
-            app.scroll_t = anim::now();
-        }
-        (VK_END, false, _, false) => {
-            let i = page_i(app.page);
-            app.scroll[i] = app.scroll_max[i];
-            app.scroll_t = anim::now();
-        }
         _ => return false,
     }
     true
 }
 
-fn enter_in_field(app: &mut App, f: FieldId, m: Mods) {
-    match f {
-        FieldId::Omni => app.omni_submit(m.shift),
-        FieldId::NewLink(id) => apply_new_link(app, id),
-        FieldId::Rename(id) => apply_rename(app, id),
-        FieldId::AddName(cid, _) | FieldId::AddChecksum(cid) | FieldId::AddLimit(cid) => {
-            card_button(app, cid, if m.shift { btn::LATER } else { btn::DOWNLOAD });
+fn menu_key(app: &mut App) -> bool {
+    let Some((id, r)) = app.cursor().and_then(|id| app.rects.get(&id).map(|r| (id, *r))) else { return false };
+    right_click(app, Hit::Row(id), r.x + 70.0, r.y + 40.0, Win::Main);
+    true
+}
+
+/// Alt+arrows: one place up or down in the line.
+fn move_in_line(app: &mut App, by: i32) {
+    let Some(id) = app.cursor() else { return };
+    let st = app.state(id);
+    if !matches!(st, Some(RowState::Waiting | RowState::Later)) {
+        return;
+    }
+    let line: Vec<_> = app.order().into_iter().filter(|x| app.state(*x) == st).collect();
+    let Some(me) = line.iter().position(|x| *x == id) else { return };
+    let to = me as i32 + by;
+    if to < 0 || to as usize >= line.len() {
+        return;
+    }
+    let other = line[to as usize];
+    if let Some(at) = app.infos.iter().position(|i| i.id == other) {
+        if let Err(e) = app.be.move_to(id, at) {
+            app.error(&e);
         }
-        FieldId::CustomLimit => {
-            crate::settings_view::commit(app, f);
-            app.close_popup();
-            app.blur();
-        }
-        _ => {
-            crate::settings_view::commit(app, f);
-            app.blur();
-        }
+        app.refresh();
+        app.reveal(id);
     }
 }
 
-/// Keys in an Add window: Enter downloads, Shift+Enter puts it on the Later list, Esc cancels.
-pub fn ask_key(app: &mut App, card: u64, vk: u16, m: Mods) -> bool {
-    if app.popup.is_some() && vk == VK_ESCAPE {
-        app.close_popup();
+fn field_key(app: &mut App, f: FieldId, k: u16, m: Mods, win: Win) -> bool {
+    if m.ctrl && !m.alt {
+        let what = match k {
+            0x58 => Some(1),
+            0x43 => Some(2),
+            0x56 => Some(3),
+            _ => None,
+        };
+        if let Some(w) = what {
+            edit(app, w);
+            return true;
+        }
+    }
+    if m.shift && k == vk::DELETE && app.fields.map.get(&f).is_some_and(|s| s.f.has_sel()) {
+        edit(app, 1);
         return true;
     }
-    match vk {
-        VK_RETURN => {
-            card_button(app, card, if m.shift { btn::LATER } else { btn::DOWNLOAD });
-            true
-        }
-        VK_ESCAPE => {
-            decline_ask(app, card);
-            true
-        }
-        _ => {
-            if let Some(f) = app.focus {
-                if field_key(app, f, vk, m).is_some() {
-                    return true;
+    match k {
+        vk::RETURN => {
+            match f {
+                FieldId::Add => app.add_typed(),
+                FieldId::Search => {
+                    app.focus = None;
+                    app.move_cursor(0, false);
                 }
-                return !m.ctrl && matches!(vk, 0x30..=0x5A | VK_SPACE);
+                FieldId::CardName(id) | FieldId::CardLimit(id) | FieldId::CardSum(id) => {
+                    let later = app.card_ref(id).is_some_and(|c| c.later);
+                    app.finish_card(id, if later { StartMode::Later } else { StartMode::Now });
+                }
+                FieldId::DetName => app.blur(),
+                FieldId::DetLink => app.save_link(),
+                FieldId::DetSum => app.save_checksum(),
+                FieldId::Limit => app.set_own_limit(),
+                FieldId::ProxyHost | FieldId::ProxyPort | FieldId::ProxyUser | FieldId::ProxyPass => app.test_proxy(),
+                FieldId::Agent => app.blur(),
             }
-            false
+            return true;
         }
+        vk::ESCAPE => {
+            match f {
+                FieldId::Search => close_search(app),
+                FieldId::Add => {
+                    app.fields.set(f, "");
+                    app.focus = None;
+                }
+                FieldId::CardName(id) | FieldId::CardLimit(id) | FieldId::CardSum(id) => {
+                    if matches!(win, Win::Ask(_)) { app.decline(id) } else { app.close_card() }
+                }
+                FieldId::DetName | FieldId::DetLink | FieldId::DetSum => {
+                    // what was typed is given up
+                    if let Some(id) = app.open {
+                        app.focus = None;
+                        app.open = None;
+                        app.open_row(Some(id));
+                    }
+                }
+                FieldId::Limit => app.close_popup(),
+                _ => app.blur(),
+            }
+            return true;
+        }
+        // from the search box straight into the list
+        vk::DOWN if f == FieldId::Search => {
+            app.focus = None;
+            app.move_cursor(0, false);
+            return true;
+        }
+        _ => {}
+    }
+    let Some(s) = app.fields.map.get_mut(&f) else { return false };
+    let before = s.f.text.clone();
+    let used = s.f.key(k, m.ctrl, m.shift);
+    if s.f.text != before {
+        app.field_changed(f);
+    }
+    // other letters come as text; the list must not act on them
+    used || !(m.ctrl || m.alt)
+}
+
+/// A typed character.
+pub fn char_in(app: &mut App, c: char, kb: Option<Hit>) -> bool {
+    if c.is_control() {
+        return false;
+    }
+    if let Some(f) = app.focus {
+        let max = if f == FieldId::ProxyPort { 5 } else { 4000 };
+        let ok = app.fields.map.get_mut(&f).is_some_and(|s| s.f.type_in(&c.to_string(), max));
+        if ok {
+            app.field_changed(f);
+        }
+        return ok;
+    }
+    // digits on the clock: two of them set the number
+    if let Some(Hit::Clock(k)) = kb
+        && let Some(d) = crate::fmt::latin_digits(&c.to_string()).parse::<u8>().ok()
+    {
+        let top = if k % 2 == 0 { 23 } else { 59 };
+        let old = app.clock_typed.take().filter(|x| x.0 == k).map(|x| x.1).unwrap_or_default();
+        let s = format!("{old}{d}");
+        let v: i32 = s.parse().unwrap_or(0);
+        if v <= top {
+            app.set_clock(k, v);
+            if s.len() < 2 {
+                app.clock_typed = Some((k, s));
+            }
+        }
+        return true;
+    }
+    false
+}
+
+/// Keys on a focused clock number.
+pub fn clock_key(app: &mut App, which: u8, k: u16) -> bool {
+    match k {
+        vk::UP => app.step_clock(which, 1),
+        vk::DOWN => app.step_clock(which, -1),
+        _ => return false,
+    }
+    true
+}
+
+pub fn double_click(app: &mut App, h: Hit) {
+    if let Hit::Row(id) = h
+        && app.state(id) == Some(RowState::Done)
+    {
+        app.act(Act::Open, &[id]);
     }
 }
 
-impl App {
-    /// An Add window for links from inside the app (tray "Paste link").
-    pub fn open_ask_local(&mut self, links: Vec<String>) {
-        if links.is_empty() {
-            return;
-        }
-        let card = self.new_card(links, None, vec![], false);
-        let id = card.id;
-        self.asks.push((card, id));
-        self.ask_local.push(id);
-        self.out.push(Out::OpenAsk(id));
-    }
-}
-
-pub fn start_mode(later: bool, paused: bool) -> StartMode {
-    if later {
-        StartMode::Later
-    } else if paused {
-        StartMode::Paused
-    } else {
-        StartMode::Now
-    }
-}

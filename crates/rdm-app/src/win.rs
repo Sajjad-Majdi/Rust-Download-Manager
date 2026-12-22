@@ -1,8 +1,5 @@
-//! The Windows side: the main window with its own title bar (snap layouts kept on Maximize), the Add windows, the
-//! tray panel and tray menu (see-through DirectComposition popups that draw their own shadow), the tray icon with
-//! its progress ring, notifications, taskbar progress, keys, IME, the clipboard and dropped links. One UI thread;
-//! frames come from the compositor's clock only while something moves, so an idle window costs nothing.
-//! The frame clock and the custom frame follow Rust Taskbar and Rust File Explorer.
+//! The windows: message loop, frame clock, the custom title bar, small see-through windows, tray icon,
+//! notifications, taskbar progress and input. What is on them comes from view.rs and tray_view.rs.
 
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -26,16 +23,16 @@ use windows::Win32::System::Ole::OleInitialize;
 use windows::core::{BOOL, w};
 
 use crate::anim::{self, Anims};
-use crate::app::{App, Out, Probe};
+use crate::app::{App, Out, PickFor, Probe, Win};
 use crate::backend::{Letter, Mail};
 use crate::fmt;
-use crate::frame::{self, Input};
 use crate::gfx::{Canvas, Dev, R, Swap};
-use crate::input::{self, Mods, Win};
+use crate::input::{self, Mods};
 use crate::model;
 use crate::theme::Theme;
-use crate::ui::{FieldId, Hit, hit_at};
-use crate::view::TITLE_H;
+use crate::ui::{FieldId, Hit, Input, hit_at};
+use crate::view::{self, TITLE_H};
+use crate::tray_view::{self, MARGIN};
 
 const WM_MOUSELEAVE: u32 = 0x02A3;
 const NIN_SELECT: u32 = 0x0400;
@@ -47,10 +44,9 @@ const WM_APP_FRAME: u32 = WM_APP + 2;
 const WM_APP_TRAY: u32 = WM_APP + 3;
 const T_WAKE: usize = 1;
 const T_TRAY: usize = 2;
-const T_TRAYPANEL: usize = 3;
+const T_BATCH: usize = 3;
 const T_TESTANSWER: usize = 4;
 const ASK_W: f32 = 520.0;
-const ASK_M: f32 = 18.0;
 
 static MAIN_HWND: AtomicIsize = AtomicIsize::new(0);
 static ANIM_ON: AtomicBool = AtomicBool::new(false);
@@ -175,8 +171,8 @@ struct Surf {
     kind: Kind,
     tracking: bool,
     shown: bool,
-    want_h: f32,
-    drag_field: Option<FieldId>,
+    hover_t: f64,
+    drag_field: bool,
     active: bool,
 }
 
@@ -201,8 +197,8 @@ impl Surf {
             kind,
             tracking: false,
             shown: false,
-            want_h: 0.0,
-            drag_field: None,
+            hover_t: 0.0,
+            drag_field: false,
             active: false,
         })
     }
@@ -226,6 +222,7 @@ enum Fx {
     CloseAsk(u64),
     ResizeAsk(u64, f32),
     OpenTray(bool),
+    Pick(PickFor),
     CloseTray,
     Quit,
 }
@@ -311,8 +308,8 @@ pub fn run_with(s: Start, asks: Vec<u64>) -> windows::core::Result<()> {
     anim::set_reduced(reduced_motion());
     let dev: &'static Dev = Box::leak(Box::new(Dev::new()?));
     let inst = unsafe { GetModuleHandleW(None)? };
-    let icon = crate::trayicon::app_icon(dev, 32).unwrap_or_default();
-    let icon_sm = crate::trayicon::app_icon(dev, 16).unwrap_or_default();
+    let icon = crate::trayicon::app_icon(32).unwrap_or_default();
+    let icon_sm = crate::trayicon::app_icon(16).unwrap_or_default();
     unsafe {
         let wc = WNDCLASSEXW {
             cbSize: size_of::<WNDCLASSEXW>() as u32,
@@ -453,8 +450,7 @@ fn run_fx(fx: Vec<Fx>) {
                 }
                 with_shell(|sh| {
                     sh.main.shown = true;
-                    sh.app.first_paint = anim::now();
-                    sh.main.a.forget(anim::key("intro"));
+                    sh.app.look_at_clipboard();
                     sh.paint_main();
                 });
             }
@@ -494,12 +490,12 @@ fn run_fx(fx: Vec<Fx>) {
                     let mut rc = RECT::default();
                     unsafe {
                         let _ = GetWindowRect(h, &mut rc);
-                        let nh = ((hh + ASK_M * 2.0) * s) as i32;
+                        let nh = ((hh + MARGIN * 2.0) * s) as i32;
                         let _ = SetWindowPos(h, None, rc.left, rc.top, rc.right - rc.left, nh, SWP_NOZORDER | SWP_NOACTIVATE);
                     }
                     with_shell(|sh| {
                         if let Some(p) = sh.pops.iter_mut().find(|p| p.kind == Kind::Ask(card)) {
-                            p.size.1 = hh + ASK_M * 2.0;
+                            p.size.1 = hh + MARGIN * 2.0;
                         }
                     });
                 }
@@ -509,7 +505,6 @@ fn run_fx(fx: Vec<Fx>) {
                 let hs: Vec<HWND> = with_shell(|sh| {
                     let v: Vec<HWND> = sh.pops.iter().filter(|p| matches!(p.kind, Kind::Tray { .. })).map(|p| p.hwnd).collect();
                     sh.pops.retain(|p| !matches!(p.kind, Kind::Tray { .. }));
-                    sh.app.tray_open = None;
                     v
                 })
                 .unwrap_or_default();
@@ -518,6 +513,15 @@ fn run_fx(fx: Vec<Fx>) {
                         let _ = DestroyWindow(h);
                     }
                 }
+            }
+            Fx::Pick(f) => {
+                // the system dialog runs its own message loop: nothing of ours may be held meanwhile
+                let start = with_shell(|sh| sh.app.settings.download_dir.clone()).unwrap_or_default();
+                let p = if offscreen() { None } else { crate::os::pick_folder(&start) };
+                with_shell(|sh| {
+                    sh.app.picked(f, p);
+                    start_anim();
+                });
             }
             Fx::Quit => {
                 let h = HWND(MAIN_HWND.load(Ordering::SeqCst) as *mut _);
@@ -562,7 +566,7 @@ fn open_ask(card: u64) {
     let wa = work_area_at_cursor();
     let dpi = unsafe { GetDpiForSystem() } as f32 / 96.0;
     let w = (ASK_W * dpi) as i32;
-    let h = ((300.0 + ASK_M * 2.0) * dpi) as i32;
+    let h = ((300.0 + MARGIN * 2.0) * dpi) as i32;
     let x = wa.left + (wa.right - wa.left - w) / 2;
     let y = wa.top + (wa.bottom - wa.top) / 3 - h / 3;
     let (ex, x, y) = if offscreen() { (WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, -20000, -19000) } else { (WS_EX_APPWINDOW | WS_EX_TOPMOST, x, y) };
@@ -596,7 +600,7 @@ fn open_ask(card: u64) {
         }
         with_shell(|sh| {
             // the name field has the keys, its stem selected
-            sh.app.focus_field(FieldId::AddName(card, 0));
+            sh.app.focus_field(FieldId::CardName(card));
             sh.paint_pop(hwnd);
         });
     }
@@ -615,12 +619,12 @@ fn open_tray(menu: bool) {
         }
     }
     let Some((w, h)) = with_shell(|sh| {
-        let m = crate::tray_view::MARGIN * 2.0;
+        let m = MARGIN * 2.0;
         if menu {
-            let (mw, mh) = crate::tray_view::menu_size(&sh.app);
+            let (mw, mh) = tray_view::menu_size(&sh.app);
             (mw + m, mh + m)
         } else {
-            (crate::tray_view::PANEL_W + m, crate::tray_view::panel_h(&sh.app).min(560.0) + m)
+            (tray_view::PANEL_W + m, tray_view::panel_h(&sh.app).max(420.0) + m)
         }
     }) else {
         return;
@@ -643,7 +647,6 @@ fn open_tray(menu: bool) {
         if let Some(mut s) = Surf::new(sh.dev, hwnd, Kind::Tray { menu, t0 }) {
             s.size = (pw as f32 / s.scale, ph as f32 / s.scale);
             sh.pops.push(s);
-            sh.app.tray_open = Some(t0);
         }
     });
     unsafe {
@@ -682,7 +685,7 @@ impl Shell {
     // painting
 
     fn input_of(s: &Surf) -> Input {
-        Input { size: s.size, hover: s.hover, pressed: s.pressed, kb_focus: s.kb_focus, mouse: s.mouse, active: s.active }
+        Input { size: s.size, hover: s.hover, pressed: s.pressed, kb_focus: s.kb_focus, mouse: s.mouse, active: s.active, hover_t: s.hover_t }
     }
 
     fn paint_main(&mut self) {
@@ -709,7 +712,7 @@ impl Shell {
         }
         let i = Self::input_of(s);
         s.cv.begin();
-        let p = frame::main(&mut self.app, &s.cv, &mut s.a, &i);
+        let p = view::main(&mut self.app, &s.cv, &mut s.a, &i);
         if !s.cv.end() || !sw.present() {
             s.swap = None;
         }
@@ -752,8 +755,9 @@ impl Shell {
         let i = Self::input_of(s);
         s.cv.begin();
         let (p, want) = match s.kind {
-            Kind::Ask(card) => frame::ask(&mut self.app, &s.cv, &mut s.a, &i, card, ASK_M),
-            Kind::Tray { menu, t0 } => (frame::tray(&mut self.app, &s.cv, &mut s.a, &i, menu, t0), 0.0),
+            Kind::Ask(card) => tray_view::ask(&mut self.app, &s.cv, &mut s.a, &i, card),
+            Kind::Tray { menu: true, t0 } => (tray_view::menu(&mut self.app, &s.cv, &mut s.a, &i, t0), 0.0),
+            Kind::Tray { t0, .. } => (tray_view::panel(&mut self.app, &s.cv, &mut s.a, &i, t0), 0.0),
             Kind::Main => return,
         };
         let _ = s.cv.end();
@@ -767,14 +771,12 @@ impl Shell {
         }
         s.hits = p.hits;
         s.ibeam = p.ibeam;
-        if let Kind::Ask(card) = s.kind
+        if matches!(s.kind, Kind::Ask(_))
             && want > 0.0
         {
-            s.want_h = want;
-            let cur = s.size.1 - ASK_M * 2.0;
+            let cur = s.size.1 - MARGIN * 2.0;
             // grow the window at once (the card grows inside it), shrink only once the card has settled
             if want > cur + 0.5 || (want < cur - 0.5 && !s.a.animating()) {
-                let _ = card;
                 // posted, so the resize never runs inside this paint
                 unsafe {
                     let _ = PostMessageW(Some(h), WM_APP_FRAME + 10, WPARAM(want as usize), LPARAM(0));
@@ -825,7 +827,7 @@ impl Shell {
     fn place_ime(&self) {
         // the IME window opens next to the omnibox / focused field
         let Some(f) = self.app.focus else { return };
-        let Some(r) = self.app.anchor_rect.get(&Hit::Field(f)).copied() else { return };
+        let Some(r) = self.app.anchors.get(&Hit::Field(f)).copied() else { return };
         unsafe {
             let himc = ImmGetContext(self.main.hwnd);
             if !himc.is_invalid() {
@@ -882,37 +884,47 @@ impl Shell {
             self.app.note_browser();
         }
         let links: Vec<String> = ask.items.iter().map(|i| i.url.clone()).collect();
-        let mut card = self.app.new_card_with_probe(links, first.referrer.clone(), first.headers.clone(), browser && ask.items.len() == 1, ask.probe.is_some());
+        let mut card = self.app.new_card(links, first.referrer.clone(), first.headers.clone(), ask.probe.is_some());
+        card.from_browser = browser;
+        card.source = rdm_core::Source {
+            kind: if browser {
+                rdm_core::SourceKind::Browser
+            } else if ask.by.is_some() {
+                rdm_core::SourceKind::Agent
+            } else {
+                rdm_core::SourceKind::Cli
+            },
+            by: ask.by.clone(),
+        };
+        let name = FieldId::CardName(card.id);
         if let Some(n) = first.file_name.as_deref().filter(|n| !n.is_empty()) {
-            self.app.fields.set(FieldId::AddName(card.id, 0), n);
-            card.links[0].named = true;
+            self.app.fields.set(name, n);
+            card.named = true;
         }
         if let Some(p) = ask.probe {
-            let probe_name = p.file_name.clone();
-            if card.links[0].named {
-                card.links[0].probe = Probe::Ok(rdm_core::FileProbe { file_name: self.app.fields.text(FieldId::AddName(card.id, 0)), ..p });
-            } else {
-                self.app.fields.set(FieldId::AddName(card.id, 0), &p.file_name);
-                card.links[0].probe = Probe::Ok(p);
+            if !card.named {
+                self.app.fields.set(name, &p.file_name);
             }
             if card.links.len() == 1 {
-                card.dups = self.app.be.find_duplicates(&card.links[0].url, Some(&probe_name));
+                card.dups = self.app.be.find_duplicates(&card.links[0].url, Some(&p.file_name));
             }
+            card.links[0].probe = Probe::Ok(p);
         }
         if let Some(d) = ask.options.folder.as_ref() {
             card.dir = Some(PathBuf::from(d));
         }
         // headless tests: answer at once, no window (offscreen tests: the window opens and answers itself)
         if let Some(ans) = self.test_answer.clone().filter(|_| !offscreen()) {
-            let reqs = match ans.as_str() {
-                "decline" => vec![],
-                a => self.app.add_from_card(&card, a == "later"),
-            };
+            let id = card.id;
+            self.app.asks.push(card);
+            let start = if ans == "later" { rdm_core::StartMode::Later } else { rdm_core::StartMode::Now };
+            let reqs = if ans == "decline" { vec![] } else { self.app.requests(id, start).unwrap_or_default() };
+            self.app.asks.retain(|c| c.id != id);
             let _ = tx.send(reqs);
             return None;
         }
         let id = card.id;
-        self.app.asks.push((card, id));
+        self.app.asks.push(card);
         self.senders.insert(id, tx);
         Some(Fx::OpenAsk(id))
     }
@@ -929,7 +941,7 @@ impl Shell {
                         self.batch_t = anim::now();
                         // finishes within a few seconds merge into one notification
                         unsafe {
-                            let _ = SetTimer(Some(self.main.hwnd), 77, 2500, None);
+                            let _ = SetTimer(Some(self.main.hwnd), T_BATCH, 2500, None);
                         }
                     }
                 }
@@ -953,12 +965,12 @@ impl Shell {
                 {
                     self.app.note_browser();
                     let n = model::display_name(&i);
-                    self.notify(tr.downloading_name, &n, None);
+                    self.notify(tr.downloading, &n, None);
                 }
             }
             Event::LaterFinished { finished, failed, action } => {
                 if self.app.prefs.notify_later {
-                    let body = format!("{} {}{}{} {}", fmt::int(finished as i64, self.app.lang), tr.finished, fmt::sep(self.app.lang), fmt::int(failed as i64, self.app.lang), tr.failed_n);
+                    let body = format!("{} {}{}{} {}", fmt::int(finished as i64, self.app.lang), tr.finished_n, fmt::sep(self.app.lang), fmt::int(failed as i64, self.app.lang), tr.failed_n);
                     self.notify(tr.later_summary, &body, None);
                 }
                 self.power(action, fx);
@@ -1005,7 +1017,7 @@ impl Shell {
             }
             k => {
                 let t = self.app.t();
-                let title = format!("{} {}", fmt::int(k as i64, self.app.lang), t.n_finished);
+                let title = format!("{} {}", fmt::int(k as i64, self.app.lang), t.finished_n);
                 let body = batch.iter().take(3).map(|b| b.0.clone()).collect::<Vec<_>>().join(", ");
                 let dir = batch[0].1.as_ref().and_then(|p| p.parent()).map(|p| p.to_path_buf());
                 self.notify(&title, &body, dir);
@@ -1156,11 +1168,11 @@ impl Shell {
                 let _ = tx.send(reqs);
             }
         }
-        // a sender that gave up: the card says so, then closes
-        for (card, id) in self.app.asks.iter_mut() {
-            if card.withdrawn.is_none() && self.senders.get(id).is_some_and(|tx| tx.is_closed()) {
+        // a sender that gave up: the form says so, then closes
+        for card in self.app.asks.iter_mut() {
+            if card.withdrawn.is_none() && self.senders.get(&card.id).is_some_and(|tx| tx.is_closed()) {
                 card.withdrawn = Some(anim::now());
-                self.senders.remove(id);
+                self.senders.remove(&card.id);
                 start_anim();
             }
         }
@@ -1194,18 +1206,19 @@ impl Shell {
                     start_anim();
                 }
                 Out::OpenAsk(card) => fx.push(Fx::OpenAsk(card)),
+                Out::PickFolder(f) => fx.push(Fx::Pick(f)),
+                Out::CloseTray => fx.push(Fx::CloseTray),
                 Out::CloseAsk(card) => {
                     if let Some(tx) = self.senders.remove(&card) {
                         let _ = tx.send(vec![]);
                     }
-                    self.app.asks.retain(|a| a.1 != card);
+                    self.app.asks.retain(|a| a.id != card);
                     self.app.ask_local.retain(|x| *x != card);
-                    if self.app.popup.as_ref().is_some_and(|p| matches!(p.p, crate::app::Popup::Drop(crate::app::DropId::AddFolder(c)) if c == card)) {
+                    if self.app.popup.as_ref().is_some_and(|p| p.win == Win::Ask(card)) {
                         self.app.popup = None;
                     }
                     fx.push(Fx::CloseAsk(card));
                 }
-                Out::Notify(t, b, p) => self.notify(&t, &b, p),
             }
         }
         self.confirm.store(self.app.prefs.ask_each, Ordering::Relaxed);
@@ -1238,20 +1251,17 @@ impl Shell {
             }
             s.tracking = true;
         }
-        let changed = hv != s.hover;
-        s.hover = hv;
-        let drag = if left_down { s.drag_field } else { None };
-        if let Some(f) = drag {
-            self.app.fptr = Some((x, false, 1));
-            let _ = f;
-            start_anim();
-        } else if changed {
+        if hv != s.hover {
+            s.hover = hv;
+            s.hover_t = anim::now();
             start_anim();
         }
-        if matches!(self.win_of(h), Win::Main) && self.app.settings_open.then_some(()).is_none() {
-            // the scrollbar wakes on the pointer near the right edge
-            start_anim();
+        let field = s.drag_field;
+        if left_down && (field || self.app.drag.is_some()) {
+            input::drag(&mut self.app, x, y);
         }
+        // tooltips, the scroll bar and edges follow the pointer
+        start_anim();
     }
 
     fn mouse_down(&mut self, h: HWND, x: f32, y: f32, dbl: bool) {
@@ -1259,21 +1269,17 @@ impl Shell {
         let Some(s) = self.surf(h) else { return };
         let hit = hit_at(&s.hits, x, y);
         s.pressed = hit;
-        s.kb_focus = None;
-        s.drag_field = None;
-        if let Some(Hit::Field(f)) = hit {
-            s.drag_field = Some(f);
-            unsafe {
-                SetCapture(h);
-            }
-            let m = mods();
-            input::field_press(&mut self.app, f, x, m.shift, if dbl { 2 } else { 0 });
-        } else if dbl {
-            input::double_click(&mut self.app, hit.unwrap_or(Hit::Nothing));
-        } else if hit.is_some() {
-            unsafe {
-                SetCapture(h);
-            }
+        s.kb_focus = match hit {
+            Some(Hit::Clock(_)) => hit,
+            _ => None,
+        };
+        s.drag_field = matches!(hit, Some(Hit::Field(_)));
+        unsafe {
+            SetCapture(h);
+        }
+        input::press(&mut self.app, hit, x, y, mods(), dbl);
+        if dbl && let Some(hh) = hit {
+            input::double_click(&mut self.app, hh);
         }
         let _ = win;
         start_anim();
@@ -1283,17 +1289,13 @@ impl Shell {
         let win = self.win_of(h);
         let Some(s) = self.surf(h) else { return vec![] };
         let pressed = s.pressed.take();
-        let field_drag = s.drag_field.take();
+        let field = std::mem::take(&mut s.drag_field);
         let hit = hit_at(&s.hits, x, y);
         unsafe {
             let _ = ReleaseCapture();
         }
-        if field_drag.is_some() {
-            if let Some(f) = self.app.focus
-                && let Some(st) = self.app.fields.map.get_mut(&f)
-            {
-                st.f.end_drag();
-            }
+        let dragged = input::release(&mut self.app);
+        if field || dragged {
             start_anim();
             return self.drain_out();
         }
@@ -1302,9 +1304,6 @@ impl Shell {
             && p == hh
         {
             input::click(&mut self.app, hh, mods(), win);
-            if matches!(win, Win::Tray | Win::TrayMenu) && !matches!(hh, Hit::Nothing) {
-                fx.push(Fx::CloseTray);
-            }
         } else if matches!(win, Win::Tray | Win::TrayMenu) && hit.is_none() {
             fx.push(Fx::CloseTray);
         }
@@ -1314,36 +1313,19 @@ impl Shell {
     }
 
     fn right_up(&mut self, h: HWND, x: f32, y: f32) {
+        let win = self.win_of(h);
         let Some(s) = self.surf(h) else { return };
         if let Some(hit) = hit_at(&s.hits, x, y) {
-            input::right_click(&mut self.app, hit, x, y);
+            input::right_click(&mut self.app, hit, x, y, win);
             start_anim();
         }
     }
 
     fn wheel(&mut self, h: HWND, delta: f32) {
-        let win = self.win_of(h);
         let Some(s) = self.surf(h) else { return };
-        let mouse = s.mouse;
-        let hit = hit_at(&s.hits, mouse.0, mouse.1);
-        if let Win::Ask(card) = win {
-            if let Some(c) = self.app.card_by_id_mut(card) {
-                let max = (c.links.len() as f32 * 40.0 - 240.0).max(0.0);
-                c.scroll = (c.scroll - delta).clamp(0.0, max);
-            }
-        } else if hit == Some(Hit::Scroll) && self.app.omni_add.as_ref().is_some_and(|c| c.links.len() > 1) && self.in_omni_card(mouse) {
-            if let Some(c) = self.app.omni_add.as_mut() {
-                let max = (c.links.len() as f32 * 40.0 - 240.0).max(0.0);
-                c.scroll = (c.scroll - delta).clamp(0.0, max);
-            }
-        } else {
-            input::wheel(&mut self.app, hit, delta);
-        }
+        let hit = hit_at(&s.hits, s.mouse.0, s.mouse.1);
+        input::wheel(&mut self.app, hit, delta);
         start_anim();
-    }
-
-    fn in_omni_card(&self, m: (f32, f32)) -> bool {
-        self.main.hits.iter().rev().any(|(r, h)| *h == Hit::Scroll && r.has(m.0, m.1) && r.y > TITLE_H + 20.0 && r.h < 400.0)
     }
 
     fn key_down(&mut self, h: HWND, vk: u16) -> (bool, Vec<Fx>) {
@@ -1355,18 +1337,21 @@ impl Shell {
             return (true, vec![]);
         }
         // Enter / Space on a focused control presses it
-        if let Some(s) = self.surf(h)
-            && let Some(f) = s.kb_focus
-            && (vk == VK_RETURN.0 || vk == VK_SPACE.0)
-            && !matches!(f, Hit::Field(_))
-        {
-            input::click(&mut self.app, f, m, win);
-            start_anim();
-            return (true, self.drain_out());
+        if let Some(f) = self.surf(h).and_then(|s| s.kb_focus) {
+            if let Hit::Clock(n) = f
+                && input::clock_key(&mut self.app, n, vk)
+            {
+                start_anim();
+                return (true, vec![]);
+            }
+            if (vk == VK_RETURN.0 || vk == VK_SPACE.0) && !matches!(f, Hit::Field(_) | Hit::Clock(_)) && !self.app.popup_open() {
+                input::click(&mut self.app, f, m, win);
+                start_anim();
+                return (true, self.drain_out());
+            }
         }
         let used = match win {
-            Win::Main => input::key(&mut self.app, vk, m),
-            Win::Ask(card) => input::ask_key(&mut self.app, card, vk, m),
+            Win::Main | Win::Ask(_) => input::key(&mut self.app, vk, m, win),
             Win::Tray | Win::TrayMenu => {
                 if vk == VK_ESCAPE.0 {
                     return (true, vec![Fx::CloseTray]);
@@ -1446,7 +1431,7 @@ fn hit_test_main(sh: &Shell, h: HWND, sx: i32, sy: i32) -> u32 {
     if y < TITLE_H {
         return match hit_at(&s.hits, x, y) {
             Some(Hit::WinMax) => HTMAXBUTTON,
-            Some(Hit::Caption) if sh.app.popup.is_none() => HTCAPTION,
+            Some(Hit::Caption) if !sh.app.popup_open() => HTCAPTION,
             _ => HTCLIENT,
         };
     }
@@ -1526,7 +1511,9 @@ unsafe extern "system" fn wndproc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
             }
             WM_NCLBUTTONDOWN if is_main => {
                 with_shell(|sh| {
-                    sh.app.popup = None;
+                    sh.app.close_popup();
+                    sh.app.blur();
+                    start_anim();
                 });
                 return DefWindowProcW(h, msg, wp, lp);
             }
@@ -1578,6 +1565,10 @@ unsafe extern "system" fn wndproc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                     if let Some(s) = sh.surf(h) {
                         s.active = active;
                     }
+                    if active && is_main && sh.main.shown {
+                        sh.app.look_at_clipboard();
+                        sh.app.be.check_files();
+                    }
                     start_anim();
                     !active && sh.pops.iter().any(|p| p.hwnd == h && matches!(p.kind, Kind::Tray { .. }))
                 })
@@ -1592,7 +1583,8 @@ unsafe extern "system" fn wndproc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                     let ibeam = with_shell(|sh| {
                         let s = sh.surf(h)?;
                         let (x, y) = s.mouse;
-                        Some(s.ibeam.iter().any(|r| r.has(x, y)) || s.drag_field.is_some())
+                        let over = matches!(s.hover, Some(Hit::Field(_)));
+                        Some((over && s.ibeam.iter().any(|r| r.has(x, y))) || s.drag_field)
                     })
                     .flatten()
                     .unwrap_or(false);
@@ -1666,7 +1658,8 @@ unsafe extern "system" fn wndproc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
             WM_CHAR => {
                 let c = char::from_u32(wp.0 as u32);
                 let used = with_shell(|sh| {
-                    let r = c.is_some_and(|c| input::char_in(&mut sh.app, c));
+                    let kb = sh.surf(h).and_then(|s| s.kb_focus);
+                    let r = c.is_some_and(|c| input::char_in(&mut sh.app, c, kb));
                     if r {
                         start_anim();
                     }
@@ -1712,17 +1705,16 @@ unsafe extern "system" fn wndproc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                             run_fx(fx);
                         }
                     }
-                    T_TRAYPANEL => {}
                     T_TESTANSWER => {
                         let _ = KillTimer(Some(h), T_TESTANSWER);
                         let fx = with_shell(|sh| {
                             let ans = sh.test_answer.clone().unwrap_or_default();
-                            let cards: Vec<u64> = sh.app.asks.iter().map(|a| a.1).collect();
+                            let cards: Vec<u64> = sh.app.asks.iter().map(|a| a.id).collect();
                             for c in cards {
                                 if ans == "decline" {
-                                    input::decline_ask(&mut sh.app, c);
+                                    sh.app.decline(c);
                                 } else {
-                                    input::answer_ask(&mut sh.app, c, ans == "later");
+                                    sh.app.finish_card(c, if ans == "later" { rdm_core::StartMode::Later } else { rdm_core::StartMode::Now });
                                 }
                             }
                             sh.drain_out()
@@ -1730,8 +1722,8 @@ unsafe extern "system" fn wndproc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                         .unwrap_or_default();
                         run_fx(fx);
                     }
-                    77 => {
-                        let _ = KillTimer(Some(h), 77);
+                    T_BATCH => {
+                        let _ = KillTimer(Some(h), T_BATCH);
                         with_shell(|sh| sh.flush_finished());
                     }
                     _ => {}
@@ -1805,7 +1797,7 @@ unsafe extern "system" fn wndproc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                     match card {
                         Some(Kind::Ask(c)) => {
                             let fx = with_shell(|sh| {
-                                input::decline_ask(&mut sh.app, c);
+                                sh.app.decline(c);
                                 sh.drain_out()
                             })
                             .unwrap_or_default();
@@ -1837,27 +1829,9 @@ unsafe extern "system" fn wndproc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
 /// Dropped text from another app (a link dragged onto the window).
 pub fn on_drop(text: Option<String>, hovering: bool) {
     with_shell(|sh| {
-        if hovering {
-            if sh.app.drop_t.is_none() {
-                sh.app.drop_t = Some(anim::now());
-                sh.main.a.forget(anim::key("drop"));
-            }
-        } else {
-            sh.app.drop_t = None;
-            sh.main.a.forget(anim::key("drop"));
-        }
+        sh.app.drop_on = hovering;
         if let Some(t) = text {
-            let links = model::parse_links(&t);
-            if !links.is_empty() {
-                if sh.app.settings_open {
-                    sh.app.close_settings();
-                }
-                sh.app.focus_field(FieldId::Omni);
-                sh.app.fields.set(FieldId::Omni, &links.join(" "));
-                sh.app.field_changed(FieldId::Omni);
-                sh.app.omni_changed = 0.0;
-                sh.app.omni_links_changed();
-            }
+            sh.app.add_text(&t);
         }
         start_anim();
     });

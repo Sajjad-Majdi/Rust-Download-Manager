@@ -1,4 +1,4 @@
-//! The real engine behind `app::Backend`, and the app's `rdm_control::Host` (show, quit, ask) for the pipe server.
+//! The real engine behind `api::Backend`, and the app's `rdm_control::Host` (show, quit, ask) for the pipe server.
 //! Answers that take time (probes, proxy tests, questions for the user) cross to the UI thread through `Mail`.
 
 use std::path::PathBuf;
@@ -7,7 +7,7 @@ use std::sync::{Arc, Mutex};
 
 use rdm_core::{AddRequest, DownloadId, DownloadInfo, Engine, FileProbe, Lane, ProxyConfig, Route, Settings};
 
-use crate::app::Backend;
+use crate::api::Backend;
 
 /// Things for the UI thread; `wake` posts a message to the main window.
 pub enum Letter {

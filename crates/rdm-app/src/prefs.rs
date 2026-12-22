@@ -20,7 +20,7 @@ pub struct Prefs {
     pub notify_later: bool,
     /// Ask in the Add window before each browser download.
     pub ask_each: bool,
-    /// Finished page order: newest, oldest, name, size.
+    /// Finished page order: newest, type, size, name.
     pub sort: String,
     /// Window place in DIPs, and maximized.
     pub window: Option<(i32, i32, i32, i32, bool)>,
