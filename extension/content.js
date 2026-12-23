@@ -97,6 +97,9 @@
 
   const ICONS = {
     dl: () => makeSvg("", [["path", { d: "M12 4v11M7 10.5l5 5 5-5M5 20h14" }]]),
+    x: () => makeSvg("", [["path", { d: "M6 6l12 12M18 6L6 18" }]], "0 0 24 24", "2.6"),
+    hide: () => makeSvg("go", [["path", { d: "M6 6l12 12M18 6L6 18" }]]),
+    off: () => makeSvg("go", [["circle", { cx: "12", cy: "12", r: "9" }], ["path", { d: "M5.8 5.8l12.4 12.4" }]]),
     chev: () => makeSvg("chev", [["path", { d: "M6 9l6 6 6-6" }]], "0 0 24 24", "2.6"),
     go: () => makeSvg("go", [["path", { d: "M12 4v11M7 10.5l5 5 5-5M5 20h14" }]]),
     spin: () => makeSvg("go", [["path", { d: "M12 3a9 9 0 1 0 9 9" }]]),
@@ -105,29 +108,36 @@
   };
 
   const CSS_TEXT = [
-    ":host { --acc: #05757f; --acch: #02636b; --on: #f4fcfd; --bg: #f4fbfb; --fg: #0a282b; --fg2: #305458; --line: #cee0e3; --hov: #c5e7eb99; --bad: #a72120; --badbg: #fde7e6; --ok: #0b7643; --okbg: #0b76431f; }",
+    ":host { --acc: #05757f; --acch: #02636b; --on: #f4fcfd; --bg: #f4fbfb; --fg: #0a282b; --fg2: #305458; --line: #cee0e3; --hov: #c5e7eb99; --bad: #a72120; --badbg: #fde7e6; --ok: #0b7643; --okbg: #0b76431f; --b1: #fbfefe; --b2: #d3e3e5; --be: #9db7bb; --bh: #ffffff; --k1: #1391a0; --k2: #04626b; --ke: #034a51; --kh: rgba(255, 255, 255, .38); }",
     "@media (prefers-color-scheme: dark) {",
-    "  :host { --acc: #4cd1df; --acch: #76e1ed; --on: #001f23; --bg: #1b2e30; --fg: #ebf4f5; --fg2: #aec2c4; --line: #385659; --hov: #1e494e; --bad: #fba29b; --badbg: #3e2423; --ok: #71df9c; --okbg: #71df9c24; }",
+    "  :host { --acc: #4cd1df; --acch: #76e1ed; --on: #001f23; --bg: #1b2e30; --fg: #ebf4f5; --fg2: #aec2c4; --line: #385659; --hov: #1e494e; --bad: #fba29b; --badbg: #3e2423; --ok: #71df9c; --okbg: #71df9c24; --b1: #35494c; --b2: #182629; --be: #0b1517; --bh: rgba(255, 255, 255, .17); --k1: #83e6f1; --k2: #35b5c4; --ke: #1b7f8b; --kh: rgba(255, 255, 255, .6); }",
     "}",
     "* { box-sizing: border-box; }",
     ".wrap { font: 500 12.5px/1.3 'Segoe UI Variable Text', 'Segoe UI', Vazirmatn, system-ui, Tahoma, sans-serif; color: var(--fg); position: relative; }",
-    "button.pill {",
-    "  all: unset; box-sizing: border-box; cursor: pointer;",
-    "  display: flex; align-items: center; gap: 6px; white-space: nowrap;",
-    "  height: 32px; padding: 0 12px 0 9px; border-radius: 9px;",
+    ".bar { position: relative; display: flex; align-items: center; gap: 2px; height: 30px; padding: 3px; border-radius: 10px 10px 0 0; white-space: nowrap;",
+    "  color: var(--fg); background: linear-gradient(180deg, var(--b1), var(--b2)); border: 1px solid var(--be); border-bottom-width: 0;",
+    "  box-shadow: inset 0 1px 0 var(--bh), 0 -3px 10px rgba(0, 20, 23, .22);",
+    "  opacity: 0; translate: 0 6px; transition: opacity .16s ease-out, translate .18s cubic-bezier(.2,.8,.2,1); }",
+    ".bar.in { border-radius: 0 0 10px 10px; border-width: 0 1px 1px; translate: 0 -6px; box-shadow: inset 0 -1px 0 var(--bh), 0 4px 12px rgba(0, 20, 23, .3); }",
+    ".bar:has(.pill.on) { opacity: 1; translate: 0 0; }",
+    "button.pill { all: unset; box-sizing: border-box; cursor: pointer; display: flex; align-items: center; gap: 6px; height: 100%; padding: 0 8px 1px 7px; border-radius: 7px;",
     "  font: 600 12.5px/1 'Segoe UI Variable Text', 'Segoe UI', Vazirmatn, system-ui, Tahoma, sans-serif;",
-    "  color: var(--on); background-color: var(--acc);",
-    "  box-shadow: 0 0 0 1px rgba(0, 31, 35, .22), 0 4px 14px rgba(0, 31, 35, .34);",
-    "  opacity: 0; translate: 0 -4px; scale: .96;",
-    "  transition: opacity .16s ease-out, translate .16s ease-out, scale .12s ease-out, filter .12s, box-shadow .2s, background-color .16s;",
-    "}",
-    "button.pill.on { opacity: 1; translate: 0 0; scale: 1; }",
-    "button.pill:hover { background-color: var(--acch); box-shadow: 0 0 0 1px rgba(0, 31, 35, .22), 0 6px 18px rgba(0, 31, 35, .42); }",
-    "button.pill:active { scale: .96; }",
-    "button.pill:focus-visible { outline: 2px solid var(--on); outline-offset: -4px; }",
+    "  color: var(--on); background: linear-gradient(180deg, var(--k1), var(--k2)); border: 1px solid var(--ke);",
+    "  box-shadow: inset 0 1px 0 var(--kh), inset 0 -1px 0 rgba(0, 31, 35, .14), 0 1px 2px rgba(0, 20, 23, .35);",
+    "  transition: filter .12s, box-shadow .1s, translate .08s; }",
+    "button.pill:hover { filter: brightness(1.07) saturate(1.05); }",
+    "button.pill:active { translate: 0 1px; filter: brightness(.95); box-shadow: inset 0 2px 4px rgba(0, 31, 35, .35); }",
+    "button.pill:focus-visible, button.x:focus-visible { outline: 2px solid var(--on); outline-offset: -4px; }",
     "button.pill.wait { animation: pulse 1.1s ease-in-out infinite; cursor: progress; }",
-    "button.pill.done, button.pill.done:hover { background-color: #0b7643; color: #f4fcfd; }",
-    "button.pill.fail, button.pill.fail:hover { background-color: #a72120; color: #f4fcfd; animation: shake .32s ease-out; }",
+    "button.pill.done { color: #f4fcfd; background: linear-gradient(180deg, #159457, #0a6a3b); border-color: #075130; }",
+    "button.pill.fail { color: #f4fcfd; background: linear-gradient(180deg, #c23a30, #98201a); border-color: #74140f; animation: shake .32s ease-out; }",
+    "button.x { all: unset; box-sizing: border-box; cursor: pointer; width: 22px; height: 22px; border-radius: 7px; display: grid; place-items: center; color: var(--fg2); transition: background-color .12s, color .12s, scale .1s; }",
+    "button.x:hover { background: var(--hov); color: var(--fg); }",
+    "button.x:active { scale: .9; }",
+    "button.x svg { width: 12px; height: 12px; }",
+    ".bar.small .lbl:not(.keep), .bar.small .chev { display: none; }",
+    ".bar.free { height: 32px; border-radius: 10px; border-bottom-width: 1px; box-shadow: inset 0 1px 0 var(--bh), 0 6px 18px rgba(0, 20, 23, .34); }",
+    ".bar.on { opacity: 1; translate: 0 0; }",
     ".pill svg { width: 15px; height: 15px; flex: none; transition: transform .2s ease-out; }",
     ".pill:hover svg { transform: translateY(1px); }",
     ".pill .chev { width: 11px; height: 11px; opacity: .85; transition: transform .2s ease-out; }",
@@ -135,7 +145,7 @@
     "span.swap { opacity: 0; }",
     ".lbl { transition: opacity .1s; }",
     ".panel {",
-    "  position: absolute; top: 36px; min-width: min(240px, calc(100vw - 12px)); max-width: min(360px, calc(100vw - 12px));",
+    "  position: absolute; top: 34px; min-width: min(240px, calc(100vw - 12px)); max-width: min(360px, calc(100vw - 12px));",
     "  max-height: min(360px, calc(100vh - 56px)); overflow-y: auto; padding: 6px;",
     "  background: var(--bg); border: 1px solid var(--line); border-radius: 12px;",
     "  box-shadow: 0 12px 32px rgba(5, 20, 22, .35);",
@@ -143,7 +153,7 @@
     "  transition: opacity .14s ease-out, translate .16s cubic-bezier(.2,.8,.2,1), scale .16s cubic-bezier(.2,.8,.2,1);",
     "}",
     ".panel.rtl { transform-origin: top left; }",
-    ".panel.above { top: auto; bottom: 36px; translate: 0 6px; transform-origin: bottom right; }",
+    ".panel.above { top: auto; bottom: 34px; translate: 0 6px; transform-origin: bottom right; }",
     ".panel.above.rtl { transform-origin: bottom left; }",
     ".panel.open { opacity: 1; translate: 0 0; scale: 1; pointer-events: auto; }",
     ".head { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 6px 10px 6px; color: var(--fg2); font-weight: 600; font-size: 11.5px; }",
@@ -214,15 +224,23 @@
   pill.title = t("pillTitle");
   const label = document.createElement("span");
   label.className = "lbl";
-  label.textContent = "RDM";
+  const baseLabel = () => t(isAudio(target) ? "downloadSound" : "downloadVideo");
+  label.textContent = t("downloadVideo");
   pill.append(ICONS.dl(), label, ICONS.chev());
+  const offBtn = document.createElement("button");
+  offBtn.type = "button";
+  offBtn.className = "x";
+  offBtn.title = t("hideButton");
+  offBtn.append(ICONS.x());
+  const bar = document.createElement("div");
+  bar.className = "bar";
+  bar.append(pill, offBtn);
   const panel = document.createElement("div");
   panel.className = "panel";
   panel.setAttribute("role", "menu");
-  wrap.append(pill, panel);
+  wrap.append(bar, panel);
   root.append(styleEl, wrap);
 
-  const rtlPage = () => document.dir === "rtl" || (document.documentElement && document.documentElement.dir === "rtl");
 
   function mountHost() {
     const fsEl = getFullscreenElement();
@@ -267,6 +285,70 @@
   let resizeObs = null;
   const ac = new AbortController();
 
+  // ───── Hidden by the user: for one player, or for the whole site ─────
+
+  const dismissed = new WeakSet();
+  let siteOff = false;
+  // the site in the address bar counts, also for a player in an iframe
+  const siteHost = (() => {
+    try {
+      const a = location.ancestorOrigins;
+      if (a && a.length) return new URL(a[a.length - 1]).hostname.toLowerCase().replace(/^www\./, "");
+    } catch {}
+    return location.hostname.toLowerCase().replace(/^www\./, "");
+  })();
+  const listed = (text) => String(text || "").split(/[\s,]+/).some((h) => h && (siteHost === h || siteHost.endsWith("." + h)));
+  try {
+    chrome.storage?.local?.get({ hideButtonSites: "" }).then((d) => { siteOff = listed(d && d.hideButtonSites); if (siteOff) hide(true); }).catch(() => {});
+    chrome.storage?.onChanged?.addListener((ch, area) => {
+      if (area !== "local" || !ch.hideButtonSites) return;
+      siteOff = listed(ch.hideButtonSites.newValue);
+      if (siteOff) hide(true);
+    });
+  } catch {}
+
+  // The x: a short list, "this video" or "never on this site" (the popup of the extension turns a site on again).
+  function openHideMenu() {
+    closePanel();
+    open = true;
+    const row = (icon, text, run) => {
+      const b = document.createElement("button");
+      b.type = "button";
+      b.className = "row";
+      b.setAttribute("role", "menuitem");
+      const q = document.createElement("span");
+      q.className = "info";
+      q.textContent = text;
+      b.append(icon, q);
+      b.addEventListener("click", (e) => {
+        e.preventDefault();
+        e.stopPropagation();
+        if (e.isTrusted) run();
+      });
+      return b;
+    };
+    panel.replaceChildren(
+      row(ICONS.hide(), t("hideThisVideo"), () => {
+        if (target) dismissed.add(target);
+        hide(true);
+      }),
+      row(ICONS.off(), chrome.i18n.getMessage("neverOnSite", [siteHost]) || siteHost, async () => {
+        hide(true);
+        siteOff = true;
+        await safeSend({ type: "button-site", host: siteHost, off: true });
+      })
+    );
+    place();
+    panel.classList.add("open");
+  }
+  offBtn.addEventListener("click", (e) => {
+    e.preventDefault();
+    e.stopPropagation();
+    if (!e.isTrusted || busy) return;
+    if (open) closePanel();
+    else openHideMenu();
+  });
+
   // ───── Staying clickable: sites remove a preview (or its links) the moment the mouse leaves the card, and going onto
   // our button counts as leaving. So the way to the button and the button itself count as "still on the video". ─────
 
@@ -304,7 +386,7 @@
   function nearButton(x = mouse.x, y = mouse.y) {
     if (!target || host.style.display === "none") return false;
     if (host.matches(":hover")) return true;
-    const b = pill.getBoundingClientRect();
+    const b = bar.getBoundingClientRect();
     if (!b.width) return false;
     let bottom = b.bottom + UI_PAD;
     if (target.isConnected) {
@@ -402,44 +484,37 @@
     if (!target) return;
     const fs = !!getFullscreenElement();
     const r = fs ? target.getBoundingClientRect() : seenRect(target);
-    const p = M.buttonPlace(r, innerWidth, innerHeight, rtlPage(), pill.offsetWidth || 84, {
-      audio: isAudio(target),
-      fullscreen: fs,
-    });
+    bar.classList.toggle("small", r.width < 230);
+    const w = bar.offsetWidth || 190;
+    const p = M.buttonPlace(r, innerWidth, innerHeight, false, w, { audio: isAudio(target), fullscreen: fs, height: bar.offsetHeight || 30 });
     if (!target.isConnected || !p) {
       // the site took the player away while the mouse is on the button: the button stays where it is
       if (open || busy || nearButton()) return;
       return hide(true);
     }
     host.style.transform = `translate(${p.x}px, ${p.y}px)`;
-    const rtl = rtlPage();
-    // a longer label ("Sent to RDM") grows into the video, not out of it
-    wrap.style.translate = rtl ? "none" : `calc(${pill.offsetWidth || 84}px - 100%) 0`;
-    panel.classList.toggle("rtl", rtl);
+    bar.classList.toggle("in", !p.above);
+    // another label length grows to the left, the right corner stays on the player's corner
+    wrap.style.translate = `calc(${w}px - 100%) 0`;
     const panelW = Math.min(290, Math.max(200, innerWidth - 12));
-    if (rtl) {
-      const fitsRight = p.x + panelW <= innerWidth - 6;
-      panel.style.left = fitsRight ? "0" : "auto";
-      panel.style.right = fitsRight ? "auto" : "0";
-    } else {
-      const fitsLeft = p.x + (pill.offsetWidth || 84) - panelW >= 6;
-      panel.style.right = fitsLeft ? "0" : "auto";
-      panel.style.left = fitsLeft ? "auto" : "0";
-    }
+    const fitsLeft = p.x + w - panelW >= 6;
+    panel.style.right = fitsLeft ? "0" : "auto";
+    panel.style.left = fitsLeft ? "auto" : "0";
+    panel.classList.toggle("rtl", !fitsLeft);
     const spaceBelow = innerHeight - (p.y + 36);
     const spaceAbove = p.y - 6;
     panel.classList.toggle("above", spaceBelow < 220 && spaceAbove > spaceBelow);
   }
 
   function show(el) {
-    if (!el) return;
+    if (!el || siteOff || dismissed.has(el)) return;
     clearTimeout(hideTimer);
     if (!mountHost()) return;
     if (target !== el) {
       if (busy || open) return;
       setTarget(el);
       pill.className = "pill";
-      label.textContent = "RDM";
+      label.textContent = baseLabel();
     }
     remember(el);
     const wasHidden = host.style.display === "none";
@@ -1113,7 +1188,7 @@
         sl.textContent = msg;
         b.title = (reply && reply.error) || msg;
         setIcon("err");
-        setState("fail", msg);
+        setState("fail", t("failed"));
       }
     });
     return b;
@@ -1581,7 +1656,26 @@
     return out;
   }
 
-  function collectRichLinks(selectionOnly) {
+  // Is some of the link's text or picture really marked? A selection that only touches its edge does not count.
+  function markedIn(sel, el) {
+    if (!sel.containsNode(el, true)) return false;
+    if (sel.containsNode(el, false)) return true;
+    try {
+      const inner = document.createRange();
+      inner.selectNodeContents(el);
+      for (let i = 0; i < sel.rangeCount; i++) {
+        const cut = sel.getRangeAt(i).cloneRange();
+        if (cut.compareBoundaryPoints(Range.START_TO_START, inner) < 0) cut.setStart(inner.startContainer, inner.startOffset);
+        if (cut.compareBoundaryPoints(Range.END_TO_END, inner) > 0) cut.setEnd(inner.endContainer, inner.endOffset);
+        if (cut.toString().trim() || cut.cloneContents().querySelector("img, svg, video")) return true;
+      }
+      return false;
+    } catch {
+      return true;
+    }
+  }
+
+  function collectRichLinks(selectionOnly, pictures = true) {
     const out = [];
     const seen = new Set();
     const pushLink = (rawUrl, download = "", title = "") => {
@@ -1615,14 +1709,14 @@
       }
       if (sel && !sel.isCollapsed) {
         for (const a of queryAllDeep("a[href]")) {
-          if (sel.containsNode(a, true)) {
+          if (markedIn(sel, a)) {
             pushLink(a.href, a.getAttribute("download") || "", a.title || a.textContent || "");
           }
         }
         for (const area of queryAllDeep("area[href]")) {
           if (sel.containsNode(area, true)) pushLink(area.href, "", area.alt || "");
         }
-        for (const img of queryAllDeep("img[src]")) {
+        for (const img of pictures ? queryAllDeep("img[src]") : []) {
           if (sel.containsNode(img, true)) pushLink(img.src, "", img.alt || "");
         }
         for (const u of extractPlainUrls(sel.toString())) pushLink(u);
@@ -1650,34 +1744,67 @@
 
   // ───── Optional floating chip when highlighting 2+ links (P19) ─────
 
-  let selectionChipEnabled = false;
+  let selectionChipEnabled = true;
   try {
-    chrome.storage?.local?.get({ selectionChip: false }).then((d) => {
-      selectionChipEnabled = !!(d && d.selectionChip);
+    chrome.storage?.local?.get({ selectionChip: true }).then((d) => {
+      selectionChipEnabled = !(d && d.selectionChip === false);
     }).catch(() => {});
     chrome.storage?.onChanged?.addListener((changes, area) => {
       if (area === "local" && changes.selectionChip) {
-        selectionChipEnabled = !!changes.selectionChip.newValue;
+        selectionChipEnabled = changes.selectionChip.newValue !== false;
         if (!selectionChipEnabled) hideChip();
       }
     });
   } catch {}
 
   let chipHost = null;
+  let chipBar = null;
   let chipLinks = [];
+  let chipShown = false;
 
   function hideChip() {
     chipLinks = [];
-    if (!chipHost) return;
-    if (typeof chipHost.hidePopover === "function") {
-      try { chipHost.hidePopover(); } catch {}
-    }
-    try { chipHost.remove(); } catch {}
+    if (!chipHost || !chipShown) return;
+    chipShown = false;
+    chipBar.classList.remove("on");
+    setTimeout(() => {
+      if (chipShown) return;
+      try { if (typeof chipHost.hidePopover === "function") chipHost.hidePopover(); } catch {}
+      try { chipHost.remove(); } catch {}
+    }, 180);
   }
 
-  function showChip(x, y, links) {
+  // At the top right corner of the selection, as far as it is on the screen.
+  function placeChip() {
+    if (!chipShown) return;
+    const sel = getSelection();
+    if (!sel || !sel.rangeCount || sel.isCollapsed) return hideChip();
+    let left = Infinity, right = -Infinity, top = Infinity, bottom = -Infinity;
+    const rects = sel.getRangeAt(0).getClientRects();
+    for (let i = 0; i < rects.length && i < 4000; i++) {
+      const r = rects[i];
+      if (r.width < 2 || r.height < 2) continue;
+      top = Math.min(top, r.top);
+      bottom = Math.max(bottom, r.bottom);
+      if (r.bottom < 0 || r.top > innerHeight) continue;
+      left = Math.min(left, r.left);
+      right = Math.max(right, r.right);
+    }
+    if (right < 0 || bottom < 0 || top > innerHeight) {
+      chipHost.style.visibility = "hidden"; // scrolled away: it comes back with the selection
+      return;
+    }
+    chipHost.style.visibility = "";
+    const w = chipBar.offsetWidth || 190;
+    const h = chipBar.offsetHeight || 32;
+    const x = Math.max(6, Math.min(innerWidth - w - 6, right - w));
+    const y = Math.max(6, Math.min(innerHeight - h - 6, top - h - 4));
+    chipHost.style.transform = `translate(${Math.round(x)}px, ${Math.round(y)}px)`;
+  }
+
+  function showChip(links) {
     const parent = document.documentElement || document.body;
-    if (!parent || links.length < 2) return hideChip();
+    if (!parent || links.length < 2 || siteOff) return hideChip();
     chipLinks = links;
     if (!chipHost) {
       chipHost = document.createElement("rdm-sel-chip");
@@ -1685,19 +1812,16 @@
         try { chipHost.setAttribute("popover", "manual"); } catch {}
       }
       chipHost.style.cssText =
-        "all: initial; position: fixed; inset: auto; margin: 0; padding: 0; border: 0; background: transparent; z-index: 2147483647; top: 0; left: 0;";
+        "all: initial; position: fixed; inset: auto; margin: 0; padding: 0; border: 0; background: transparent; overflow: visible; z-index: 2147483647; top: 0; left: 0;";
       const cr = chipHost.attachShadow({ mode: "closed" });
       const cs = document.createElement("style");
-      cs.textContent = [
-        "button { all: unset; box-sizing: border-box; cursor: pointer; display: inline-flex; align-items: center; gap: 6px; height: 28px; padding: 0 11px; border-radius: 8px; font: 600 12px/1 'Segoe UI Variable Text', 'Segoe UI', Vazirmatn, system-ui, Tahoma, sans-serif; color: #f4fcfd; background: #05757f; box-shadow: 0 6px 18px rgba(0,31,35,.36); animation: in .16s ease-out both; transition: scale .1s ease-out, background-color .12s; }",
-        "@keyframes in { from { opacity: 0; translate: 0 4px; } }",
-        "button:hover { background: #02636b; }",
-        "button:active { scale: .96; }",
-        "svg { width: 13px; height: 13px; flex: none; }",
-      ].join("\n");
+      cs.textContent = CSS_TEXT;
+      chipBar = document.createElement("div");
+      chipBar.className = "bar free";
+      chipBar.dir = fa ? "rtl" : "ltr";
       const btn = document.createElement("button");
       btn.type = "button";
-      btn.dir = fa ? "rtl" : "ltr";
+      btn.className = "pill";
       const lbl = document.createElement("span");
       btn.append(ICONS.dl(), lbl);
       btn.addEventListener("click", async (ev) => {
@@ -1710,42 +1834,66 @@
         if (r && r.ok) showToast(t("sent"), "ok");
         else showToast(errorText(r), "err");
       });
-      cr.append(cs, btn);
+      const x = document.createElement("button");
+      x.type = "button";
+      x.className = "x";
+      x.title = t("closeList");
+      x.append(ICONS.x());
+      x.addEventListener("click", (ev) => {
+        ev.preventDefault();
+        ev.stopPropagation();
+        hideChip();
+      });
+      chipBar.append(btn, x);
+      // a press on the button must not take the selection away
+      chipBar.addEventListener("mousedown", (ev) => ev.preventDefault());
+      cr.append(cs, chipBar);
       chipHost._lbl = lbl;
     }
     const countStr = fa ? String(links.length).replace(/\d/g, (d) => "۰۱۲۳۴۵۶۷۸۹"[d]) : String(links.length);
-    const labelTpl = chrome.i18n?.getMessage?.("selectionChipLabel", [countStr]) || `Download ${countStr} links`;
-    chipHost._lbl.textContent = labelTpl;
+    chipHost._lbl.textContent = chrome.i18n?.getMessage?.("selectionChipLabel", [countStr]) || `Download ${countStr} links`;
     if (!chipHost.isConnected) parent.appendChild(chipHost);
-    const cx = Math.max(8, Math.min(innerWidth - 170, Math.round(x + 8)));
-    const cy = Math.max(8, Math.min(innerHeight - 38, Math.round(y + 12)));
-    chipHost.style.transform = `translate(${cx}px, ${cy}px)`;
     if (typeof chipHost.showPopover === "function") {
-      try { chipHost.showPopover(); } catch {}
+      try { if (!chipHost.matches(":popover-open")) chipHost.showPopover(); } catch {}
     }
+    chipShown = true;
+    placeChip();
+    requestAnimationFrame(() => chipShown && chipBar.classList.add("on"));
   }
 
+  const checkSelection = () => {
+    if (!selectionChipEnabled) return;
+    const links = collectRichLinks(true, false); // marked text with two pictures in it is no wish to download
+    if (links.length >= 2) showChip(links);
+    else hideChip();
+  };
   document.addEventListener(
     "mouseup",
     (e) => {
-      if (!selectionChipEnabled || e.button !== 0 || !e.isTrusted) return;
+      if (e.button !== 0 || !e.isTrusted) return;
       if (chipHost && e.composedPath().includes(chipHost)) return;
-      setTimeout(() => {
-        const links = collectRichLinks(true);
-        if (links.length >= 2) showChip(e.clientX, e.clientY, links);
-        else hideChip();
-      }, 20);
+      setTimeout(checkSelection, 20);
+    },
+    { capture: true, passive: true, signal: ac.signal }
+  );
+  document.addEventListener(
+    "keyup",
+    (e) => {
+      const el = document.activeElement;
+      if (!e.isTrusted || (el && (el.isContentEditable || /^(INPUT|TEXTAREA|SELECT)$/.test(el.tagName)))) return;
+      if (chipShown || e.shiftKey || e.key === "Shift" || ((e.ctrlKey || e.metaKey) && e.code === "KeyA")) setTimeout(checkSelection, 20);
     },
     { capture: true, passive: true, signal: ac.signal }
   );
   document.addEventListener(
     "mousedown",
     (e) => {
-      if (chipHost && !e.composedPath().includes(chipHost)) hideChip();
+      if (chipShown && !e.composedPath().includes(chipHost)) hideChip();
     },
     { capture: true, passive: true, signal: ac.signal }
   );
-  addEventListener("scroll", hideChip, { passive: true, capture: true, signal: ac.signal });
+  addEventListener("scroll", placeChip, { passive: true, capture: true, signal: ac.signal });
+  addEventListener("resize", placeChip, { passive: true, signal: ac.signal });
 
   // ───── Messages from background: frame manifest fetch, context hints, toast & link collection ─────
 

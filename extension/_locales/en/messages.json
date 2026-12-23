@@ -271,5 +271,28 @@
   },
   "welcomeIncognitoHint": {
     "message": "To use RDM in Incognito windows, enable \"Allow in Incognito\" in your browser's extension settings."
+  },
+  "downloadVideo": {
+    "message": "Download this video"
+  },
+  "downloadSound": {
+    "message": "Download this sound"
+  },
+  "hideButton": {
+    "message": "Hide this button"
+  },
+  "hideThisVideo": {
+    "message": "Hide on this video"
+  },
+  "buttonHere": {
+    "message": "Video button on this site"
+  },
+  "neverOnSite": {
+    "message": "Never on $SITE$",
+    "placeholders": {
+      "site": {
+        "content": "$1"
+      }
+    }
   }
 }

@@ -115,6 +115,11 @@ async function initTabActions(tab) {
     return;
   }
   bar.hidden = false;
+  const btnBox = $("button-site");
+  const bs = (await safeSend({ type: "button-site", host: st.host })) || {};
+  btnBox.checked = !bs.off;
+  $("button-row").hidden = false;
+  btnBox.onchange = () => safeSend({ type: "button-site", host: st.host, off: !btnBox.checked });
   const pauseBtn = $("pause-tab");
   const exBtn = $("exclude-site");
   const renderPause = (paused) => {

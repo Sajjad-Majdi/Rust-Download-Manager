@@ -802,16 +802,14 @@
     const minW = opts.audio ? 120 : 160;
     const minH = opts.audio ? 28 : 90;
     if (!r || r.width < minW || r.height < minH || r.bottom < 0 || r.top > vh || r.right < 0 || r.left > vw) return null;
-    const w = bw || 84;
-    const x = rtl
-      ? Math.max(6, Math.min(vw - w - 6, r.left + 10))
-      : Math.max(6, Math.min(vw - w - 6, r.right - w - 10));
-    // On a video the button lies inside its corner: the way to it never leaves the video. A sound player is too low for
-    // that, so there it stands above.
-    const y = opts.audio && !opts.fullscreen && r.top >= 40
-      ? Math.max(6, Math.min(vh - 40, r.top - 34))
-      : Math.max(6, Math.min(vh - 40, r.top + 10));
-    return { x: Math.round(x), y: Math.round(y) };
+    const w = bw || 190;
+    const h = opts.height || 30;
+    // Like a tab on the player's top edge, flush with its right corner, on pages of either direction. Without room above
+    // (top of the window, full screen) it hangs from the same edge into the player.
+    const x = Math.max(0, Math.min(vw - w, r.right - w));
+    const above = !opts.fullscreen && r.top >= h;
+    const y = above ? r.top - h : Math.max(0, Math.min(vh - h, r.top));
+    return { x: Math.round(x), y: Math.round(y), above };
   };
 
   // Links worth downloading from a list of hrefs: http(s) only, no same-page anchors, no duplicates.

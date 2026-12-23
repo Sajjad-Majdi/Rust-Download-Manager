@@ -8,6 +8,8 @@ use crate::config::{ProxyConfig, Settings};
 pub(crate) fn build_client(s: &Settings) -> Result<Client, String> {
     let mut b = Client::builder()
         .user_agent(s.user_agent.clone())
+        // `User-Agent`, not `user-agent`: over HTTP/1.1 no browser writes the names small
+        .http1_title_case_headers()
         .connect_timeout(Duration::from_secs(20))
         .pool_idle_timeout(Duration::from_secs(30))
         .tcp_nodelay(true);

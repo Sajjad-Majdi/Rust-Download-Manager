@@ -1576,6 +1576,18 @@ async function offerMedia(tabId, url, pageUrl, chosen = null, incognito = false)
       if (!mediaPayload.manifest && known && known.manifest) {
         mediaPayload.manifest = known.manifest.slice(0, 512 * 1024);
       }
+      // Some hosts (Dailymotion) hand the list of qualities only to a real browser and answer 403 to every other
+      // program: RDM gets the text we can read here and fetches only the video itself.
+      if (!mediaPayload.manifest && (mediaPayload.kind === "hls" || mediaPayload.kind === "dash")) {
+        const listUrl = RDMMedia.stripFragment((chosen && chosen.masterUrl) || (known && known.url) || baseUrl);
+        const text = await fetchText(listUrl, {
+          tabId,
+          frameId: (known && known.frameId) || 0,
+          referrer: (known && known.frameUrl) || pageUrl,
+          incognito,
+        }).catch(() => "");
+        if (text && text.length <= 512 * 1024 && /^\ufeff?\s*(?:#EXTM3U|<)/.test(text)) mediaPayload.manifest = text;
+      }
       if (mediaPayload.audio_url && (!mediaPayload.audio_headers || !mediaPayload.audio_headers.length)) {
         const aSeen = recall(mediaPayload.audio_url, incognito);
         if (aSeen && aSeen.headers.length) mediaPayload.audio_headers = aSeen.headers.slice();
@@ -2145,6 +2157,17 @@ chrome.runtime.onMessage.addListener((msg, sender, respond) => {
           await chrome.storage.local.set({ excludeSites: next });
         }
         return { ok: true, host: rawHost };
+      }
+      case "button-site": {
+        await settingsReady;
+        const h = String(msg.host || "").trim().toLowerCase().replace(/^www\./, "");
+        if (!h) return { ok: false };
+        const cur = String((await chrome.storage.local.get({ hideButtonSites: "" })).hideButtonSites || "").split(/[\s,]+/).filter(Boolean);
+        const covers = (x) => h === x || h.endsWith("." + x);
+        if (msg.off === undefined) return { ok: true, off: cur.some(covers) };
+        const next = msg.off ? (cur.some(covers) ? cur : [...cur, h]) : cur.filter((x) => !covers(x));
+        await chrome.storage.local.set({ hideButtonSites: next.join("\n") });
+        return { ok: true, off: !!msg.off };
       }
       case "mod-keys":
         modKeys.prevent = !!msg.prevent;

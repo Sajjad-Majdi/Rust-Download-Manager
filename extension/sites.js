@@ -90,9 +90,47 @@
       } catch {}
       return null;
     },
-    resolve(_el, pageUrl, docTitle) {
-      const w = this.watchUrl(pageUrl);
+    // The video of the card or hover preview `el` plays in. The main player has none: there the page's address counts.
+    cardUrl(el) {
+      if (!el || typeof el.closest !== "function") return null;
+      const LINKS = 'a[href*="/watch?v="], a[href*="/shorts/"]';
+      const read = (a) => {
+        try {
+          return this.watchUrl(new URL(a.getAttribute("href"), "https://www.youtube.com/").href);
+        } catch {
+          return null;
+        }
+      };
+      if (el.closest("#movie_player, #shorts-player") && !el.closest("ytd-video-preview, #inline-preview-player, #video-preview")) return null;
+      const own = el.closest("a[href]");
+      if (own && read(own)) return read(own);
+      let p = el.parentElement;
+      for (let i = 0; p && i < 14; i++, p = p.parentElement) {
+        const ids = new Map();
+        for (const a of p.querySelectorAll(LINKS)) {
+          const w = read(a);
+          if (w) ids.set(w.videoId, w);
+          if (ids.size > 1) break;
+        }
+        if (ids.size === 1) return [...ids.values()][0];
+        if (ids.size > 1) break;
+      }
+      // the preview floats over the card: the link that lies under it
+      const doc = el.ownerDocument;
+      const r = typeof el.getBoundingClientRect === "function" ? el.getBoundingClientRect() : null;
+      if (r && r.width && doc && typeof doc.elementsFromPoint === "function") {
+        for (const x of doc.elementsFromPoint(r.left + r.width / 2, r.top + r.height / 2)) {
+          const a = x.closest && x.closest(LINKS);
+          if (a && read(a)) return read(a);
+        }
+      }
+      return null;
+    },
+    resolve(el, pageUrl, docTitle) {
+      const card = this.cardUrl(el);
+      const w = card || this.watchUrl(pageUrl);
       if (!w) return null;
+      if (card) docTitle = "";
       return {
         mode: "page_formats",
         site: "youtube",

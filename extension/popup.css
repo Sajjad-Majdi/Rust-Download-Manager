@@ -166,7 +166,7 @@ li button:not(.sent, .fail):hover { background: var(--tint-hi); }
   background: var(--bad-bg); border: 1px solid transparent;
   font-size: 12px; color: var(--bad); animation: item-in .2s var(--ease) both;
 }
-.banner[hidden] { display: none; }
+.banner[hidden], .row[hidden] { display: none; }
 .banner-txt { flex: 1; min-width: 0; }
 .tab-actions { display: flex; gap: 8px; margin-bottom: 8px; }
 .banner .link { color: var(--bad); text-decoration: underline; text-underline-offset: 2px; }

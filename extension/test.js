@@ -52,14 +52,24 @@ test("Step 1: content.js has zero HTML string sinks (Trusted Types safe) and man
   assert.ok(m.permissions.includes("tabs"));
 });
 
-test("Step 1: buttonPlace supports audio players, inside-the-player placement, and fullscreen top-corner placement", () => {
+test("Step 1: buttonPlace puts the bar on the player's top edge at its right corner, inside when there is no room", () => {
   const r = { left: 100, top: 80, right: 740, bottom: 440, width: 640, height: 360 };
-  const normal = RDMMedia.buttonPlace(r, 1280, 720, false, 84, { fullscreen: false });
-  assert.equal(normal.y, 90, "sits inside the top corner, so the mouse stays on the video on its way");
-  const fs = RDMMedia.buttonPlace({ left: 0, top: 0, right: 1280, bottom: 720, width: 1280, height: 720 }, 1280, 720, false, 84, { fullscreen: true });
-  assert.equal(fs.y, 10, "sits inside top corner in fullscreen");
-  const audio = RDMMedia.buttonPlace({ left: 50, top: 100, right: 350, bottom: 140, width: 300, height: 40 }, 1280, 720, false, 84, { audio: true });
-  assert.ok(audio && audio.y === 66, "supports compact <audio> players");
+  assert.deepEqual(RDMMedia.buttonPlace(r, 1280, 720, false, 190, { height: 30 }), { x: 550, y: 50, above: true });
+  assert.deepEqual(RDMMedia.buttonPlace({ ...r, top: 12 }, 1280, 720, true, 190, { height: 30 }), { x: 550, y: 12, above: false });
+  const fs = RDMMedia.buttonPlace({ left: 0, top: 0, right: 1280, bottom: 720, width: 1280, height: 720 }, 1280, 720, false, 190, { fullscreen: true, height: 30 });
+  assert.deepEqual(fs, { x: 1090, y: 0, above: false });
+  const audio = RDMMedia.buttonPlace({ left: 50, top: 100, right: 350, bottom: 140, width: 300, height: 40 }, 1280, 720, false, 190, { audio: true, height: 30 });
+  assert.equal(audio.y, 70, "supports compact <audio> players");
+});
+
+test("YouTube: a card's or preview's own video counts, not the page's", () => {
+  const link = (href) => ({ getAttribute: () => href });
+  const card = { tagName: "DIV", querySelectorAll: () => [link("/watch?v=AAAAAAAAAAA&t=5s"), link("/watch?v=AAAAAAAAAAA")], parentElement: null };
+  const el = { closest: () => null, parentElement: card };
+  assert.equal(RDMSites.resolve(el, "https://www.youtube.com/", "YouTube").pageUrl, "https://www.youtube.com/watch?v=AAAAAAAAAAA");
+  assert.equal(RDMSites.resolve(el, "https://www.youtube.com/watch?v=BBBBBBBBBBB", "x").videoId, "AAAAAAAAAAA");
+  const main = { closest: (s) => (s.includes("#movie_player") ? {} : null), parentElement: card };
+  assert.equal(RDMSites.resolve(main, "https://www.youtube.com/watch?v=BBBBBBBBBBB", "x").videoId, "BBBBBBBBBBB");
 });
 
 test("parseYouTubeUrl normalizes progressive, adaptive, audio and flags UMP", () => {

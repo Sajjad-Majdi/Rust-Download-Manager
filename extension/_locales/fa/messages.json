@@ -271,5 +271,28 @@
   },
   "welcomeIncognitoHint": {
     "message": "برای استفاده در پنجره ناشناس، گزینه اجازه در حالت ناشناس را در تنظیمات افزونه‌های مرورگر روشن کنید."
+  },
+  "downloadVideo": {
+    "message": "دانلود این ویدیو"
+  },
+  "downloadSound": {
+    "message": "دانلود این صدا"
+  },
+  "hideButton": {
+    "message": "پنهان کردن دکمه"
+  },
+  "hideThisVideo": {
+    "message": "پنهان روی این ویدیو"
+  },
+  "buttonHere": {
+    "message": "دکمه دانلود ویدیو در این سایت"
+  },
+  "neverOnSite": {
+    "message": "هرگز در $SITE$",
+    "placeholders": {
+      "site": {
+        "content": "$1"
+      }
+    }
   }
 }

@@ -16,8 +16,8 @@ globalThis.RDM = {
     askEach: false,
     // Catch downloads in Incognito/InPrivate when browser grants access.
     catchIncognito: true,
-    // Optional floating chip when highlighting multiple links.
-    selectionChip: false,
+    // Floating button when several links are selected.
+    selectionChip: true,
     // Suppress first-install setup page (e.g. synced profile without RDM).
     hideWelcome: false,
     // Sites where the floating video button is hidden by the user.
