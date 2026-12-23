@@ -149,9 +149,10 @@ fn general(ui: &mut Ui, app: &mut App, p: &mut Pen) {
         ui.tip(h, b, t.accents[k]);
     }
 
-    group(ui, p, LINE * 2.0);
+    group(ui, p, LINE * 3.0);
     sw(ui, p, t.autostart, Set::Autostart, app.prefs.autostart);
     sw(ui, p, t.keep_tray, Set::KeepTray, app.prefs.keep_in_tray);
+    sw(ui, p, t.sections, Set::Sections, app.prefs.sections);
 
     // three choices under one name
     p.y += 14.0;

@@ -132,6 +132,8 @@ pub enum Pick {
     CardQueue(u64, Option<QueueId>),
     /// The chosen rows go into this queue (None = a new one).
     ToQueue(Vec<DownloadId>, Option<QueueId>),
+    /// This queue goes, its downloads move to the main queue.
+    DeleteQueue(QueueId),
     Tries(u32),
     MinPart(u64),
     NetTries(u32),
@@ -449,7 +451,9 @@ impl App {
             let new = self.infos.iter().find(|i| i.id == o.id);
             let gone = new.is_none();
             let done = !was_done && new.is_some_and(|n| model::finished(model::row_state(n)));
-            if gone || (done && self.page == Page::Now) {
+            // the finished ones of the open tab are in sight: the row just moves down to them
+            let stays = done && self.query().is_empty() && !self.done_folded() && new.is_some_and(|n| self.home_of(n) == self.tab());
+            if gone || (done && self.page == Page::Now && !stays) {
                 self.rects.remove(&o.id);
                 self.ghosts.push(Ghost { info: o, r, t0: now, done });
                 if done {
@@ -481,6 +485,16 @@ impl App {
                 // the open tab; a search looks into all of them
                 let tab = Some(self.tab()).filter(|_| self.query().is_empty());
                 let ok: Vec<DownloadInfo> = ok.into_iter().filter(|i| tab.is_none() || self.queue_of(i.id) == tab).collect();
+                if !self.prefs.sections {
+                    // one list: a row starts, stops and fails where it stands
+                    let line = ok.iter().filter(|i| !model::finished(model::row_state(i))).map(|i| i.id).collect();
+                    let mut g: Vec<(String, Vec<DownloadId>)> = vec![(String::new(), line)];
+                    g.retain(|g| !g.1.is_empty());
+                    if !self.done_folded() {
+                        g.extend(Some((t.done_here.to_string(), self.done_here())).filter(|d| !d.1.is_empty()));
+                    }
+                    return g;
+                }
                 let (now, later) = model::queue_order(&ok);
                 let mut g: [(String, Vec<DownloadId>); 5] =
                     [(t.attention.into(), vec![]), (t.downloading.into(), vec![]), (t.waiting_g.into(), vec![]), (t.paused.into(), vec![]), (t.later.into(), vec![])];
@@ -494,7 +508,11 @@ impl App {
                     };
                     g[k].1.push(id);
                 }
-                g.into_iter().filter(|g| !g.1.is_empty()).collect()
+                let mut g: Vec<_> = g.into_iter().filter(|g| !g.1.is_empty()).collect();
+                if !self.done_folded() {
+                    g.extend(Some((t.done_here.to_string(), self.done_here())).filter(|d| !d.1.is_empty()));
+                }
+                g
             }
             Page::Finished => {
                 let mut v: Vec<(String, Vec<DownloadId>)> = vec![];
@@ -512,6 +530,12 @@ impl App {
             }
             Page::Settings => vec![],
         }
+    }
+
+    /// The rows a row can change places with: with sections only those of its own.
+    pub fn neighbours(&self, id: DownloadId) -> Vec<DownloadId> {
+        let st = self.state(id);
+        self.order().into_iter().filter(|x| if self.prefs.sections { self.state(*x) == st } else { !self.state(*x).is_some_and(model::finished) }).collect()
     }
 
     pub fn order(&self) -> Vec<DownloadId> {
@@ -1437,6 +1461,41 @@ impl App {
         Some(i.queue.filter(|q| self.queue(*q).is_some()).unwrap_or(rdm_core::DEFAULT_QUEUE))
     }
 
+    /// The queue a download stands in, or stood in until it was finished.
+    pub fn home_of(&self, i: &DownloadInfo) -> QueueId {
+        i.queue.filter(|q| self.queue(*q).is_some()).unwrap_or(rdm_core::DEFAULT_QUEUE)
+    }
+
+    /// The finished ones of the open tab, newest first. A search leaves them to the history.
+    pub fn done_here(&self) -> Vec<DownloadId> {
+        if !self.query().is_empty() {
+            return vec![];
+        }
+        let tab = self.tab();
+        let mine: Vec<DownloadInfo> = self.infos.iter().filter(|i| self.home_of(i) == tab).cloned().collect();
+        model::finished_order(&mine, Sort::Newest, self.unix()).into_iter().map(|x| x.1).collect()
+    }
+
+    pub fn done_folded(&self) -> bool {
+        self.prefs.done_folded.contains(&self.tab())
+    }
+
+    pub fn fold_done(&mut self) {
+        let tab = self.tab();
+        if self.done_folded() {
+            self.prefs.done_folded.retain(|q| *q != tab);
+        } else {
+            self.prefs.done_folded.push(tab);
+            // what is hidden is not chosen any more
+            let done = self.done_here();
+            self.sel.retain(|id| !done.contains(id));
+            if self.open.is_some_and(|id| done.contains(&id)) {
+                self.open_row(None);
+            }
+        }
+        self.save_prefs();
+    }
+
     pub fn queue_label(&self, id: QueueId) -> String {
         match self.queue(id) {
             Some(q) if !q.queue.name.is_empty() => q.queue.name.clone(),
@@ -1491,7 +1550,7 @@ impl App {
         self.queues = self.be.queues();
     }
 
-    /// Opens the settings of a queue under the button in its tab.
+    /// Opens the settings of a queue under their button.
     pub fn show_queue(&mut self, id: QueueId) {
         self.open_tab(id);
         self.clock_typed = None;
@@ -1560,12 +1619,12 @@ impl App {
         }
     }
 
-    pub fn delete_queue(&mut self) {
-        let Some(id) = self.open_queue().map(|q| q.id) else { return };
+    pub fn delete_queue(&mut self, id: QueueId) {
         self.focus = None;
         self.close_popup();
         match self.be.remove_queue(id) {
             Ok(()) => {
+                self.prefs.done_folded.retain(|q| *q != id);
                 let t = self.t().queue_gone;
                 self.say(t, false);
             }

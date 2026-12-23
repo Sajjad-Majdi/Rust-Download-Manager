@@ -38,6 +38,8 @@ fn app(list: Vec<DownloadInfo>, dark: bool, fa: bool) -> (App, FakeBackend) {
     settings.theme = if dark { rdm_core::Theme::Dark } else { rdm_core::Theme::Light };
     let be = FakeBackend(Rc::new(RefCell::new(FakeState { list, settings, ..Default::default() })));
     let dir = std::env::temp_dir().join("rdm-shots-none");
+    // what an earlier picture chose does not count
+    let _ = std::fs::remove_file(dir.join("app.json"));
     let _ = std::fs::create_dir_all(&dir);
     let a = App::new(Box::new(be.clone()), Box::new(FakeSys::default()), dir);
     (a, be)
@@ -164,6 +166,23 @@ fn main() {
             let id = s.app.card.as_ref().map(|c| c.id).unwrap_or(0);
             let m = s.app.queue_menu(None, |q| rdm_app::app::Pick::CardQueue(id, q));
             s.app.show_popup(PopKind::Menu(m), Hit::Card(id, rdm_app::ui::CardHit::Queue), None, Win::Main);
+        });
+        // the finished ones under their queue: in sight, folded, and alone
+        for (n, keep, fold) in [("done", 1, false), ("done-folded", 1, true), ("done-only", 0, false)] {
+            let mut list = fake::sample();
+            let mut left = keep;
+            list.retain(|i| i.status == rdm_core::Status::Completed || i.status == rdm_core::Status::Paused && std::mem::replace(&mut left, 0) > 0);
+            go(&format!("4-{n}-{th}"), dark, false, list, (820.0, 560.0), 1.0, &|s| {
+                if fold {
+                    s.app.fold_done();
+                }
+            });
+        }
+        go(&format!("4-queue-close-{th}"), dark, false, fake::sample(), big, 1.0, &|s| {
+            queues(s);
+            let q = s.app.queues[1].queue.id;
+            s.app.open_tab(q);
+            rdm_app::input::click(&mut s.app, Hit::QClose(q), Default::default(), Win::Main);
         });
         go(&format!("5-finished-{th}"), dark, false, fake::sample(), big, 1.0, &|s| s.app.go(Page::Finished));
         go(&format!("6-settings-{th}"), dark, false, fake::sample(), big, 1.0, &|s| s.app.go(Page::Settings));

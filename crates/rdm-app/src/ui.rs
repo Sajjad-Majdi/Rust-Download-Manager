@@ -151,6 +151,7 @@ pub enum Set {
     NotifyFinished,
     NotifyFailed,
     NotifyLater,
+    Sections,
     Folder,
     SortType,
     AtOnce(i8),
@@ -240,7 +241,10 @@ pub enum Hit {
     QGear(u32),
     QMax(i8),
     QEnd(u8),
-    QDelete,
+    /// The close button in the tab of a queue.
+    QClose(u32),
+    /// The finished ones of the open queue: show or hide them.
+    QDone,
     QNew,
     SchedOn,
     /// A digit pair of the alarm clock: 0 from-hour, 1 from-minute, 2 to-hour, 3 to-minute; the change per click.

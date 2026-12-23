@@ -85,17 +85,52 @@ fn queues_from_links_to_delete() {
     assert!(!app.queue(q).is_some_and(|s| s.running));
     assert_eq!(app.tab(), q, "links that went into a queue show its tab");
     let n = app.count(rdm_app::ui::Page::Now);
-    let mine = app.order().len();
+    // (the finished ones of a queue stand below, they are not counted)
+    let live = |app: &App| app.order().iter().filter(|id| !app.state(**id).is_some_and(rdm_app::model::finished)).count();
+    let mine = live(&app);
     click(&mut app, Hit::QTab(1));
     assert_eq!((app.tab(), app.popup_open()), (1, false));
-    assert_eq!((mine, app.order().len()), (6, n - 6));
+    assert_eq!((mine, live(&app)), (6, n - 6));
+    let all = app.order().len();
+    assert!(all > live(&app), "the finished ones are in sight");
+    click(&mut app, Hit::QDone);
+    assert_eq!(app.order().len(), live(&app), "folded away");
+    click(&mut app, Hit::QDone);
+    assert_eq!(app.order().len(), all);
     input::key(&mut app, vk::TAB, Mods { ctrl: true, ..Default::default() }, Win::Main);
     assert_eq!(app.tab(), q);
     assert_eq!(app.count(rdm_app::ui::Page::Now), n);
-    click(&mut app, Hit::QGear(q));
-    click(&mut app, Hit::QDelete);
+    click(&mut app, Hit::QClose(q));
+    assert_eq!(app.queues.len(), 2, "with downloads in it, it asks first");
+    choose(&mut app, "Delete queue, its downloads go to Main queue");
     assert_eq!((app.queues.len(), of(&app, q), app.popup_open(), app.tab()), (1, 0, false, 1));
-    assert_eq!(app.order().len(), n);
+    assert_eq!(live(&app), n);
+    let e = app.new_queue().expect("a queue");
+    app.close_popup();
+    click(&mut app, Hit::QClose(e));
+    assert_eq!((app.queues.len(), app.popup_open()), (1, false), "an empty one just goes");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// A row that starts or stops stays where it stands; only the setting brings the sections back.
+#[test]
+fn rows_keep_their_place() {
+    let state = Rc::new(RefCell::new(FakeState { list: fake::sample(), settings: fake::settings(), ..Default::default() }));
+    let dir = std::env::temp_dir().join(format!("rdm-ui-place-{}", std::process::id()));
+    let _ = std::fs::create_dir_all(&dir);
+    let mut app = App::new(Box::new(FakeBackend(state.clone())), Box::new(FakeSys::default()), dir.clone());
+    let before = app.order();
+    let later: Vec<DownloadId> = app.infos.iter().filter(|i| i.lane == Lane::Later).map(|i| i.id).collect();
+    assert!(!later.is_empty());
+    let st: Vec<_> = later.iter().map(|id| app.state(*id)).collect();
+    app.act(Act::StartNow, &later);
+    assert_ne!(st, later.iter().map(|id| app.state(*id)).collect::<Vec<_>>());
+    let running: Vec<DownloadId> = app.infos.iter().filter(|i| i.status == rdm_core::Status::Running).map(|i| i.id).collect();
+    app.pause_now(&running);
+    assert_eq!(app.order(), before);
+    assert!(app.groups(rdm_app::ui::Page::Now).len() <= 2, "one list and the finished ones");
+    click(&mut app, Hit::Set(rdm_app::ui::Set::Sections));
+    assert!(app.groups(rdm_app::ui::Page::Now).len() > 2);
     let _ = std::fs::remove_dir_all(dir);
 }
 

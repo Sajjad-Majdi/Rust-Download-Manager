@@ -175,6 +175,9 @@ strings! {
     queue_name: "Name", "نام";
     queue_max: "At the same time", "هم‌زمان";
     delete_queue: "Delete queue", "حذف صف";
+    delete_to_main: "Delete queue, its downloads go to Main queue", "حذف صف، دانلودها به صف اصلی بروند";
+    sections: "Group each queue by state", "دسته‌بندی هر صف بر اساس وضعیت";
+    done_here: "Finished", "تمام‌شده‌ها";
     queue_gone: "Queue deleted", "صف حذف شد";
     queue_settings: "Queue settings", "تنظیمات صف";
     queue_name_taken: "This name is taken", "این نام گرفته شده";

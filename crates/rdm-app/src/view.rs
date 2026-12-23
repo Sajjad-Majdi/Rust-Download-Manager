@@ -249,8 +249,18 @@ fn list_page(ui: &mut Ui, app: &mut App, page: Page, body: R) {
     // the line on top stays, the rows scroll under it
     let card_here = app.card.is_some() && page == Page::Now;
     let has_card = card_here && app.card.as_ref().is_some_and(|c| c.leave.is_none());
-    let groups = app.groups(page);
+    let mut groups = app.groups(page);
+    // the finished ones of this queue stand last, folded or not
+    let done = if page == Page::Now { app.done_here() } else { vec![] };
+    if !done.is_empty() && !app.done_folded() {
+        groups.pop();
+    }
     let total: usize = groups.iter().map(|g| g.1.len()).sum();
+    let done_at = if done.is_empty() { usize::MAX } else { groups.len() };
+    if !done.is_empty() {
+        groups.push((ui.tr.done_here.to_string(), done));
+    }
+    let unfold = if page == Page::Now { ui.a.spring(key(("unfold", app.tab())), if app.done_folded() { 0.0 } else { 100.0 }, Spring::Snappy).clamp(0.0, 100.0) / 100.0 } else { 1.0 };
     let searching = !app.query().is_empty();
     let first_time = app.infos.is_empty() && page == Page::Now;
     let head_on = match page {
@@ -288,9 +298,9 @@ fn list_page(ui: &mut Ui, app: &mut App, page: Page, body: R) {
         }
     }
     if total == 0 {
-        let space = R::new(col.x, y0 + y, col.w, (view.b() - y0 - y).max(170.0));
+        let space = R::new(col.x, y0 + y, col.w, if done_at < usize::MAX { 170.0 } else { (view.b() - y0 - y).max(170.0) });
         empty(ui, app, page, space, searching, first_time);
-        y += 170.0;
+        y += if done_at < usize::MAX { 190.0 } else { 170.0 };
     }
     // the rows of a tab come in from its side
     let slide = if anim::reduced() { 1.0 } else { ((ui.a.now - app.tab_t0) / 0.24).clamp(0.0, 1.0) as f32 };
@@ -306,16 +316,36 @@ fn list_page(ui: &mut Ui, app: &mut App, page: Page, body: R) {
     let mut in_hand = None;
     let dx = slide_x;
     for (gi, (label, ids)) in groups.iter().enumerate() {
+        let fin = gi == done_at;
+        if fin {
+            y += 4.0;
+        }
         if !label.is_empty() {
             let gy = ui.a.spring(key(("gy", page, label)), y, Spring::Snappy);
             let r = R::new(col.x + 4.0 + dx, y0 + gy, col.w - 8.0, HEAD_H);
             if r.intersects(&view) {
                 let fade = ui.a.appear(key(("gya", page, label)), true, SLOW);
-                heading(ui, app, page, label, ids, r, fade);
+                if fin {
+                    done_heading(ui, app, ids.len(), r, unfold, fade);
+                } else {
+                    heading(ui, app, page, label, ids, r, fade);
+                }
             }
             y += HEAD_H;
         } else if gi > 0 {
             y += 10.0;
+        }
+        if fin && unfold < 0.01 {
+            continue;
+        }
+        // while it folds, the section is cut at its lower edge
+        let (top, was) = (y, (ui.dead, ui.hit_clip));
+        let cut = fin && unfold < 0.99;
+        if cut {
+            let full: f32 = ids.iter().filter_map(|id| app.info(*id)).map(|i| row_h(model::row_state(i)) + 2.0).sum();
+            ui.cv.clip(R::new(view.x, y0 + y, view.w, full * unfold));
+            ui.cv.push_opacity(unfold);
+            ui.dead = true;
         }
         for id in ids {
             let Some(i) = app.info(*id).cloned() else { continue };
@@ -360,13 +390,28 @@ fn list_page(ui: &mut Ui, app: &mut App, page: Page, body: R) {
                 if live {
                     app.rects.insert(*id, r.shift(ui.shift.0, 0.0));
                 }
+                // what is done steps back until the pointer is on it
+                let near = fin && (app.open == Some(*id) || app.sel.contains(id) || matches!(ui.inp.hover, Some(Hit::Row(x) | Hit::RowMain(x) | Hit::RowFolder(x)) if x == *id));
+                let o = if fin { 0.55 + 0.45 * ui.a.fade(key(("dim", id)), near, NORMAL, NORMAL) } else { 1.0 };
+                if o < 0.99 {
+                    ui.cv.push_opacity(o);
+                }
                 row(ui, app, page, &i, st, r, base, pos.get(id).copied(), lift);
+                if o < 0.99 {
+                    ui.cv.pop_layer();
+                }
             } else {
                 ui.a.snap(key(("ra", page, id)), 1.0);
                 if live {
                     app.rects.insert(*id, r);
                 }
             }
+        }
+        if cut {
+            ui.cv.pop_layer();
+            ui.cv.unclip();
+            (ui.dead, ui.hit_clip) = was;
+            y = top + (y - top) * unfold;
         }
         y += 6.0;
     }
@@ -442,7 +487,25 @@ fn head(ui: &mut Ui, app: &mut App, page: Page, r: R, k: f32, total: usize) {
         let can = runs || app.infos.iter().any(|i| matches!(i.status, Status::Paused | Status::Failed));
         let (g, label) = if runs { (ic::PAUSE, t.pause_all) } else { (ic::PLAY, t.resume_all) };
         let mut x = r.r();
-        let narrow = r.w < 560.0;
+        let narrow = r.w < 600.0;
+        let q = app.tab();
+        if page == Page::Now {
+            // the settings of this queue, always at the right edge
+            x = r.r() - r.h;
+            let b = R::new(x, r.y, r.h, r.h);
+            let open = app.popup.as_ref().is_some_and(|p| p.owner == Hit::QGear(q) && p.leave.is_none());
+            let (hv, pr) = ui.hot(Hit::QGear(q));
+            let o = ui.a.fade(key("qgear"), open, NORMAL, NORMAL);
+            ui.cv.fill_round(b, 8.0, th.text.a(0.07 * hv.max(o) + 0.05 * pr));
+            ui.cv.stroke_round(b, 8.0, th.line2.mix(th.accent, o), 1.0);
+            let old = ui.cv.push_rotate(60.0 * o, b.cx(), b.cy());
+            ui.cv.glyph(ic::GEAR, b, 16.0, th.text2.mix(th.text, hv).mix(th.accent, o));
+            ui.cv.set_transform(old);
+            ui.tip(Hit::QGear(q), b, t.queue_settings);
+            ui.ring(Hit::QGear(q), b, 8.0);
+            ui.hit(b, Hit::QGear(q));
+            x -= 8.0;
+        }
         if can && page == Page::Now && total > 0 {
             let w = if narrow { 40.0 } else { ui.btn_w(t.pause_all, g).max(ui.btn_w(t.resume_all, g)) };
             x -= w;
@@ -454,7 +517,6 @@ fn head(ui: &mut Ui, app: &mut App, page: Page, r: R, k: f32, total: usize) {
             x -= 8.0;
         }
         // the queue of the open tab: its Later ones start, or stop
-        let q = app.tab();
         let running = app.queue(q).is_some_and(|s| s.running);
         if page == Page::Now && (running || app.infos.iter().any(|i| i.lane == rdm_core::Lane::Later && app.queue_of(i.id) == Some(q))) {
             let (g, l) = if running { (ic::PAUSE, t.stop_list) } else { (ic::PLAY, t.start_list) };
@@ -521,6 +583,46 @@ fn add_box(ui: &mut Ui, app: &mut App, r: R) {
     }
 }
 
+/// The speed of the open queue together and the time of day when its last one is done; empty when nothing comes in.
+fn queue_speed(app: &App) -> String {
+    let mine: Vec<_> = app.infos.iter().filter(|i| !app.query().is_empty() || app.queue_of(i.id) == Some(app.tab())).cloned().collect();
+    let (_, speed, _, _) = model::totals(&mine);
+    if speed <= 0.0 {
+        return String::new();
+    }
+    let s = fmt::speed(speed, app.lang);
+    let left: Vec<Option<u64>> = mine.iter().filter(|i| i.lane == rdm_core::Lane::Now && matches!(i.status, Status::Running | Status::Queued)).map(|i| i.total.map(|t| t.saturating_sub(i.downloaded))).collect();
+    if left.is_empty() || left.iter().any(|x| x.is_none()) {
+        return s;
+    }
+    let secs = left.iter().flatten().sum::<u64>() as f64 / speed;
+    if secs >= 86_400.0 {
+        return s;
+    }
+    format!("{s}{}{} {}", fmt::sep(app.lang), app.t().all_done, fmt::time_of(app.unix() + secs as i64, app.lang))
+}
+
+/// The line over the finished ones of a queue: it folds them away and brings them back.
+fn done_heading(ui: &mut Ui, app: &App, n: usize, r: R, unfold: f32, fade: f32) {
+    let th = ui.th.clone();
+    let b = R::new(r.x, r.y + 8.0, r.w, r.h - 8.0);
+    let (hv, pr) = ui.hot(Hit::QDone);
+    let c = th.text3.mix(th.text2, hv).fade(fade);
+    let lw = ui.cv.measure(ui.tr.done_here, 13.0, 600);
+    let back = R::new(b.x - 4.0, b.cy() - 14.0, lw + 68.0, 28.0);
+    ui.cv.fill_round(back, 7.0, th.text.a(0.05 * hv + 0.04 * pr));
+    let g = R::new(b.x, b.y, 16.0, b.h);
+    let old = ui.cv.push_rotate(-90.0 * (1.0 - unfold), g.cx(), g.cy());
+    ui.cv.glyph(ic::DOWN, g, 10.0, c);
+    ui.cv.set_transform(old);
+    ui.cv.text(ui.tr.done_here, R::new(b.x + 22.0, b.y, lw + 4.0, b.h), 13.0, 600, Align::Left, c);
+    ui.swap(key("hdone"), &fmt::int(n as i64, app.lang), R::new(b.x + 22.0 + lw + 8.0, b.y, 40.0, b.h), 13.0, 400, Align::Left, c);
+    // a thin line leads to the edge
+    ui.cv.fill(R::new(back.r() + 8.0, b.cy(), (b.r() - back.r() - 8.0).max(0.0), ui.cv.hair()), th.line.fade(fade));
+    ui.ring(Hit::QDone, back, 7.0);
+    ui.hit(b, Hit::QDone);
+}
+
 fn heading(ui: &mut Ui, app: &App, page: Page, label: &str, ids: &[DownloadId], r: R, fade: f32) {
     let th = ui.th.clone();
     let base = R::new(r.x, r.y + 8.0, r.w, r.h - 8.0);
@@ -530,20 +632,7 @@ fn heading(ui: &mut Ui, app: &App, page: Page, label: &str, ids: &[DownloadId], 
     let n = fmt::int(ids.len() as i64, app.lang);
     ui.swap(key(("hn", page, label)), &n, R::new(base.x + lw + 8.0, base.y, 60.0, base.h), 13.0, 400, Align::Left, th.text3.fade(fade));
     if page == Page::Now && label == ui.tr.downloading {
-        // the speed together and the time of day when the last one is done
-        let mine: Vec<_> = app.infos.iter().filter(|i| !app.query().is_empty() || app.queue_of(i.id) == Some(app.tab())).cloned().collect();
-        let (_, speed, _, _) = model::totals(&mine);
-        let mut s = String::new();
-        if speed > 0.0 {
-            s = fmt::speed(speed, app.lang);
-            let left: Vec<Option<u64>> = mine.iter().filter(|i| i.lane == rdm_core::Lane::Now && matches!(i.status, Status::Running | Status::Queued)).map(|i| i.total.map(|t| t.saturating_sub(i.downloaded))).collect();
-            if left.iter().all(|x| x.is_some()) && !left.is_empty() {
-                let secs = left.iter().flatten().sum::<u64>() as f64 / speed;
-                if secs < 86_400.0 {
-                    s = format!("{s}{}{} {}", fmt::sep(app.lang), ui.tr.all_done, fmt::time_of(app.unix() + secs as i64, app.lang));
-                }
-            }
-        }
+        let s = queue_speed(app);
         ui.cv.text_num(&s, base, 13.0, 400, Align::Right, th.text2.fade(fade));
     }
 }
@@ -631,7 +720,9 @@ fn row(ui: &mut Ui, app: &mut App, page: Page, i: &DownloadInfo, st: RowState, r
     let big = base > 60.0;
     let ts = if big { 40.0 } else { 34.0 };
     let tr_ = R::new(r.x + 12.0 + (40.0 - ts) / 2.0, r.y + (base - ts) / 2.0, ts, ts);
-    tile(ui, id.0, tr_, &i.category, st, 1.0);
+    // under its queue a finished one keeps no colour
+    let quiet = page == Page::Now && st == RowState::Done;
+    tile(ui, id.0, tr_, &i.category, if quiet { RowState::Waiting } else { st }, 1.0);
     let x0 = r.x + 66.0;
 
     // the one right action, always at the right edge
@@ -647,7 +738,7 @@ fn row(ui: &mut Ui, app: &mut App, page: Page, i: &DownloadInfo, st: RowState, r
         } else {
             x1 -= 38.0;
             let b = R::new(x1, r.y + (base - 38.0) / 2.0, 38.0, 38.0);
-            let c = if st == RowState::Paused || st == RowState::Done { th.accent } else { th.text2 };
+            let c = if st == RowState::Paused || st == RowState::Done && !quiet { th.accent } else { th.text2 };
             ui.icon_btn(bh, b, g, 16.0, c, label);
         }
     } else if busy {
@@ -1047,7 +1138,9 @@ fn tabs(ui: &mut Ui, app: &mut App, body: R, h: f32) {
     let r = R::new(body.x + PANEL_R + 8.0, body.y - TABS_H + 4.0, body.w - PANEL_R * 2.0 - 16.0, TABS_H - 4.0);
 
     const PAD: f32 = 14.0;
-    const GEAR: f32 = 28.0;
+    const GEAR: f32 = 26.0;
+    // the main queue stays, the others can be closed
+    let closes = |id: rdm_core::QueueId| id == cur && id != rdm_core::DEFAULT_QUEUE;
     let list: Vec<(rdm_core::QueueId, String, String, bool)> = app
         .queues
         .iter()
@@ -1062,7 +1155,7 @@ fn tabs(ui: &mut Ui, app: &mut App, body: R, h: f32) {
         .map(|(id, name, n, run)| {
             let nw = ui.cv.measure(name, 13.5, 600).min(170.0) + 1.0;
             let cw = ui.cv.measure(n, 12.5, 500) + 1.0;
-            let w = PAD * 2.0 + nw + 7.0 + cw + if *run { 14.0 } else { 0.0 } + if *id == cur { GEAR - 6.0 } else { 0.0 };
+            let w = PAD * 2.0 + nw + 7.0 + cw + if *run { 14.0 } else { 0.0 } + if closes(*id) { GEAR - 6.0 } else { 0.0 };
             (nw, cw, ui.a.spring(key(("tabw", id)), w, Spring::Snappy))
         })
         .collect();
@@ -1122,12 +1215,10 @@ fn tabs(ui: &mut Ui, app: &mut App, body: R, h: f32) {
         ui.swap(key(("tabn", id)), n, R::new(cx + nw + 7.0, b.y, cw, b.h), 12.5, 500, Align::Left, th.text3.mix(th.text2, on));
         ui.ring(h, inner, 7.0);
         ui.hit(b, h);
-        if *id == cur {
+        if closes(*id) {
             let g = R::new(b.r() - GEAR - 3.0, b.cy() - GEAR / 2.0, GEAR, GEAR);
-            let open = app.popup.as_ref().is_some_and(|p| p.owner == Hit::QGear(cur) && p.leave.is_none());
-            let oo = ui.a.fade(key("qgear"), open, NORMAL, NORMAL);
             ui.cv.push_opacity(on);
-            ui.icon_btn(Hit::QGear(cur), g, ic::GEAR, 12.5, th.text2.mix(th.accent, oo), t.queue_settings);
+            ui.icon_btn(Hit::QClose(cur), g, ic::X, 9.5, th.text2, t.delete_queue);
             ui.cv.pop_layer();
         }
         x += w;
@@ -1135,13 +1226,23 @@ fn tabs(ui: &mut Ui, app: &mut App, body: R, h: f32) {
     ui.hit_clip = old_clip;
     ui.cv.unclip();
     ui.icon_btn(Hit::QNew, R::new(r.x + room + 8.0, r.cy() - 15.0, 30.0, 30.0), ic::ADD, 11.5, th.text2, t.new_queue);
+    // one list has no heading for it: the speed of this queue stands at the end of the tabs
+    if !app.prefs.sections {
+        let s = queue_speed(app);
+        let x = r.x + room + 46.0;
+        let fits = ui.cv.measure(&s, 13.0, 400) + 8.0 < r.r() - x;
+        let o = ui.a.fade(key("qspeed"), !s.is_empty() && fits, NORMAL, NORMAL);
+        if o > 0.01 && fits {
+            ui.cv.text_num(&s, R::new(x, r.y, r.r() - x, r.h), 13.0, 400, Align::Right, th.text2.fade(o));
+        }
+    }
     ui.cv.pop_layer();
     ui.cv.unclip();
 }
 
 /// Height of a queue's settings; the plan takes its lines only when it is on.
 pub fn queue_panel_h(q: &rdm_core::Queue) -> f32 {
-    let lines = 5.0 + if q.schedule.enabled { 3.0 } else { 0.0 } + if q.id != rdm_core::DEFAULT_QUEUE { 1.0 } else { 0.0 };
+    let lines = 5.0 + if q.schedule.enabled { 3.0 } else { 0.0 };
     lines * 42.0 + 20.0
 }
 
@@ -1224,11 +1325,6 @@ pub fn queue_panel(ui: &mut Ui, app: &mut App, q: &rdm_core::Queue, r: R) {
     let sel = ends.iter().position(|a| *a == q.end_action).unwrap_or(0);
     let lw = ui.cv.measure(t.at_end, 13.0, 400) + 14.0;
     ui.seg(&[Hit::QEnd(0), Hit::QEnd(1), Hit::QEnd(2), Hit::QEnd(3)], &labels, sel, R::new(x + lw, l.y + 4.0, xr - x - lw, 34.0));
-    if q.id != rdm_core::DEFAULT_QUEUE {
-        let l = line();
-        let w = ui.btn_w(t.delete_queue, ic::TRASH);
-        ui.btn(Hit::QDelete, R::new(xr - w, l.y + 5.0, w, 34.0), ic::TRASH, t.delete_queue, Btn::Danger);
-    }
 }
 
 /// Hour and minute as two numbers to turn: wheel, arrows, or typed digits.

@@ -26,6 +26,10 @@ pub struct Prefs {
     pub nav_open: bool,
     /// The queue whose tab is open.
     pub queue: u32,
+    /// A queue is shown in sections (downloading, paused, later). Off: one list where every row keeps its place.
+    pub sections: bool,
+    /// Queues whose finished ones are folded away.
+    pub done_folded: Vec<u32>,
     /// Window place in DIPs, and maximized.
     pub window: Option<(i32, i32, i32, i32, bool)>,
     /// Last time the browser handed something over (unix seconds).
@@ -48,6 +52,8 @@ impl Default for Prefs {
             sort: "newest".into(),
             nav_open: true,
             queue: rdm_core::DEFAULT_QUEUE,
+            sections: false,
+            done_folded: vec![],
             window: None,
             browser_seen: 0,
             recent_dirs: vec![],

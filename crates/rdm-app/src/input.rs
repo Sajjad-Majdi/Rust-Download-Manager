@@ -63,7 +63,7 @@ pub fn press(app: &mut App, hit: Option<Hit>, x: f32, y: f32, m: Mods, double: b
         }
         Hit::Row(id) => {
             app.blur();
-            let movable = matches!(app.state(id), Some(RowState::Waiting | RowState::Later)) && !m.ctrl && !m.shift;
+            let movable = (matches!(app.state(id), Some(RowState::Waiting | RowState::Later)) || !app.prefs.sections && app.state(id) == Some(RowState::Paused)) && !m.ctrl && !m.shift;
             if let Some(r) = app.rects.get(&id).copied().filter(|_| movable && app.query().is_empty()) {
                 app.drag = Some(Drag::Row { id, dy: y - r.y, y, y0: y, moved: false });
             }
@@ -124,8 +124,7 @@ pub fn drag(app: &mut App, x: f32, y: f32) -> bool {
             let (id, top) = (*id, y - *dy);
             app.open_row(None);
             // the rows of the same line, as they stand now
-            let state = app.state(id);
-            let line: Vec<_> = app.order().into_iter().filter(|x| app.state(*x) == state).collect();
+            let line = app.neighbours(id);
             // over the tab of another queue: it goes there when the button is let go
             app.drop_tab = app.queues.iter().map(|q| q.queue.id).find(|q| {
                 app.queue_of(id) != Some(*q) && app.anchors.get(&(Win::Main, Hit::QTab(*q))).is_some_and(|r| r.has(x, y))
@@ -303,7 +302,16 @@ pub fn click(app: &mut App, h: Hit, m: Mods, win: Win) {
         // the main queue goes by the general setting
         Hit::QMax(d) if app.open_queue().is_some_and(|q| q.id == rdm_core::DEFAULT_QUEUE) => set(app, Set::AtOnce(d), h, win),
         Hit::QMax(d) => app.change_queue(|q| q.max_active = (q.max_active as i32 + d as i32).clamp(1, 16) as u32),
-        Hit::QDelete => app.delete_queue(),
+        Hit::QClose(q) => {
+            // an empty queue just goes; else the menu says where its downloads go
+            if app.infos.iter().any(|i| app.queue_of(i.id) == Some(q)) {
+                let v = vec![Item::new(ic::TRASH, app.t().delete_to_main, Pick::DeleteQueue(q)).danger()];
+                app.toggle_menu(h, v, win);
+            } else {
+                app.delete_queue(q);
+            }
+        }
+        Hit::QDone => app.fold_done(),
         Hit::QNew => {
             app.new_queue();
         }
@@ -501,6 +509,7 @@ fn set(app: &mut App, s: Set, h: Hit, win: Win) {
         Set::NotifyFinished => flip(app, |p| &mut p.notify_finished),
         Set::NotifyFailed => flip(app, |p| &mut p.notify_failed),
         Set::NotifyLater => flip(app, |p| &mut p.notify_later),
+        Set::Sections => flip(app, |p| &mut p.sections),
         Set::Catch => app.change(|s| s.catch.on = !s.catch.on),
         Set::AskEach => app.change(|s| s.catch.ask_each = !s.catch.ask_each),
         Set::Folder => app.out.push(Out::PickFolder(PickFor::Setting)),
@@ -608,6 +617,7 @@ fn pick(app: &mut App, n: usize) {
             }
         }
         Pick::ToQueue(ids, q) => app.to_queue(&ids, q),
+        Pick::DeleteQueue(q) => app.delete_queue(q),
         Pick::Tries(v) => app.change(|s| s.auto_retry_max = v),
         Pick::MinPart(v) => app.change(|s| s.min_segment_size = v),
         Pick::NetTries(v) => app.change(|s| s.max_retries = v),
@@ -880,7 +890,7 @@ pub fn key(app: &mut App, k: u16, m: Mods, win: Win) -> bool {
         vk::NEXT => app.move_cursor(8, m.shift),
         vk::HOME => app.move_cursor(i32::MIN / 2, m.shift),
         vk::END => app.move_cursor(i32::MAX / 2, m.shift),
-        vk::SPACE if app.page != Page::Finished => app.act(Act::Main, &sel),
+        vk::SPACE if app.page != Page::Finished && !sel.iter().any(|id| app.state(*id).is_some_and(model::finished)) => app.act(Act::Main, &sel),
         vk::RETURN => {
             if let Some(c) = app.card.as_ref().filter(|c| c.leave.is_none()).map(|c| c.id) {
                 app.finish_card(c, StartMode::Now);
@@ -935,7 +945,7 @@ fn move_in_line(app: &mut App, by: i32) {
     if !matches!(st, Some(RowState::Waiting | RowState::Later)) {
         return;
     }
-    let line: Vec<_> = app.order().into_iter().filter(|x| app.state(*x) == st).collect();
+    let line = app.neighbours(id);
     let Some(me) = line.iter().position(|x| *x == id) else { return };
     let to = me as i32 + by;
     if to < 0 || to as usize >= line.len() {
