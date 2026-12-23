@@ -4,7 +4,6 @@
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
 
 use rdm_core::{AddRequest, Event, LaterEndAction, Status};
@@ -244,7 +243,6 @@ pub struct Shell {
     pub quitting: bool,
     test_answer: Option<String>,
     power_log: Option<PathBuf>,
-    confirm: Arc<AtomicBool>,
     finished_batch: Vec<(String, Option<PathBuf>)>,
     batch_t: f64,
 }
@@ -296,7 +294,6 @@ pub struct Start {
     pub app: App,
     pub mail: Mail,
     pub background: bool,
-    pub confirm: Arc<AtomicBool>,
 }
 
 /// Creates the windows (and an Add window for each card in `asks`) and runs the message loop until the app quits.
@@ -370,7 +367,6 @@ pub fn run_with(s: Start, asks: Vec<u64>) -> windows::core::Result<()> {
         quitting: false,
         test_answer: std::env::var("RDM_TEST_ANSWER").ok(),
         power_log: std::env::var_os("RDM_TEST_POWER_LOG").map(PathBuf::from),
-        confirm: s.confirm,
         finished_batch: vec![],
         batch_t: 0.0,
     };
@@ -379,7 +375,6 @@ pub fn run_with(s: Start, asks: Vec<u64>) -> windows::core::Result<()> {
     with_shell(|sh| {
         sh.app.maximized = maxed;
         sh.sync_tray();
-        sh.confirm.store(sh.app.prefs.ask_each, Ordering::Relaxed);
     });
     if !s.background {
         run_fx(vec![Fx::ShowMain]);
@@ -883,8 +878,13 @@ impl Shell {
         if browser {
             self.app.note_browser();
         }
-        let links: Vec<String> = ask.items.iter().map(|i| i.url.clone()).collect();
-        let mut card = self.app.new_card(links, first.referrer.clone(), first.headers.clone(), ask.probe.is_some());
+        let mut first_probe = ask.probe.clone();
+        let links = ask
+            .items
+            .iter()
+            .map(|i| (rdm_control::request_of_with_settings(i, &self.app.settings), first_probe.take().or_else(|| rdm_control::known_without_asking(i, &self.app.settings))))
+            .collect();
+        let mut card = self.app.new_card(links);
         card.from_browser = browser;
         card.source = rdm_core::Source {
             kind: if browser {
@@ -901,14 +901,13 @@ impl Shell {
             self.app.fields.set(name, n);
             card.named = true;
         }
-        if let Some(p) = ask.probe {
+        if let Probe::Ok(p) = card.links[0].probe.clone() {
             if !card.named {
                 self.app.fields.set(name, &p.file_name);
             }
             if card.links.len() == 1 {
                 card.dups = self.app.be.find_duplicates(&card.links[0].url, Some(&p.file_name));
             }
-            card.links[0].probe = Probe::Ok(p);
         }
         if let Some(d) = ask.options.folder.as_ref() {
             card.dir = Some(PathBuf::from(d));
@@ -960,7 +959,7 @@ impl Shell {
                 // a silent browser catch gets a quiet note
                 if let Some(i) = self.app.be.list().into_iter().find(|x| x.id == id)
                     && i.source.kind == rdm_core::SourceKind::Browser
-                    && !self.app.prefs.ask_each
+                    && !self.app.settings.catch.ask_each
                     && !self.main.shown
                 {
                     self.app.note_browser();
@@ -1202,7 +1201,6 @@ impl Shell {
                     set_dark_frame(self.main.hwnd, &self.app.theme);
                     self.tray_key = (-2, 255);
                     self.sync_tray();
-                    self.confirm.store(self.app.prefs.ask_each, Ordering::Relaxed);
                     start_anim();
                 }
                 Out::OpenAsk(card) => fx.push(Fx::OpenAsk(card)),
@@ -1221,7 +1219,6 @@ impl Shell {
                 }
             }
         }
-        self.confirm.store(self.app.prefs.ask_each, Ordering::Relaxed);
         fx
     }
 

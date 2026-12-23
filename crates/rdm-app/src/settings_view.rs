@@ -208,14 +208,15 @@ fn browser(ui: &mut Ui, app: &mut App, p: &mut Pen) {
     let t = ui.tr;
     let th = ui.th.clone();
     let ok = app.prefs.browser_seen > 0;
-    group(ui, p, LINE * 2.0);
+    group(ui, p, LINE * 3.0);
     let r = line(ui, p, "Chrome, Edge");
     let c = if ok { th.good } else { th.text3 };
     let s = if ok { t.connected } else { t.not_connected };
     let w = ui.cv.measure(s, 13.5, 500);
     ui.cv.circle(r.r() - w - 14.0, r.cy(), 4.0, c);
     ui.swap(key("brs"), s, R::new(r.r() - w - 2.0, r.y, w + 2.0, r.h), 13.5, 500, Align::Left, th.text2);
-    sw(ui, p, t.ask_each, Set::AskEach, app.prefs.ask_each);
+    sw(ui, p, t.catch_on, Set::Catch, app.settings.catch.on);
+    sw(ui, p, t.ask_each, Set::AskEach, app.settings.catch.ask_each);
 
     // the way to connect: three steps, each with its own button
     p.y += 14.0;

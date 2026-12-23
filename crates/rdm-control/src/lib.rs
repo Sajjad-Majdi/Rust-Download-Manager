@@ -149,7 +149,8 @@ fn route_from_item(item: &Item, settings: &rdm_core::Settings) -> rdm_core::Rout
     }
 }
 
-fn request_of_with_settings(item: &Item, settings: &rdm_core::Settings) -> AddRequest {
+/// The download a browser item stands for: address, headers, POST body, media choice and route.
+pub fn request_of_with_settings(item: &Item, settings: &rdm_core::Settings) -> AddRequest {
     let url = item.final_url.as_deref().unwrap_or(&item.url).to_string();
     let first_url = item
         .first_url
@@ -589,6 +590,11 @@ async fn watch(engine: &Engine, call: Call, ids: Vec<u64>) {
             }
         }
     }
+}
+
+/// What is known about an item that must not be asked for again (a POST, a page, tracks to join).
+pub fn known_without_asking(item: &Item, settings: &rdm_core::Settings) -> Option<rdm_core::FileProbe> {
+    (item.method.eq_ignore_ascii_case("POST") || item.media.is_some()).then(|| probe_from_browser(item, None, settings))
 }
 
 /// Builds a synthetic `FileProbe` from what the browser already observed (avoids

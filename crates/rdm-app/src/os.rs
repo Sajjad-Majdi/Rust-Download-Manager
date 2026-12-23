@@ -115,6 +115,13 @@ pub fn register_browser_host(data_dir: &Path) -> bool {
     rdm_ipc::host::register(data_dir, &host).is_ok()
 }
 
+/// Puts the browser entries right when they are missing or point at an older place.
+pub fn repair_browser_host(data_dir: &Path) -> bool {
+    let Ok(exe) = std::env::current_exe() else { return false };
+    let host = exe.with_file_name(if cfg!(windows) { "rdm-host.exe" } else { "rdm-host" });
+    rdm_ipc::host::repair_registration(data_dir, &host).is_ok()
+}
+
 /// Removes what [`register_browser_host`] added (for the uninstaller).
 pub fn unregister_browser_host() {
     rdm_ipc::host::unregister();

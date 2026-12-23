@@ -18,7 +18,7 @@ pub struct Prefs {
     pub notify_finished: bool,
     pub notify_failed: bool,
     pub notify_later: bool,
-    /// Ask in the Add window before each browser download.
+    /// Older versions kept "ask before each download" here; `App::new` moves it to the engine's settings.
     pub ask_each: bool,
     /// Finished page order: newest, type, size, name.
     pub sort: String,

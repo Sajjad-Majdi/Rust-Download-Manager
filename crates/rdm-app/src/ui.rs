@@ -149,6 +149,7 @@ pub enum Set {
     AutoRetry,
     Tries,
     KeepAwake,
+    Catch,
     AskEach,
     Browser(u8),
     CopyAddress,

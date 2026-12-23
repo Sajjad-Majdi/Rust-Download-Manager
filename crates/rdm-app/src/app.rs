@@ -56,6 +56,8 @@ pub enum Probe {
 
 pub struct CardLink {
     pub url: String,
+    /// The request as the browser made it: each link keeps its own headers, body, media choice and route.
+    pub base: AddRequest,
     pub tag: u64,
     pub probe: Probe,
     pub on: bool,
@@ -72,8 +74,6 @@ pub struct Card {
     pub named: bool,
     pub from_browser: bool,
     pub source: Source,
-    pub referrer: Option<String>,
-    pub headers: Vec<(String, String)>,
     pub dups: Vec<DownloadInfo>,
     pub free: Option<(PathBuf, Option<u64>)>,
     pub t0: f64,
@@ -274,8 +274,15 @@ pub struct App {
 
 impl App {
     pub fn new(be: Box<dyn Backend>, sys: Box<dyn Sys>, data: PathBuf) -> App {
-        let prefs = Prefs::load(&data);
+        let mut prefs = Prefs::load(&data);
         let mut settings = be.settings();
+        // "ask before each download" lives with the engine now: the extension reads and sets the same switch
+        if std::mem::take(&mut prefs.ask_each) {
+            settings.catch.ask_each = true;
+            if be.update_settings(settings.clone()).is_ok() {
+                let _ = prefs.save(&data);
+            }
+        }
         if settings.language.is_empty() {
             settings.language = if crate::prefs::system_is_persian() { "fa" } else { "en" }.into();
             let _ = be.update_settings(settings.clone());
@@ -1009,18 +1016,22 @@ impl App {
         self.card.iter_mut().chain(self.asks.iter_mut()).find(|c| c.id == id)
     }
 
-    /// A form for these links; it asks the server about each one (not the first when `known`).
-    pub fn new_card(&mut self, links: Vec<String>, referrer: Option<String>, headers: Vec<(String, String)>, known: bool) -> Card {
+    /// A form for these links; it asks the server about each one, except where the answer is `known` already.
+    pub fn new_card(&mut self, links: Vec<(AddRequest, Option<FileProbe>)>) -> Card {
         self.tags += 1;
         let id = self.tags;
         let mut v = vec![];
-        for (k, url) in links.into_iter().enumerate() {
+        for (base, known) in links {
             self.tags += 1;
             let tag = self.tags;
-            if !(known && k == 0) {
-                self.be.probe(AddRequest { referrer: referrer.clone(), headers: headers.clone(), ..AddRequest::new(url.clone()) }, tag);
-            }
-            v.push(CardLink { url, tag, probe: Probe::Asking, on: true });
+            let probe = match known {
+                Some(p) => Probe::Ok(p),
+                None => {
+                    self.be.probe(base.clone(), tag);
+                    Probe::Asking
+                }
+            };
+            v.push(CardLink { url: base.url.clone(), base, tag, probe, on: true });
         }
         let name = v.first().map(|l| model::name_from_url(&l.url)).unwrap_or_default();
         self.fields.set(FieldId::CardName(id), &name);
@@ -1036,8 +1047,6 @@ impl App {
             named: false,
             from_browser: false,
             source: Source::default(),
-            referrer,
-            headers,
             dups,
             free: None,
             t0: anim::now(),
@@ -1061,7 +1070,7 @@ impl App {
         self.close_popup();
         self.open_row(None);
         self.scroll[self.page.index()] = 0.0;
-        let c = self.new_card(links, None, vec![], false);
+        let c = self.new_card(links.into_iter().map(|u| (AddRequest::new(u), None)).collect());
         self.clip = None;
         self.clip_seen = text.to_string();
         self.fields.set(FieldId::Add, "");
@@ -1165,17 +1174,14 @@ impl App {
                 .iter()
                 .filter(|l| l.on)
                 .map(|l| AddRequest {
-                    url: l.url.clone(),
-                    file_name: (one && known).then(|| name.clone()),
+                    file_name: if one && known { Some(name.clone()) } else { l.base.file_name.clone() },
                     dir: c.dir.clone(),
-                    referrer: c.referrer.clone(),
-                    headers: c.headers.clone(),
                     checksum: (one && !sum.is_empty()).then(|| sum.clone()),
                     start,
                     connections: c.conns,
                     speed_limit: limit,
                     source: c.source.clone(),
-                    ..Default::default()
+                    ..l.base.clone()
                 })
                 .collect(),
         )
@@ -1240,7 +1246,7 @@ impl App {
         if links.is_empty() {
             return;
         }
-        let c = self.new_card(links, None, vec![], false);
+        let c = self.new_card(links.into_iter().map(|u| (AddRequest::new(u), None)).collect());
         self.ask_local.push(c.id);
         self.asks.push(c);
     }

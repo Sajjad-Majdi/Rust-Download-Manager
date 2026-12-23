@@ -212,6 +212,7 @@ strings! {
     connected: "Connected", "متصل";
     not_connected: "Not connected", "متصل نیست";
     connect: "Connect", "اتصال";
+    catch_on: "Take browser downloads", "گرفتن دانلودهای مرورگر";
     ask_each: "Ask before each download", "پرسش پیش از هر دانلود";
     step1: "Copy the address and open it in the browser", "نشانی را کپی و در مرورگر باز کنید";
     step2: "Switch on Developer mode", "Developer mode را روشن کنید";

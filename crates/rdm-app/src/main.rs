@@ -9,7 +9,6 @@
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
-use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -39,7 +38,9 @@ fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     match args.first().map(String::as_str) {
         Some("--register") => {
-            os::register_browser_host(&data_dir());
+            if !os::register_browser_host(&data_dir()) {
+                std::process::exit(1);
+            }
             return;
         }
         Some("--unregister") => {
@@ -90,14 +91,21 @@ fn main() {
     let engine = loop {
         match rdm_core::Engine::start(&data) {
             Ok(e) => break e,
-            Err(rdm_core::Error::Locked(_)) if started.elapsed() < Duration::from_secs(8) => std::thread::sleep(Duration::from_millis(200)),
+            Err(rdm_core::Error::Locked(_)) if started.elapsed() < Duration::from_secs(8) => {
+                // another copy started at the same moment and won
+                if who_listens() == Some(true) {
+                    let _ = rdm_ipc::send(&hello, Duration::from_secs(5));
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(200));
+            }
+            Err(rdm_core::Error::Locked(_)) if background => return,
             Err(e) => return os::error_box(&format!("RDM could not open its data folder ({}): {e}", data.display())),
         }
     };
 
     let mail = Mail { q: Arc::new(Mutex::new(vec![])), wake: Arc::new(rdm_app::win::wake_ui) };
-    let confirm = Arc::new(AtomicBool::new(false));
-    let host: Arc<dyn rdm_control::Host> = Arc::new(AppHost { mail: mail.clone(), confirm: confirm.clone() });
+    let host: Arc<dyn rdm_control::Host> = Arc::new(AppHost { mail: mail.clone() });
     let endpoint = rdm_ipc::endpoint();
     // the pipe: the CLI, the browser bridge and agents act on this engine
     let bound = {
@@ -128,7 +136,7 @@ fn main() {
 
     // the browser bridge's entries point at this install (never from a test copy with its own data folder)
     if std::env::var_os("RDM_DATA").is_none() {
-        os::register_browser_host(&data);
+        os::repair_browser_host(&data);
     }
     let be = EngineBackend { engine: engine.clone(), rt: rt.handle().clone(), mail: mail.clone() };
     let sys = rdm_app::winsys::WinSys { data_dir: data.clone() };
@@ -136,7 +144,7 @@ fn main() {
     if !urls.is_empty() {
         app.open_ask_local(urls);
     }
-    let start = rdm_app::win::Start { app, mail, background: background && std::env::var_os("RDM_SHOW").is_none(), confirm };
+    let start = rdm_app::win::Start { app, mail, background: background && std::env::var_os("RDM_SHOW").is_none() };
     let opened_asks: Vec<u64> = start.app.asks.iter().map(|a| a.id).collect();
     let r = rdm_app::win::run_with(start, opened_asks);
     if let Err(e) = r {

@@ -2,7 +2,6 @@
 //! Answers that take time (probes, proxy tests, questions for the user) cross to the UI thread through `Mail`.
 
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use rdm_core::{AddRequest, DownloadId, DownloadInfo, Engine, FileProbe, Lane, ProxyConfig, Route, Settings};
@@ -157,7 +156,6 @@ impl Backend for EngineBackend {
 /// The app's side of the pipe server: everything goes to the UI thread.
 pub struct AppHost {
     pub mail: Mail,
-    pub confirm: Arc<AtomicBool>,
 }
 
 impl rdm_control::Host for AppHost {
@@ -172,8 +170,9 @@ impl rdm_control::Host for AppHost {
         self.mail.send(Letter::Ask(ask, tx));
         Some(rx)
     }
+    /// The engine's own setting (`catch.ask_each`) decides.
     fn confirm_offers(&self) -> bool {
-        self.confirm.load(Ordering::Relaxed)
+        false
     }
     fn is_app(&self) -> bool {
         true
