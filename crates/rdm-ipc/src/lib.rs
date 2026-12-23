@@ -51,7 +51,7 @@ pub const MAX_CONTENT_TYPE: usize = 1024;
 /// Largest inline manifest text allowed in `Item::media`.
 pub const MAX_MANIFEST: usize = 512 * 1024;
 /// Feature flags advertised in the `ping` reply.
-pub const FEATURES: &[&str] = &["post", "media", "formats", "component", "catch_settings", "proxy"];
+pub const FEATURES: &[&str] = &["post", "media", "formats", "component", "catch_settings", "proxy", "queues"];
 
 /// How long the browser waits for an offer by default: long enough for the
 /// user to answer the Add window.
@@ -382,6 +382,19 @@ pub enum ComponentAction {
     Status,
 }
 
+/// Action for [`Request::Queues`].
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum QueueAction {
+    #[default]
+    List,
+    Add,
+    Set,
+    Remove,
+    Start,
+    Stop,
+}
+
 /// Browser download-catching settings patch (allowed keys from the extension).
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
@@ -574,6 +587,9 @@ pub enum Request {
         /// With `remove` + `delete_file`: to the Recycle Bin, not for good.
         #[serde(default)]
         recycle: bool,
+        /// With `move`: target queue name or id as text (`None` = out of queues, Now lane).
+        #[serde(default)]
+        queue: Option<String>,
     },
     /// New link (and headers, referrer) for a download whose link expired.
     SetUrl { id: u64, item: Item },
@@ -642,6 +658,17 @@ pub enum Request {
         #[serde(default)]
         set: Option<CatchSettingsPatch>,
     },
+    /// Manage named download queues: list, add, set, remove, start, stop.
+    Queues {
+        #[serde(default)]
+        action: QueueAction,
+        /// Queue name or numeric id as text (required except for `list`).
+        #[serde(default)]
+        queue: Option<String>,
+        /// For `set`: JSON object with only the changed keys (`name`, `schedule`, `end_action`, `max_active`).
+        #[serde(default)]
+        set: Option<serde_json::Value>,
+    },
 }
 
 /// Options for [`Request::Add`]; every field may be left out.
@@ -660,6 +687,8 @@ pub struct AddOptions {
     pub limit: Option<u64>,
     /// Expected checksum, `"sha256:<hex>"` (also md5, sha1, sha512).
     pub checksum: Option<String>,
+    /// Target queue name or id as text (puts the download in that queue; creates missing named queue).
+    pub queue: Option<String>,
 }
 
 /// What [`Request::List`] returns; empty fields match everything.
@@ -689,6 +718,8 @@ pub enum Action {
     Retry,
     /// Move to the Later list.
     Later,
+    /// Move to a queue (or out of all queues when `queue` is `None`).
+    Move,
     Remove,
 }
 
@@ -772,6 +803,23 @@ impl Request {
                     .take()
                     .map(|c| c.trim().to_string())
                     .filter(|c| !c.is_empty());
+                options.queue = options
+                    .queue
+                    .take()
+                    .map(|q| q.trim().to_string())
+                    .filter(|q| !q.is_empty());
+            }
+            Request::Control { queue, .. } => {
+                *queue = queue
+                    .take()
+                    .map(|q| q.trim().to_string())
+                    .filter(|q| !q.is_empty());
+            }
+            Request::Queues { queue, .. } => {
+                *queue = queue
+                    .take()
+                    .map(|q| q.trim().to_string())
+                    .filter(|q| !q.is_empty());
             }
             Request::Probe { item } | Request::SetUrl { item, .. } | Request::Formats { item } => item.sanitize(),
             Request::Offer { item, mime, .. } => {
@@ -810,8 +858,9 @@ impl Request {
                     .as_ref()
                     .is_some_and(|f| f.len() > 4096 || f.contains('\0'))
                     || options.checksum.as_ref().is_some_and(|c| c.len() > 200)
+                    || options.queue.as_ref().is_some_and(|q| q.len() > 256 || q.chars().any(char::is_control))
                 {
-                    return Err(Reply::failed(reason::INVALID, "bad folder or checksum"));
+                    return Err(Reply::failed(reason::INVALID, "bad folder, checksum or queue"));
                 }
                 for item in items {
                     item.check()?;
@@ -846,8 +895,26 @@ impl Request {
                 }
                 Ok(())
             }
-            Request::Control { ids, .. } if ids.is_empty() || ids.len() > 10_000 => {
-                Err(Reply::failed(reason::INVALID, "1 to 10000 ids"))
+            Request::Control { ids, queue, .. } => {
+                if ids.is_empty() || ids.len() > 10_000 {
+                    return Err(Reply::failed(reason::INVALID, "1 to 10000 ids"));
+                }
+                if queue.as_ref().is_some_and(|q| q.len() > 256 || q.chars().any(char::is_control)) {
+                    return Err(Reply::failed(reason::INVALID, "bad queue"));
+                }
+                Ok(())
+            }
+            Request::Queues { action, queue, set } => {
+                if queue.as_ref().is_some_and(|q| q.len() > 256 || q.chars().any(char::is_control)) {
+                    return Err(Reply::failed(reason::INVALID, "bad queue"));
+                }
+                if *action != QueueAction::List && queue.is_none() {
+                    return Err(Reply::failed(reason::INVALID, "queue name or id is required"));
+                }
+                if *action == QueueAction::Set && !matches!(set, Some(serde_json::Value::Object(_))) {
+                    return Err(Reply::failed(reason::INVALID, "set must be a JSON object"));
+                }
+                Ok(())
             }
             _ => Ok(()),
         }
@@ -2231,7 +2298,7 @@ mod tests {
         };
         assert_eq!(bad_audio_url.check().unwrap_err().reason.as_deref(), Some(reason::INVALID));
 
-        // New requests: formats, component, catch_settings.
+        // New requests: formats, component, catch_settings, queues, add with queue, control move.
         let (_, fmt) = decode(br#"{"v":1,"type":"formats","item":{"url":"https://www.youtube.com/watch?v=abc"}}"#).unwrap();
         assert!(fmt.check().is_ok());
         let (_, cmp) = decode(br#"{"v":1,"type":"component","action":"install"}"#).unwrap();
@@ -2240,6 +2307,33 @@ mod tests {
         assert!(cs.check().is_ok());
         let (_, cs_bad) = decode(br#"{"v":1,"type":"catch_settings","set":{"min_size_mb":-1}}"#).unwrap();
         assert_eq!(cs_bad.check().unwrap_err().reason.as_deref(), Some(reason::INVALID));
+
+        // Queues request and backward-compatible add/control.
+        let (_, ql) = decode(br#"{"v":1,"type":"queues"}"#).unwrap();
+        assert!(matches!(ql, Request::Queues { action: QueueAction::List, queue: None, set: None }));
+        assert!(ql.check().is_ok());
+        let (_, qa) = decode(br#"{"v":1,"type":"queues","action":"add","queue":"Night"}"#).unwrap();
+        assert!(qa.check().is_ok());
+        let (_, qa_missing) = decode(br#"{"v":1,"type":"queues","action":"add"}"#).unwrap();
+        assert_eq!(qa_missing.check().unwrap_err().reason.as_deref(), Some(reason::INVALID));
+        let (_, qs) = decode(br#"{"v":1,"type":"queues","action":"set","queue":"Night","set":{"max_active":3}}"#).unwrap();
+        assert!(qs.check().is_ok());
+        let (_, qs_bad) = decode(br#"{"v":1,"type":"queues","action":"set","queue":"Night"}"#).unwrap();
+        assert_eq!(qs_bad.check().unwrap_err().reason.as_deref(), Some(reason::INVALID));
+        let (_, add_old) = decode(br#"{"v":1,"type":"add","items":[{"url":"https://x/a.bin"}]}"#).unwrap();
+        assert!(add_old.check().is_ok());
+        let (_, mut add_q) = decode(br#"{"v":1,"type":"add","items":[{"url":"https://x/a.bin"}],"options":{"queue":"  Night  "}}"#).unwrap();
+        add_q.sanitize();
+        assert!(add_q.check().is_ok());
+        if let Request::Add { options, .. } = add_q {
+            assert_eq!(options.queue.as_deref(), Some("Night"));
+        }
+        let (_, ctrl_old) = decode(br#"{"v":1,"type":"control","ids":[1],"action":"pause"}"#).unwrap();
+        assert!(ctrl_old.check().is_ok());
+        let (_, ctrl_mv) = decode(br#"{"v":1,"type":"control","ids":[1,2],"action":"move","queue":"Night"}"#).unwrap();
+        assert!(ctrl_mv.check().is_ok());
+        let (_, ctrl_mv_none) = decode(br#"{"v":1,"type":"control","ids":[1],"action":"move"}"#).unwrap();
+        assert!(ctrl_mv_none.check().is_ok());
 
         // Every reason has a non-empty user message.
         for r in [

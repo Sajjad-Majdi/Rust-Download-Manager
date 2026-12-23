@@ -23,7 +23,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::category::{OTHER, category_for};
 use crate::checksum::Checksum;
-use crate::config::Settings;
+use crate::config::{QueueId, Settings};
 use crate::filename;
 use crate::http;
 use crate::limiter::RateLimiter;
@@ -113,6 +113,8 @@ pub(crate) struct Record {
     pub status: Status,
     #[serde(default)]
     pub lane: Lane,
+    #[serde(default)]
+    pub queue: Option<QueueId>,
     pub error: Option<String>,
     #[serde(default)]
     pub error_kind: Option<ErrorKind>,

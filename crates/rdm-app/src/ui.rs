@@ -39,6 +39,8 @@ pub mod ic {
     pub const EDIT: u32 = 0xE70F;
     pub const SPEED: u32 = 0xEC4A;
     pub const CLOCK: u32 = 0xE823;
+    pub const LIST: u32 = 0xE8FD;
+    pub const BACK: u32 = 0xE72B;
     pub const CHECK: u32 = 0xE73E;
     pub const DOWN: u32 = 0xE70D;
     pub const UP: u32 = 0xE70E;
@@ -75,11 +77,11 @@ pub mod ic {
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Default)]
 pub enum Page {
+    /// What runs, waits and stands in the queues.
     #[default]
-    Now,
-    Later,
-    Finished,
-    Settings,
+    Now = 0,
+    Finished = 2,
+    Settings = 3,
 }
 
 impl Page {
@@ -90,12 +92,17 @@ impl Page {
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub enum FieldId {
-    /// "Paste a link" at the top of Now and Later.
+    /// "Paste a link" at the top of the downloads.
     Add,
     Search,
     CardName(u64),
     CardLimit(u64),
     CardSum(u64),
+    /// The name of a queue made for the links of a form.
+    CardQueue(u64),
+    /// The name and the speed limit in the settings of a queue.
+    QueueName,
+    QueueLimit,
     DetName,
     DetLink,
     DetSum,
@@ -125,8 +132,8 @@ pub enum Act {
     Limit,
     Checksum,
     Copy,
+    ToQueue,
     ToLater,
-    ToNow,
     First,
     Last,
     Remove,
@@ -174,7 +181,10 @@ pub enum CardHit {
     Close,
     Start,
     Later,
-    Paused,
+    /// The list of queues.
+    Queue,
+    /// No new queue after all.
+    QueueBack,
     Folder,
     More,
     Conns(i8),
@@ -225,15 +235,20 @@ pub enum Hit {
     DetBody,
     DetSaveLink,
     DetMoveFolder,
-    // the Later page
+    // the queues: tab, start or stop, settings, a new one
+    QTab(u32),
+    QRun(u32),
+    QGear(u32),
+    QMax(i8),
+    QEnd(u8),
+    QDelete,
+    QNew,
     SchedOn,
     /// A digit pair of the alarm clock: 0 from-hour, 1 from-minute, 2 to-hour, 3 to-minute; the change per click.
     Clock(u8),
     ClockStep(u8, i8),
     SchedDay(u8),
     SchedEndless,
-    SchedAction,
-    LaterRun,
     // Finished
     SortBtn,
     ClearFinished,

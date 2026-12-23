@@ -33,7 +33,7 @@ fn pages_slide_and_never_fade_through_nothing() {
         frame(&mut app, &mut a);
     }
     let out = std::env::var("RDM_SLIDE_SHOTS").ok();
-    for (n, p) in [Page::Settings, Page::Now, Page::Finished, Page::Later, Page::Now].into_iter().enumerate() {
+    for (n, p) in [Page::Settings, Page::Now, Page::Finished, Page::Settings, Page::Now].into_iter().enumerate() {
         app.go(p);
         for k in 0..60 {
             frame(&mut app, &mut a);

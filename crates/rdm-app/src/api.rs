@@ -3,13 +3,17 @@
 
 use std::path::{Path, PathBuf};
 
-use rdm_core::{AddRequest, DownloadId, DownloadInfo, Lane, ProxyConfig, Settings};
+use rdm_core::{AddRequest, DownloadId, DownloadInfo, Lane, ProxyConfig, Queue, QueueId, QueueState, Settings};
 
 /// The engine, as the UI uses it.
 pub trait Backend {
     fn list(&self) -> Vec<DownloadInfo>;
     fn settings(&self) -> Settings;
-    fn later_running(&self) -> bool;
+    fn queues(&self) -> Vec<QueueState>;
+    fn add_queue(&self, name: &str) -> Result<QueueId, String>;
+    fn update_queue(&self, q: Queue) -> Result<(), String>;
+    /// Its downloads go to the main queue.
+    fn remove_queue(&self, id: QueueId) -> Result<(), String>;
     fn update_settings(&self, s: Settings) -> Result<(), String>;
     fn pause(&self, id: DownloadId) -> Result<(), String>;
     fn resume(&self, id: DownloadId) -> Result<(), String>;
@@ -18,6 +22,8 @@ pub trait Backend {
     fn resume_all(&self);
     fn remove(&self, id: DownloadId, delete_file: bool) -> Result<(), String>;
     fn undo_remove(&self, id: DownloadId) -> Result<(), String>;
+    fn set_queue(&self, id: DownloadId, queue: QueueId) -> Result<(), String>;
+    /// Now: when its queue has a free slot. Later: when its queue is started.
     fn set_lane(&self, id: DownloadId, lane: Lane) -> Result<(), String>;
     fn move_to(&self, id: DownloadId, index: usize) -> Result<(), String>;
     fn rename(&self, id: DownloadId, name: &str) -> Result<(), String>;
@@ -26,8 +32,8 @@ pub trait Backend {
     fn set_link(&self, id: DownloadId, url: &str) -> Result<(), String>;
     fn set_speed_limit(&self, id: DownloadId, bps: u64) -> Result<(), String>;
     fn set_global_limit(&self, bps: u64) -> Result<(), String>;
-    fn start_later(&self);
-    fn stop_later(&self);
+    fn start_queue(&self, id: QueueId);
+    fn stop_queue(&self, id: QueueId);
     fn verify(&self, id: DownloadId, checksum: &str) -> Result<(), String>;
     fn add(&self, req: AddRequest) -> Result<DownloadId, String>;
     fn find_duplicates(&self, url: &str, name: Option<&str>) -> Vec<DownloadInfo>;

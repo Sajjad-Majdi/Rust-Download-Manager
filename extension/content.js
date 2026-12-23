@@ -193,6 +193,8 @@
     ".act-btn:active { scale: .97; }",
     ".act-btn:disabled { opacity: .65; cursor: progress; }",
     "@keyframes in { from { opacity: 0; translate: 0 3px; } to { opacity: 1; translate: 0 0; } }",
+    ".wait { padding: 4px 10px 8px; font-size: 12px; opacity: 0; animation: waitin .3s ease 1s forwards; }",
+    "@keyframes waitin { to { opacity: .75; } }",
     "@keyframes shim { to { background-position: -200% 0; } }",
     "@keyframes pulse { 50% { filter: brightness(1.18); } }",
     "@keyframes spin { to { rotate: 360deg; } }",
@@ -1221,6 +1223,11 @@
       s.className = "shim";
       panel.append(s);
     }
+    // reading a page takes a few seconds: say so when it is not there at once
+    const wait = document.createElement("div");
+    wait.className = "wait";
+    wait.textContent = t("readingQualities");
+    panel.append(wait);
     const listWrap = document.createElement("div");
     listWrap.className = "list";
     panel.append(listWrap);
@@ -1264,7 +1271,7 @@
           title,
         });
         if (target !== el || !open || seq !== panelSeq) return;
-        panel.querySelectorAll(".shim, .more").forEach((s) => s.remove());
+        panel.querySelectorAll(".shim, .wait, .more").forEach((s) => s.remove());
         if (r && r.ok && r.data && Array.isArray(r.data.rows) && r.data.rows.length) {
           const cleanT = M.cleanTitle(r.data.title || title);
           const rows = r.data.rows.map((row) => ({
@@ -1384,7 +1391,7 @@
     }
 
     if (siteRes && siteRes.mode === "unsupported") {
-      panel.querySelectorAll(".shim, .more").forEach((s) => s.remove());
+      panel.querySelectorAll(".shim, .wait, .more").forEach((s) => s.remove());
       const p = document.createElement("div");
       p.className = "empty";
       p.textContent = siteRes.unsupported === "telegram_mtproto" ? t("telegramUnsupported") : t("unsupportedStream");
@@ -1411,7 +1418,7 @@
       const rows = M.dedupeQualities(collected);
       const sig = rows.map((q) => `${q.url}|${q.label}|${q.format}|${q.size}|${q.bitrate}`).join("\n");
       if (rows.length) {
-        panel.querySelectorAll(".shim").forEach((s) => s.remove());
+        panel.querySelectorAll(".shim, .wait").forEach((s) => s.remove());
         if (sig !== renderedSig && !busy) {
           renderedSig = sig;
           listWrap.replaceChildren(...rows.map((q, i) => makeRow(q, i, title)));
@@ -1428,7 +1435,7 @@
           moreEl.remove();
         }
       } else if (inFlight === 0) {
-        panel.querySelectorAll(".shim, .more").forEach((s) => s.remove());
+        panel.querySelectorAll(".shim, .wait, .more").forEach((s) => s.remove());
         const p = document.createElement("div");
         p.className = "empty" + (sawDrm ? " warn" : "");
         if (sawDrm) p.textContent = t("drmProtected");

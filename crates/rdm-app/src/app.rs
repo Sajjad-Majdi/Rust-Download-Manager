@@ -4,7 +4,7 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
-use rdm_core::{AddRequest, DownloadId, DownloadInfo, FileProbe, LaterEndAction, Lane, ProxyConfig, Settings, Source, SourceKind, StartMode, Status};
+use rdm_core::{AddRequest, DownloadId, DownloadInfo, FileProbe, LaterEndAction, Lane, ProxyConfig, Queue, QueueId, QueueState, Settings, Source, SourceKind, StartMode, Status};
 
 use crate::anim;
 use crate::api::{Backend, Sys};
@@ -82,8 +82,10 @@ pub struct Card {
     /// The browser gave up waiting.
     pub withdrawn: Option<f64>,
     pub scroll: f32,
-    /// The form belongs to the Later page.
-    pub later: bool,
+    /// The queue the links go into.
+    pub queue: QueueId,
+    /// The line for the name of a new queue is open.
+    pub new_queue: bool,
 }
 
 impl Card {
@@ -123,7 +125,10 @@ pub enum Pick {
     Sort(Sort),
     Dir(u64, Option<PathBuf>),
     ChooseDir(u64),
-    EndAction(LaterEndAction),
+    /// The links of a form go into this queue (None = a new one).
+    CardQueue(u64, Option<QueueId>),
+    /// The chosen rows go into this queue (None = a new one).
+    ToQueue(Vec<DownloadId>, Option<QueueId>),
     Tries(u32),
     MinPart(u64),
     NetTries(u32),
@@ -175,6 +180,8 @@ pub enum LimitOf {
 pub enum PopKind {
     Menu(Vec<Item>),
     Limit(LimitOf),
+    /// The settings of a queue.
+    Queue(QueueId),
     /// Pausing these starts them from zero later.
     Warn(Vec<DownloadId>),
 }
@@ -223,7 +230,7 @@ pub struct App {
     pub prefs: Prefs,
     pub settings: Settings,
     pub infos: Vec<DownloadInfo>,
-    pub later_running: bool,
+    pub queues: Vec<QueueState>,
     pub lang: Lang,
     pub dark: bool,
     pub theme: Theme,
@@ -251,6 +258,15 @@ pub struct App {
     pub scroll_t: f64,
     /// The row that was just opened still has to be scrolled into view.
     pub show_open: bool,
+    /// The strip of queue tabs: how far it is scrolled, how far it can be, and whether the open tab must come into view.
+    pub tab_x: f32,
+    pub tab_max: f32,
+    pub show_tab: bool,
+    /// The last change of tab: when, and to which side.
+    pub tab_t0: f64,
+    pub tab_dir: f32,
+    /// A row in the hand is over this tab.
+    pub drop_tab: Option<QueueId>,
     /// Last frame of a drag that scrolls the list at its edge.
     pub edge_t: f64,
     pub drag: Option<Drag>,
@@ -306,7 +322,7 @@ impl App {
             prefs,
             settings,
             infos: vec![],
-            later_running: false,
+            queues: vec![],
             lang,
             dark,
             theme_from: theme.clone(),
@@ -329,6 +345,12 @@ impl App {
             scroll_max: [0.0; 4],
             scroll_t: f64::MIN,
             show_open: false,
+            tab_x: 0.0,
+            tab_max: 0.0,
+            show_tab: true,
+            tab_t0: 0.0,
+            tab_dir: 1.0,
+            drop_tab: None,
             edge_t: 0.0,
             drag: None,
             popup: None,
@@ -416,7 +438,7 @@ impl App {
     pub fn refresh(&mut self) {
         let old = std::mem::replace(&mut self.infos, self.be.list());
         self.settings = self.be.settings();
-        self.later_running = self.be.later_running();
+        self.queues = self.be.queues();
         let now = anim::now();
         for o in old {
             let was_done = model::finished(model::row_state(&o));
@@ -424,7 +446,7 @@ impl App {
             let new = self.infos.iter().find(|i| i.id == o.id);
             let gone = new.is_none();
             let done = !was_done && new.is_some_and(|n| model::finished(model::row_state(n)));
-            if gone || (done && matches!(self.page, Page::Now | Page::Later)) {
+            if gone || (done && self.page == Page::Now) {
                 self.rects.remove(&o.id);
                 self.ghosts.push(Ghost { info: o, r, t0: now, done });
                 if done {
@@ -453,22 +475,23 @@ impl App {
         let ok: Vec<DownloadInfo> = self.infos.iter().filter(|i| self.matches(i).is_some()).cloned().collect();
         match page {
             Page::Now => {
-                let (now, _) = model::queue_order(&ok);
-                let mut g: [(String, Vec<DownloadId>); 4] = [(t.attention.into(), vec![]), (t.downloading.into(), vec![]), (t.waiting_g.into(), vec![]), (t.paused.into(), vec![])];
-                for id in now {
+                // the open tab; a search looks into all of them
+                let tab = Some(self.tab()).filter(|_| self.query().is_empty());
+                let ok: Vec<DownloadInfo> = ok.into_iter().filter(|i| tab.is_none() || self.queue_of(i.id) == tab).collect();
+                let (now, later) = model::queue_order(&ok);
+                let mut g: [(String, Vec<DownloadId>); 5] =
+                    [(t.attention.into(), vec![]), (t.downloading.into(), vec![]), (t.waiting_g.into(), vec![]), (t.paused.into(), vec![]), (t.later.into(), vec![])];
+                for id in now.into_iter().chain(later) {
                     let k = match self.state(id) {
                         Some(RowState::Failed) => 0,
                         Some(RowState::Waiting) => 2,
                         Some(RowState::Paused) => 3,
+                        Some(RowState::Later) => 4,
                         _ => 1,
                     };
                     g[k].1.push(id);
                 }
                 g.into_iter().filter(|g| !g.1.is_empty()).collect()
-            }
-            Page::Later => {
-                let (_, later) = model::queue_order(&ok);
-                if later.is_empty() { vec![] } else { vec![(String::new(), later)] }
             }
             Page::Finished => {
                 let mut v: Vec<(String, Vec<DownloadId>)> = vec![];
@@ -493,6 +516,10 @@ impl App {
     }
 
     pub fn count(&self, page: Page) -> usize {
+        if page == Page::Now {
+            // the queues of the other tabs too
+            return self.infos.iter().filter(|i| !model::finished(model::row_state(i)) && self.matches(i).is_some()).count();
+        }
         self.groups(page).iter().map(|g| g.1.len()).sum()
     }
 
@@ -707,8 +734,8 @@ impl App {
         if st.iter().any(|(s, i)| i.lane == Lane::Now && !model::finished(*s) && *s != RowState::Verifying) {
             v.push(Act::ToLater);
         }
-        if any(&|s| s == RowState::Later) {
-            v.push(Act::ToNow);
+        if !any(&model::finished) {
+            v.push(Act::ToQueue);
         }
         v.push(Act::Remove);
         if st.iter().any(|(s, i)| *s != RowState::Missing && i.downloaded > 0) {
@@ -734,8 +761,8 @@ impl App {
             Act::Limit => (ic::SPEED, t.limit, ""),
             Act::Checksum => (ic::SHIELD, t.checksum, ""),
             Act::Copy => (ic::COPY, t.copy_link, "Ctrl+C"),
-            Act::ToLater => (ic::CLOCK, t.to_later, ""),
-            Act::ToNow => (ic::PLAY, t.to_now, ""),
+            Act::ToQueue => (ic::LIST, t.to_queue, ""),
+            Act::ToLater => (ic::CLOCK, t.later, ""),
             Act::First => (ic::TOP, t.first, "Alt+Home"),
             Act::Last => (ic::BOTTOM, t.last, "Alt+End"),
             Act::Remove => (ic::TAKE_OUT, t.remove, "Del"),
@@ -799,6 +826,8 @@ impl App {
             Act::Resume | Act::Retry => {
                 each(&|i| matches!(i.status, Status::Paused | Status::Failed | Status::Running).then(|| self.be.resume(i.id)));
             }
+            // several at once keep to the number that may run together
+            Act::StartNow if ids.len() > 1 => each(&|i| (st(i) == RowState::Later).then(|| self.be.set_lane(i.id, Lane::Now))),
             Act::StartNow => each(&|i| matches!(st(i), RowState::Waiting | RowState::Later).then(|| self.be.start_now(i.id))),
             Act::Open => {
                 for i in &infos {
@@ -856,8 +885,17 @@ impl App {
                 let t = self.t().copied;
                 return self.say(t, false);
             }
-            Act::ToLater => each(&|i| (!model::finished(st(i))).then(|| self.be.set_lane(i.id, Lane::Later))),
-            Act::ToNow => each(&|i| (i.lane == Lane::Later).then(|| self.be.set_lane(i.id, Lane::Now))),
+            Act::ToQueue => {
+                let owner = if self.open == Some(ids[0]) { Hit::Det(Act::ToQueue) } else { Hit::Bar(Act::ToQueue) };
+                let at = if self.anchors.contains_key(&(Win::Main, owner)) { None } else { self.rects.get(&ids[0]).map(|r| (r.r() - 260.0, r.cy())) };
+                // the queue they all stand in already is left out
+                let from = self.queue_of(ids[0]).filter(|q| ids.iter().all(|i| self.queue_of(*i) == Some(*q)));
+                let v = ids.to_vec();
+                let items = self.queue_menu(from, |q| Pick::ToQueue(v.clone(), q));
+                self.show_popup(PopKind::Menu(items), owner, at, Win::Main);
+                return;
+            }
+            Act::ToLater => each(&|i| (i.lane == Lane::Now && !model::finished(st(i))).then(|| self.be.set_lane(i.id, Lane::Later))),
             Act::First => {
                 for i in infos.iter().rev() {
                     if let Err(e) = self.be.move_to(i.id, 0) {
@@ -990,6 +1028,8 @@ impl App {
         self.fptr = None;
         match f {
             FieldId::DetName => self.commit_details(),
+            FieldId::QueueName => self.save_queue_name(),
+            FieldId::QueueLimit => self.save_queue_limit(),
             FieldId::ProxyHost | FieldId::ProxyPort | FieldId::ProxyUser | FieldId::ProxyPass => self.save_proxy(),
             FieldId::Agent => self.save_agent(),
             FieldId::Add => {
@@ -1070,7 +1110,8 @@ impl App {
             leave: None,
             withdrawn: None,
             scroll: 0.0,
-            later: self.page == Page::Later,
+            queue: if self.query().is_empty() { self.tab() } else { rdm_core::DEFAULT_QUEUE },
+            new_queue: false,
         }
     }
 
@@ -1195,6 +1236,7 @@ impl App {
                     dir: c.dir.clone(),
                     checksum: (one && !sum.is_empty()).then(|| sum.clone()),
                     start,
+                    queue: Some(c.queue),
                     connections: c.conns,
                     speed_limit: limit,
                     source: c.source.clone(),
@@ -1206,10 +1248,11 @@ impl App {
 
     /// A button of the form (or Enter).
     pub fn finish_card(&mut self, id: u64, start: StartMode) {
-        let Some(reqs) = self.requests(id, start) else { return };
-        if reqs.is_empty() {
+        if self.requests(id, start).is_none_or(|r| r.is_empty()) || self.card_ref(id).is_some_and(|c| c.new_queue) && !self.make_card_queue(id) {
             return;
         }
+        let Some(reqs) = self.requests(id, start) else { return };
+        let into = self.card_ref(id).map(|c| c.queue);
         if let Some(d) = self.card_ref(id).and_then(|c| c.dir.clone()) {
             self.prefs.remember_dir(&d);
             self.save_prefs();
@@ -1223,7 +1266,8 @@ impl App {
             }
             self.close_card();
             self.refresh();
-            self.go(if start == StartMode::Later { Page::Later } else { Page::Now });
+            self.go(Page::Now);
+            self.open_tab(into.unwrap_or(rdm_core::DEFAULT_QUEUE));
         } else {
             self.ask_answers.push((id, reqs));
             self.close_ask(id);
@@ -1231,7 +1275,7 @@ impl App {
     }
 
     pub fn close_card(&mut self) {
-        if matches!(self.focus, Some(FieldId::CardName(_) | FieldId::CardLimit(_) | FieldId::CardSum(_))) {
+        if matches!(self.focus, Some(FieldId::CardName(_) | FieldId::CardLimit(_) | FieldId::CardSum(_) | FieldId::CardQueue(_))) {
             self.focus = None;
         }
         self.close_popup();
@@ -1263,8 +1307,9 @@ impl App {
         if links.is_empty() {
             return;
         }
-        let c = self.new_card(links.into_iter().map(|u| (AddRequest::new(u), None)).collect());
+        let mut c = self.new_card(links.into_iter().map(|u| (AddRequest::new(u), None)).collect());
         self.ask_local.push(c.id);
+        c.queue = rdm_core::DEFAULT_QUEUE;
         self.asks.push(c);
     }
 
@@ -1297,6 +1342,9 @@ impl App {
     // ---- popups
 
     pub fn show_popup(&mut self, kind: PopKind, owner: Hit, at: Option<(f32, f32)>, win: Win) {
+        if matches!(self.focus, Some(FieldId::QueueName | FieldId::QueueLimit)) {
+            self.blur();
+        }
         if let PopKind::Limit(of) = &kind {
             let now = match of {
                 LimitOf::Total => self.settings.speed_limit,
@@ -1314,6 +1362,9 @@ impl App {
     }
 
     pub fn close_popup(&mut self) {
+        if matches!(self.focus, Some(FieldId::QueueName | FieldId::QueueLimit)) {
+            self.blur();
+        }
         if let Some(p) = self.popup.as_mut()
             && p.leave.is_none()
         {
@@ -1364,10 +1415,212 @@ impl App {
         if bps == 0 { self.t().no_limit.into() } else { fmt::speed(bps as f64, self.lang) }
     }
 
-    // ---- Later
+    // ---- queues
+
+    pub fn queue(&self, id: QueueId) -> Option<&QueueState> {
+        self.queues.iter().find(|q| q.queue.id == id)
+    }
+
+    /// The queue a download stands in.
+    pub fn queue_of(&self, id: DownloadId) -> Option<QueueId> {
+        let i = self.info(id).filter(|i| !model::finished(model::row_state(i)))?;
+        Some(i.queue.filter(|q| self.queue(*q).is_some()).unwrap_or(rdm_core::DEFAULT_QUEUE))
+    }
+
+    pub fn queue_label(&self, id: QueueId) -> String {
+        match self.queue(id) {
+            Some(q) if !q.queue.name.is_empty() => q.queue.name.clone(),
+            _ => self.t().main_queue.into(),
+        }
+    }
+
+    /// The queue whose tab is open.
+    pub fn tab(&self) -> QueueId {
+        if self.queue(self.prefs.queue).is_some() { self.prefs.queue } else { rdm_core::DEFAULT_QUEUE }
+    }
+
+    pub fn open_tab(&mut self, id: QueueId) {
+        let at = |q: QueueId| self.queues.iter().position(|x| x.queue.id == q).unwrap_or(0);
+        let old = self.tab();
+        self.show_tab = true;
+        if id == old {
+            return;
+        }
+        self.tab_dir = if at(id) > at(old) { 1.0 } else { -1.0 };
+        self.tab_t0 = anim::now();
+        self.close_popup();
+        self.prefs.queue = id;
+        self.save_prefs();
+        self.sel.clear();
+        self.sel_anchor = None;
+        self.open_row(None);
+        self.scroll[Page::Now.index()] = 0.0;
+    }
+
+    /// The next tab, or the one before.
+    pub fn step_tab(&mut self, by: i32) {
+        let n = self.queues.len() as i32;
+        let me = self.queues.iter().position(|x| x.queue.id == self.tab()).unwrap_or(0) as i32;
+        if n > 1 {
+            self.open_tab(self.queues[(me + by).rem_euclid(n) as usize].queue.id);
+        }
+    }
+
+    /// The queue whose settings are open.
+    pub fn open_queue(&self) -> Option<Queue> {
+        let Some(PopKind::Queue(id)) = self.popup.as_ref().map(|p| &p.kind) else { return None };
+        self.queue(*id).map(|q| q.queue.clone())
+    }
+
+    pub fn change_queue(&mut self, f: impl FnOnce(&mut Queue)) {
+        let Some(mut q) = self.open_queue() else { return };
+        f(&mut q);
+        if let Err(e) = self.be.update_queue(q) {
+            self.error(&e);
+        }
+        self.queues = self.be.queues();
+    }
+
+    /// Opens the settings of a queue under the button in its tab.
+    pub fn show_queue(&mut self, id: QueueId) {
+        self.open_tab(id);
+        self.clock_typed = None;
+        self.show_popup(PopKind::Queue(id), Hit::QGear(id), None, Win::Main);
+        let n = self.queue_label(id);
+        self.fields.set(FieldId::QueueName, &n);
+        self.show_queue_limit();
+    }
+
+    fn show_queue_limit(&mut self) {
+        let v = self.open_queue().map_or(0, |q| q.speed_limit);
+        let text = if v == 0 { String::new() } else { amount(v as f64 / MB, self.lang) };
+        self.fields.set(FieldId::QueueLimit, &text);
+    }
+
+    pub fn save_queue_limit(&mut self) {
+        let text = self.fields.text(FieldId::QueueLimit);
+        let v = if text.trim().is_empty() { Some(0.0) } else { fmt::parse_amount(&text) };
+        if let Some(v) = v {
+            self.change_queue(|q| q.speed_limit = (v * MB) as u64);
+        }
+        self.show_queue_limit();
+    }
+
+    pub fn save_queue_name(&mut self) {
+        let Some(id) = self.open_queue().map(|q| q.id) else { return };
+        let old = self.queue_label(id);
+        let name = self.fields.text(FieldId::QueueName).trim().to_string();
+        if name.is_empty() || name == old {
+            self.fields.set(FieldId::QueueName, &old);
+            return;
+        }
+        if self.name_taken(&name, Some(id)) {
+            let e = self.t().queue_name_taken;
+            self.error(e);
+            self.fields.set(FieldId::QueueName, &old);
+            return;
+        }
+        self.change_queue(|q| q.name = name);
+    }
+
+    pub fn name_taken(&self, name: &str, but: Option<QueueId>) -> bool {
+        self.queues.iter().any(|q| Some(q.queue.id) != but && self.queue_label(q.queue.id).to_lowercase() == name.to_lowercase())
+    }
+
+    /// "Queue 2", the first number that is free.
+    pub fn free_queue_name(&self) -> String {
+        (self.queues.len() + 1..).map(|n| format!("{} {}", self.t().queue, fmt::int(n as i64, self.lang))).find(|n| !self.name_taken(n, None)).unwrap_or_default()
+    }
+
+    /// A new queue with a number for a name; its settings open with the name marked, ready to be typed over.
+    pub fn new_queue(&mut self) -> Option<QueueId> {
+        let name = self.free_queue_name();
+        match self.be.add_queue(&name) {
+            Ok(id) => {
+                self.queues = self.be.queues();
+                self.go(Page::Now);
+                self.show_queue(id);
+                self.focus_field(FieldId::QueueName);
+                Some(id)
+            }
+            Err(e) => {
+                self.error(&e);
+                None
+            }
+        }
+    }
+
+    pub fn delete_queue(&mut self) {
+        let Some(id) = self.open_queue().map(|q| q.id) else { return };
+        self.focus = None;
+        self.close_popup();
+        match self.be.remove_queue(id) {
+            Ok(()) => {
+                let t = self.t().queue_gone;
+                self.say(t, false);
+            }
+            Err(e) => self.error(&e),
+        }
+        self.open_tab(rdm_core::DEFAULT_QUEUE);
+        self.refresh();
+    }
+
+    /// Rows go into a queue; None makes a new one for them.
+    pub fn to_queue(&mut self, ids: &[DownloadId], queue: Option<QueueId>) {
+        let Some(q) = queue.or_else(|| self.new_queue()) else { return };
+        for id in ids {
+            if self.state(*id).is_some_and(|s| !model::finished(s))
+                && let Err(e) = self.be.set_queue(*id, q)
+            {
+                self.error(&e);
+            }
+        }
+        self.refresh();
+    }
+
+    /// The queues as a menu, "new queue" last.
+    pub fn queue_menu(&self, but: Option<QueueId>, pick: impl Fn(Option<QueueId>) -> Pick) -> Vec<Item> {
+        let mut v: Vec<Item> = self.queues.iter().filter(|q| Some(q.queue.id) != but).map(|q| Item::new(ic::LIST, &self.queue_label(q.queue.id), pick(Some(q.queue.id)))).collect();
+        let new = Item::new(ic::ADD, self.t().new_queue, pick(None));
+        v.push(if v.is_empty() { new } else { new.line() });
+        v
+    }
+
+    /// Makes the queue whose name was typed in the form. False: the name is no good, the form says so.
+    fn make_card_queue(&mut self, id: u64) -> bool {
+        let f = FieldId::CardQueue(id);
+        let name = self.fields.text(f).trim().to_string();
+        let taken = self.name_taken(&name, None);
+        if name.is_empty() || taken {
+            let e = if taken { self.t().queue_name_taken } else { self.t().err_empty_name };
+            self.fields.fail(f, e);
+            return false;
+        }
+        match self.be.add_queue(&name) {
+            Ok(q) => {
+                self.queues = self.be.queues();
+                if let Some(c) = self.card_mut(id) {
+                    c.queue = q;
+                    c.new_queue = false;
+                }
+                true
+            }
+            Err(e) => {
+                self.fields.fail(f, &e);
+                false
+            }
+        }
+    }
+
+    /// The still line of a row, with the plan of its queue.
+    pub fn still(&self, i: &DownloadInfo, st: RowState, line: Option<usize>) -> String {
+        let q = self.queue_of(i.id).filter(|_| i.lane == Lane::Later).and_then(|q| self.queue(q));
+        model::still_text(i, st, self.lang, line, q.map(|q| &q.queue.schedule), q.is_some_and(|q| q.running))
+    }
+
 
     pub fn set_clock(&mut self, which: u8, value: i32) {
-        self.change(|s| {
+        self.change_queue(|s| {
             let sc = &mut s.schedule;
             let stop = sc.stop_minute.unwrap_or(8 * 60);
             let turn = |m: u16| -> u16 {
@@ -1383,7 +1636,7 @@ impl App {
     }
 
     pub fn clock_value(&self, which: u8) -> i32 {
-        let s = &self.settings.schedule;
+        let Some(s) = self.open_queue().map(|q| q.schedule) else { return 0 };
         let m = if which < 2 { s.start_minute } else { s.stop_minute.unwrap_or(8 * 60) } as i32;
         if which % 2 == 0 { m / 60 } else { m % 60 }
     }
@@ -1397,7 +1650,7 @@ impl App {
     }
 
     pub fn toggle_day(&mut self, d: u8) {
-        self.change(|s| {
+        self.change_queue(|s| {
             let all = rdm_core::Weekday::ALL;
             let days = &mut s.schedule.days;
             if days.is_empty() {

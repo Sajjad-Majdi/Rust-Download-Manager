@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
 use rdm_core::{
-    AddRequest, DownloadId, DownloadInfo, ErrorKind, FileProbe, Lane, ProxyConfig, RetryInfo, Route, SegmentView, Settings, Source,
+    AddRequest, DownloadId, DownloadInfo, ErrorKind, FileProbe, Lane, ProxyConfig, Queue, QueueId, QueueState, RetryInfo, Route, SegmentView, Settings, Source,
     SourceKind, StartMode, Status,
 };
 
@@ -16,7 +16,8 @@ use crate::api::{Backend, Sys};
 pub struct FakeState {
     pub list: Vec<DownloadInfo>,
     pub settings: Settings,
-    pub later: bool,
+    /// The queues that run.
+    pub running: Vec<QueueId>,
     pub removed: Vec<(usize, DownloadInfo)>,
     pub probes: Vec<(AddRequest, u64)>,
     pub log: Vec<String>,
@@ -37,8 +38,33 @@ impl Backend for FakeBackend {
     fn settings(&self) -> Settings {
         self.0.borrow().settings.clone()
     }
-    fn later_running(&self) -> bool {
-        self.0.borrow().later
+    fn queues(&self) -> Vec<QueueState> {
+        let st = self.0.borrow();
+        st.settings.queues.iter().map(|q| QueueState { queue: q.clone(), running: st.running.contains(&q.id) }).collect()
+    }
+    fn add_queue(&self, name: &str) -> Result<QueueId, String> {
+        let mut st = self.0.borrow_mut();
+        let name = name.trim();
+        if name.is_empty() || st.settings.queues.iter().any(|q| q.name.to_lowercase() == name.to_lowercase()) {
+            return Err("there is a queue with this name".into());
+        }
+        let id = st.settings.queues.iter().map(|q| q.id).max().unwrap_or(1) + 1;
+        st.settings.queues.push(Queue { id, name: name.into(), ..Default::default() });
+        Ok(id)
+    }
+    fn update_queue(&self, q: Queue) -> Result<(), String> {
+        let mut st = self.0.borrow_mut();
+        let old = st.settings.queues.iter_mut().find(|x| x.id == q.id).ok_or("no such queue")?;
+        *old = q;
+        Ok(())
+    }
+    fn remove_queue(&self, id: QueueId) -> Result<(), String> {
+        let mut st = self.0.borrow_mut();
+        st.settings.queues.retain(|q| q.id != id || id == rdm_core::DEFAULT_QUEUE);
+        for i in st.list.iter_mut().filter(|i| i.queue == Some(id)) {
+            i.queue = Some(rdm_core::DEFAULT_QUEUE);
+        }
+        Ok(())
     }
     fn update_settings(&self, s: Settings) -> Result<(), String> {
         self.0.borrow_mut().settings = s;
@@ -102,6 +128,10 @@ impl Backend for FakeBackend {
         st.list.insert(at, i);
         Ok(())
     }
+    fn set_queue(&self, id: DownloadId, queue: QueueId) -> Result<(), String> {
+        find(&mut self.0.borrow_mut(), id)?.queue = Some(queue);
+        Ok(())
+    }
     fn set_lane(&self, id: DownloadId, lane: Lane) -> Result<(), String> {
         let mut st = self.0.borrow_mut();
         let i = find(&mut st, id)?;
@@ -155,11 +185,11 @@ impl Backend for FakeBackend {
         self.0.borrow_mut().settings.speed_limit = bps;
         Ok(())
     }
-    fn start_later(&self) {
-        self.0.borrow_mut().later = true;
+    fn start_queue(&self, id: QueueId) {
+        self.0.borrow_mut().running.push(id);
     }
-    fn stop_later(&self) {
-        self.0.borrow_mut().later = false;
+    fn stop_queue(&self, id: QueueId) {
+        self.0.borrow_mut().running.retain(|q| *q != id);
     }
     fn verify(&self, id: DownloadId, checksum: &str) -> Result<(), String> {
         let ck = rdm_core::Checksum::parse(checksum).ok_or_else(|| format!("invalid checksum: {checksum}"))?;
@@ -182,6 +212,7 @@ impl Backend for FakeBackend {
         i.category = crate::model::cat_of_ext(name.rsplit_once('.').map(|x| x.1).unwrap_or("")).into();
         i.status = if req.start == StartMode::Paused { Status::Paused } else { Status::Queued };
         i.lane = if req.start == StartMode::Later { Lane::Later } else { Lane::Now };
+        i.queue = Some(req.queue.unwrap_or(rdm_core::DEFAULT_QUEUE));
         i.source = req.source.clone();
         st.log.push(format!("add {}", req.url));
         st.list.push(i);
@@ -261,6 +292,7 @@ pub fn info(id: u64, name: &str, cat: &str, total: Option<u64>, done: u64, statu
         category: cat.into(),
         status,
         lane: Lane::Now,
+        queue: None,
         total,
         downloaded: done,
         speed: 0.0,
@@ -343,9 +375,11 @@ pub fn sample() -> Vec<DownloadInfo> {
     v.push(h);
     let mut l1 = info(11, "debian-13.2.0-amd64-netinst.iso", "archive", Some(754 * MB), 0, Status::Queued);
     l1.lane = Lane::Later;
+    l1.queue = Some(rdm_core::DEFAULT_QUEUE);
     v.push(l1);
     let mut l2 = info(12, "Big.Buck.Bunny.4K.60fps.mp4", "video", Some(3 * GB), 0, Status::Queued);
     l2.lane = Lane::Later;
+    l2.queue = Some(rdm_core::DEFAULT_QUEUE);
     v.push(l2);
     // history
     let fin = [

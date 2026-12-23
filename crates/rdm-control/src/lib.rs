@@ -9,15 +9,16 @@
 //! `queued`, `later`, `downloading`, `retrying`, `paused`, `verifying`,
 //! `done`, `failed`.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::time::Duration;
 
 use rdm_core::{
-    AddRequest, DownloadId, DownloadInfo, Engine, Event, Lane, Source, SourceKind, StartMode, Status,
+    AddRequest, DEFAULT_QUEUE, DownloadId, DownloadInfo, Engine, Event, Lane, Queue, QueueId, Source, SourceKind,
+    StartMode, Status,
 };
 use rdm_ipc::server::Call;
-use rdm_ipc::{Action, Item, ListFilter, Reply, Request, event, reason};
+use rdm_ipc::{Action, Item, ListFilter, QueueAction, Reply, Request, event, reason};
 use serde_json::{Value, json};
 
 /// A question for the user: links handed over by the browser, the command
@@ -91,6 +92,54 @@ pub fn record(i: &DownloadInfo) -> Value {
         m.insert("state".into(), state(i).into());
     }
     v
+}
+
+fn queue_names(engine: &Engine) -> HashMap<QueueId, String> {
+    engine.queues().into_iter().map(|qs| (qs.queue.id, qs.queue.name)).collect()
+}
+
+fn record_with_queues(i: &DownloadInfo, names: &HashMap<QueueId, String>) -> Value {
+    let mut v = record(i);
+    if let Some(m) = v.as_object_mut() {
+        let qname = i
+            .queue
+            .map(|qid| Value::String(names.get(&qid).cloned().unwrap_or_default()))
+            .unwrap_or(Value::Null);
+        m.insert("queue_name".into(), qname);
+    }
+    v
+}
+
+fn find_queue(engine: &Engine, raw: &str) -> Option<Queue> {
+    let raw = raw.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    let queues = engine.queues();
+    if let Ok(id) = raw.parse::<QueueId>()
+        && let Some(qs) = queues.iter().find(|qs| qs.queue.id == id)
+    {
+        return Some(qs.queue.clone());
+    }
+    let lower = raw.to_lowercase();
+    queues
+        .into_iter()
+        .find(|qs| !qs.queue.name.is_empty() && qs.queue.name.to_lowercase() == lower)
+        .map(|qs| qs.queue)
+}
+
+fn resolve_or_create_queue(engine: &Engine, raw: &str) -> Result<QueueId, Reply> {
+    let raw = raw.trim();
+    if raw.is_empty() {
+        return Err(Reply::failed(reason::INVALID, "queue name is empty"));
+    }
+    if let Some(q) = find_queue(engine, raw) {
+        return Ok(q.id);
+    }
+    if raw.parse::<QueueId>().is_ok() {
+        return Err(Reply::failed(reason::NOT_FOUND, format!("no queue {raw}")));
+    }
+    engine.add_queue(raw).map_err(engine_error)
 }
 
 /// Finished for good: done, or failed with no retry waiting.
@@ -183,7 +232,7 @@ pub fn request_of_with_settings(item: &Item, settings: &rdm_core::Settings) -> A
 fn engine_error(e: rdm_core::Error) -> Reply {
     match e {
         rdm_core::Error::NotFound(id) => Reply::failed(reason::NOT_FOUND, format!("no download {}", id.0)),
-        rdm_core::Error::InvalidUrl(_) | rdm_core::Error::InvalidChecksum(_) => {
+        rdm_core::Error::InvalidUrl(_) | rdm_core::Error::InvalidChecksum(_) | rdm_core::Error::Queue(_) => {
             Reply::failed(reason::INVALID, e.to_string())
         }
         other => Reply::failed(reason::ERROR, other.to_string()),
@@ -269,6 +318,16 @@ pub async fn answer(engine: &Engine, host: &std::sync::Arc<dyn Host>, call: Call
             return;
         }
         Request::Add { items, ask: false, options, source, by } => {
+            let target_queue = match options.queue.as_deref() {
+                Some(raw) => match resolve_or_create_queue(engine, raw) {
+                    Ok(qid) => Some(qid),
+                    Err(reply) => {
+                        call.answer(reply).await;
+                        return;
+                    }
+                },
+                None => None,
+            };
             let settings = engine.settings();
             let mut ids = vec![];
             let mut errors = vec![];
@@ -289,6 +348,7 @@ pub async fn answer(engine: &Engine, host: &std::sync::Arc<dyn Host>, call: Call
                     } else {
                         StartMode::Now
                     },
+                    queue: target_queue,
                     source: source_of(*source, by.clone()),
                     ..request_of_with_settings(item, &settings)
                 };
@@ -312,14 +372,34 @@ pub async fn answer(engine: &Engine, host: &std::sync::Arc<dyn Host>, call: Call
             Err(e) => Reply::failed(reason::PROBE_FAILED, e.to_string()),
         },
         Request::List { filter } => {
-            let list: Vec<Value> = engine.list().iter().filter(|i| matches(i, filter)).map(record).collect();
+            let names = queue_names(engine);
+            let list: Vec<Value> =
+                engine.list().iter().filter(|i| matches(i, filter)).map(|i| record_with_queues(i, &names)).collect();
             Reply::data(Value::Array(list))
         }
         Request::Info { id } => match engine.get(DownloadId(*id)) {
-            Some(i) => Reply::data(record(&i)),
+            Some(i) => {
+                let names = queue_names(engine);
+                Reply::data(record_with_queues(&i, &names))
+            }
             None => Reply::failed(reason::NOT_FOUND, format!("no download {id}")),
         },
-        Request::Control { ids, action, delete_file, .. } => {
+        Request::Control { ids, action, delete_file, queue, .. } => {
+            let move_target = if *action == Action::Move {
+                match queue.as_deref() {
+                    None => Some(None),
+                    Some(raw) => match find_queue(engine, raw) {
+                        Some(q) => Some(Some(q.id)),
+                        None => {
+                            let r = Reply::failed(reason::NOT_FOUND, format!("no queue {raw}"));
+                            call.answer(r).await;
+                            return;
+                        }
+                    },
+                }
+            } else {
+                None
+            };
             let mut done = vec![];
             let mut missing = vec![];
             for &id in ids {
@@ -329,6 +409,7 @@ pub async fn answer(engine: &Engine, host: &std::sync::Arc<dyn Host>, call: Call
                     Action::Resume | Action::Retry => engine.resume(id),
                     Action::StartNow => engine.start_now(id),
                     Action::Later => engine.set_lane(id, Lane::Later),
+                    Action::Move => engine.set_queue(id, move_target.unwrap_or(None)),
                     // Files always go to the Recycle Bin (never deleted for good).
                     Action::Remove => engine.remove(id, *delete_file),
                 };
@@ -365,24 +446,112 @@ pub async fn answer(engine: &Engine, host: &std::sync::Arc<dyn Host>, call: Call
             }
         }
         Request::Schedule { set } => {
-            let mut s = engine.settings();
+            let mut q1 = engine
+                .queues()
+                .into_iter()
+                .find(|qs| qs.queue.id == DEFAULT_QUEUE)
+                .map(|qs| qs.queue)
+                .unwrap_or_default();
             if let Some(patch) = set {
-                let mut cur = serde_json::to_value(&s.schedule).unwrap_or(Value::Null);
+                let mut cur = serde_json::to_value(&q1.schedule).unwrap_or(Value::Null);
                 merge(&mut cur, patch);
                 match serde_json::from_value(cur) {
-                    Ok(sched) => s.schedule = sched,
+                    Ok(sched) => q1.schedule = sched,
                     Err(e) => {
                         call.answer(Reply::failed(reason::INVALID, format!("bad schedule: {e}"))).await;
                         return;
                     }
                 }
-                if let Err(e) = engine.update_settings(s.clone()) {
+                if let Err(e) = engine.update_queue(q1.clone()) {
                     call.answer(engine_error(e)).await;
                     return;
                 }
             }
-            Reply::data(serde_json::to_value(&s.schedule).unwrap_or(Value::Null))
+            Reply::data(serde_json::to_value(&q1.schedule).unwrap_or(Value::Null))
         }
+        Request::Queues { action, queue, set } => match action {
+            QueueAction::List => Reply::data(serde_json::to_value(engine.queues()).unwrap_or(Value::Null)),
+            QueueAction::Add => {
+                let name = queue.as_deref().unwrap_or("");
+                match engine.add_queue(name) {
+                    Ok(id) => {
+                        let qs = engine.queues().into_iter().find(|q| q.queue.id == id);
+                        Reply::data(serde_json::to_value(&qs).unwrap_or(Value::Null))
+                    }
+                    Err(e) => engine_error(e),
+                }
+            }
+            QueueAction::Set => {
+                let raw = queue.as_deref().unwrap_or("");
+                let Some(q) = find_queue(engine, raw) else {
+                    let r = Reply::failed(reason::NOT_FOUND, format!("no queue {raw}"));
+                    call.answer(r).await;
+                    return;
+                };
+                let Some(patch @ Value::Object(map)) = set else {
+                    call.answer(Reply::failed(reason::INVALID, "set must be a JSON object")).await;
+                    return;
+                };
+                for key in map.keys() {
+                    if !matches!(key.as_str(), "name" | "schedule" | "end_action" | "max_active" | "speed_limit") {
+                        let r = Reply::failed(reason::INVALID, format!("unknown queue key: {key}"));
+                        call.answer(r).await;
+                        return;
+                    }
+                }
+                let mut cur = serde_json::to_value(&q).unwrap_or(Value::Null);
+                merge(&mut cur, patch);
+                let mut updated: Queue = match serde_json::from_value(cur) {
+                    Ok(u) => u,
+                    Err(e) => {
+                        call.answer(Reply::failed(reason::INVALID, format!("bad queue settings: {e}"))).await;
+                        return;
+                    }
+                };
+                updated.id = q.id;
+                match engine.update_queue(updated) {
+                    Ok(()) => {
+                        let qs = engine.queues().into_iter().find(|x| x.queue.id == q.id);
+                        Reply::data(serde_json::to_value(&qs).unwrap_or(Value::Null))
+                    }
+                    Err(e) => engine_error(e),
+                }
+            }
+            QueueAction::Remove => {
+                let raw = queue.as_deref().unwrap_or("");
+                let Some(q) = find_queue(engine, raw) else {
+                    let r = Reply::failed(reason::NOT_FOUND, format!("no queue {raw}"));
+                    call.answer(r).await;
+                    return;
+                };
+                match engine.remove_queue(q.id) {
+                    Ok(()) => Reply::ok(),
+                    Err(e) => engine_error(e),
+                }
+            }
+            QueueAction::Start => {
+                let raw = queue.as_deref().unwrap_or("");
+                let Some(q) = find_queue(engine, raw) else {
+                    let r = Reply::failed(reason::NOT_FOUND, format!("no queue {raw}"));
+                    call.answer(r).await;
+                    return;
+                };
+                engine.start_queue(q.id);
+                let qs = engine.queues().into_iter().find(|x| x.queue.id == q.id);
+                Reply::data(serde_json::to_value(&qs).unwrap_or(Value::Null))
+            }
+            QueueAction::Stop => {
+                let raw = queue.as_deref().unwrap_or("");
+                let Some(q) = find_queue(engine, raw) else {
+                    let r = Reply::failed(reason::NOT_FOUND, format!("no queue {raw}"));
+                    call.answer(r).await;
+                    return;
+                };
+                engine.stop_queue(q.id);
+                let qs = engine.queues().into_iter().find(|x| x.queue.id == q.id);
+                Reply::data(serde_json::to_value(&qs).unwrap_or(Value::Null))
+            }
+        },
         Request::Settings { set } => {
             let s = engine.settings();
             let mut cur = serde_json::to_value(&s).unwrap_or(Value::Null);
@@ -529,7 +698,8 @@ async fn wait(engine: &Engine, ids: Vec<u64>, timeout_ms: Option<u64>) -> Reply 
             return Reply::failed(reason::NOT_FOUND, format!("no download {}", ids[pos].0));
         }
         let infos: Vec<DownloadInfo> = infos.into_iter().flatten().collect();
-        let records = Value::Array(infos.iter().map(record).collect());
+        let names = queue_names(engine);
+        let records = Value::Array(infos.iter().map(|i| record_with_queues(i, &names)).collect());
         if infos.iter().all(settled) {
             let failed = infos.iter().any(|i| i.status == Status::Failed);
             let mut r = Reply::data(records);
@@ -568,17 +738,18 @@ async fn watch(engine: &Engine, call: Call, ids: Vec<u64>) {
             _ = out.closed() => return,
             e = events.recv() => e,
         };
+        let names = queue_names(engine);
         let lines: Vec<Reply> = match e {
-            Ok(Event::Added(id)) if pick(id) => engine.get(id).map(|i| Reply::event(event::ADDED, record(&i))).into_iter().collect(),
-            Ok(Event::Changed(id)) if pick(id) => engine.get(id).map(|i| Reply::event(event::STATE, record(&i))).into_iter().collect(),
-            Ok(Event::Completed(id)) if pick(id) => engine.get(id).map(|i| Reply::event(event::DONE, record(&i))).into_iter().collect(),
-            Ok(Event::Failed(id, _)) if pick(id) => engine.get(id).map(|i| Reply::event(event::FAILED, record(&i))).into_iter().collect(),
+            Ok(Event::Added(id)) if pick(id) => engine.get(id).map(|i| Reply::event(event::ADDED, record_with_queues(&i, &names))).into_iter().collect(),
+            Ok(Event::Changed(id)) if pick(id) => engine.get(id).map(|i| Reply::event(event::STATE, record_with_queues(&i, &names))).into_iter().collect(),
+            Ok(Event::Completed(id)) if pick(id) => engine.get(id).map(|i| Reply::event(event::DONE, record_with_queues(&i, &names))).into_iter().collect(),
+            Ok(Event::Failed(id, _)) if pick(id) => engine.get(id).map(|i| Reply::event(event::FAILED, record_with_queues(&i, &names))).into_iter().collect(),
             Ok(Event::Removed(id)) if pick(id) => vec![Reply::event(event::REMOVED, json!({ "id": id.0 }))],
             Ok(Event::Progress) => engine
                 .list_active()
                 .iter()
                 .filter(|i| i.status == Status::Running && pick(i.id))
-                .map(|i| Reply::event(event::PROGRESS, record(i)))
+                .map(|i| Reply::event(event::PROGRESS, record_with_queues(i, &names)))
                 .collect(),
             Ok(_) => vec![],
             Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => vec![],
@@ -777,6 +948,7 @@ async fn offer(
                     file_name: chosen.file_name.or(base.file_name.clone()),
                     dir: chosen.dir,
                     start: chosen.start,
+                    queue: chosen.queue,
                     checksum: chosen.checksum,
                     connections: chosen.connections,
                     speed_limit: chosen.speed_limit,

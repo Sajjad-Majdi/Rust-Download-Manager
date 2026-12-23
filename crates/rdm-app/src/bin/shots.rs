@@ -38,6 +38,7 @@ fn app(list: Vec<DownloadInfo>, dark: bool, fa: bool) -> (App, FakeBackend) {
     settings.theme = if dark { rdm_core::Theme::Dark } else { rdm_core::Theme::Light };
     let be = FakeBackend(Rc::new(RefCell::new(FakeState { list, settings, ..Default::default() })));
     let dir = std::env::temp_dir().join("rdm-shots-none");
+    let _ = std::fs::create_dir_all(&dir);
     let a = App::new(Box::new(be.clone()), Box::new(FakeSys::default()), dir);
     (a, be)
 }
@@ -83,9 +84,29 @@ fn main() {
         println!("{name}");
     };
     let big = (1040.0, 700.0);
-    let later_on = |s: &mut Shot| {
-        s.app.change(|x| x.schedule.enabled = true);
-        s.app.go(Page::Later);
+    // two queues more, one planned for the night with its settings open
+    let queues = |s: &mut Shot| {
+        use rdm_app::api::Backend;
+        let (a, b) = if s.app.lang.fa() { ("سریال", "کارهای دانشگاه") } else { ("Series", "University") };
+        let q = s.be.add_queue(a).expect("queue");
+        let u = s.be.add_queue(b).expect("queue");
+        let mut e = fake::info(31, "Sintel.2160p.mkv", "video", Some(1_400_000_000), 0, rdm_core::Status::Queued);
+        e.lane = rdm_core::Lane::Later;
+        e.queue = Some(q);
+        let mut e2 = e.clone();
+        e2.id = rdm_core::DownloadId(32);
+        e2.file_name = Some("Elephants.Dream.1080p.mkv".into());
+        let mut e3 = fake::info(33, "lecture-07-operating-systems.pdf", "document", Some(24_000_000), 0, rdm_core::Status::Queued);
+        e3.lane = rdm_core::Lane::Later;
+        e3.queue = Some(u);
+        let mut st = s.be.0.borrow_mut();
+        st.list.retain(|i| i.id.0 != 7 && i.id.0 != 8 && i.id.0 != 9 && i.id.0 != 10 && i.id.0 != 6);
+        st.list.extend([e, e2, e3]);
+        if let Some(x) = st.settings.queues.iter_mut().find(|x| x.id == q) {
+            x.schedule.enabled = true;
+        }
+        drop(st);
+        s.app.refresh();
     };
     let link = "https://mirrors.example.org/iso/fedora-workstation-43-x86_64.iso";
     let add = |s: &mut Shot| {
@@ -110,7 +131,7 @@ fn main() {
         go(&format!("1-now-{th}"), dark, false, fake::sample(), big, 1.0, &|_| {});
         go(&format!("1-now-icons-{th}"), dark, false, fake::sample(), big, 1.0, &|s| {
             s.app.prefs.nav_open = false;
-            s.hover = Some(Hit::Tab(Page::Later));
+            s.hover = Some(Hit::Tab(Page::Finished));
         });
         go(&format!("2-open-{th}"), dark, false, fake::sample(), big, 1.0, &|s| {
             let id = s.app.infos[0].id;
@@ -118,7 +139,22 @@ fn main() {
             s.app.open_row(Some(id));
         });
         go(&format!("3-add-{th}"), dark, false, fake::sample(), big, 1.0, &add);
-        go(&format!("4-later-{th}"), dark, false, fake::sample(), big, 1.0, &later_on);
+        go(&format!("4-later-{th}"), dark, false, fake::sample(), big, 1.0, &queues);
+        go(&format!("4-queue-open-{th}"), dark, false, fake::sample(), big, 1.0, &|s| {
+            queues(s);
+            s.app.open_tab(2);
+            s.app.tab_t0 = 0.0;
+            s.app.show_queue(2);
+            s.be.0.borrow_mut().running.push(1);
+            s.app.refresh();
+        });
+        go(&format!("4-queue-menu-{th}"), dark, false, fake::sample(), big, 1.0, &|s| {
+            queues(s);
+            add(s);
+            let id = s.app.card.as_ref().map(|c| c.id).unwrap_or(0);
+            let m = s.app.queue_menu(None, |q| rdm_app::app::Pick::CardQueue(id, q));
+            s.app.show_popup(PopKind::Menu(m), Hit::Card(id, rdm_app::ui::CardHit::Queue), None, Win::Main);
+        });
         go(&format!("5-finished-{th}"), dark, false, fake::sample(), big, 1.0, &|s| s.app.go(Page::Finished));
         go(&format!("6-settings-{th}"), dark, false, fake::sample(), big, 1.0, &|s| s.app.go(Page::Settings));
         for (k, n) in [(1u8, "downloads"), (2, "browser"), (3, "network"), (4, "advanced")] {
@@ -129,6 +165,15 @@ fn main() {
         }
         go(&format!("b-ask-one-{th}"), dark, false, fake::sample(), (560.0, 420.0), 1.0, &|s| ask(s, &[link]));
         go(&format!("b-ask-many-{th}"), dark, false, fake::sample(), (560.0, 560.0), 1.0, &|s| ask(s, &[link, "https://example.org/a/very-long-file-name-that-does-not-fit-in-one-line-of-the-form-2026-12-23.tar.zst", "https://example.org/clip.mp4"]));
+        go(&format!("b-ask-queue-{th}"), dark, false, fake::sample(), (560.0, 560.0), 1.0, &|s| {
+            ask(s, &[link, "https://example.org/b/part2.rar", "https://example.org/clip.mp4"]);
+            let n = s.app.free_queue_name();
+            let c = s.app.asks.last_mut().expect("the form");
+            c.new_queue = true;
+            let id = c.id;
+            s.app.fields.set(FieldId::CardQueue(id), &n);
+            s.app.focus_field(FieldId::CardQueue(id));
+        });
         go(&format!("c-tray-{th}"), dark, false, fake::sample(), (420.0, 520.0), 1.0, &|s| s.what = What::Tray);
         go(&format!("c-tray-menu-{th}"), dark, false, fake::sample(), (260.0, 320.0), 1.0, &|s| s.what = What::TrayMenu);
         go(&format!("d-limit-{th}"), dark, false, fake::sample(), big, 1.0, &|s| s.app.show_popup(PopKind::Limit(LimitOf::Total), Hit::LimitBtn, None, Win::Main));
@@ -163,6 +208,17 @@ fn main() {
         s.app.section = 2;
     });
     go("7-now-fa", false, true, fake::sample(), big, 1.0, &|_| {});
+    go("4-queues-fa", false, true, fake::sample(), big, 1.0, &|s| {
+        queues(s);
+        s.app.open_tab(2);
+        s.app.tab_t0 = 0.0;
+    });
+    go("4-queue-small", true, false, fake::sample(), (640.0, 520.0), 1.0, &|s| {
+        queues(s);
+        s.app.open_tab(2);
+        s.app.tab_t0 = 0.0;
+        s.app.show_queue(2);
+    });
     go("8-small", true, false, fake::sample(), (640.0, 440.0), 1.0, &|_| {});
     go("9-first", false, false, vec![], big, 1.0, &|_| {});
 }

@@ -367,12 +367,12 @@ async fn later_list_waits_until_started() {
     assert_eq!((info.status, info.lane), (Status::Queued, Lane::Later));
     assert_eq!(srv.st.requests.load(std::sync::atomic::Ordering::Relaxed), 0);
 
-    e.start_later();
+    e.start_queue(rdm_core::DEFAULT_QUEUE);
     let info = wait_for(&e, id, 10, done).await;
     assert_eq!(info.status, Status::Completed);
     // Closes itself when empty.
     tokio::time::sleep(Duration::from_millis(700)).await;
-    assert!(!e.later_running());
+    assert!(!e.queues().into_iter().find(|q| q.queue.id == rdm_core::DEFAULT_QUEUE).unwrap().running);
     e.shutdown().await;
 }
 

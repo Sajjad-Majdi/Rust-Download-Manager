@@ -158,3 +158,89 @@ fn wait_times_out_with_its_own_code() {
     let (code, _) = rdm.run(&["remove", &id]);
     assert_eq!(code, 0);
 }
+
+#[test]
+fn queues_cli_and_move_and_schedule_work() {
+    let (rdm, root) = rdm("queues");
+    let body: Vec<u8> = (0..120_000u32).map(|i| (i * 11 % 251) as u8).collect();
+    let base = serve(body.clone());
+
+    let dl = root.join("dl");
+    let set = serde_json::json!({ "download_dir": dl, "proxy": { "kind": "none" } }).to_string();
+    assert_eq!(rdm.run(&["settings", "--set", &set]).0, 0);
+
+    // Initially only the default queue (id 1) exists.
+    let (code, v) = rdm.run(&["queue"]);
+    assert_eq!(code, 0, "{v}");
+    let qs = v["data"].as_array().unwrap();
+    assert_eq!(qs.len(), 1);
+    assert_eq!(qs[0]["queue"]["id"], 1);
+    assert_eq!(qs[0]["running"], false);
+
+    // `rdm add --queue Night` creates missing queue "Night" and puts download in it.
+    let (code, v) = rdm.run(&["add", &format!("{base}/n1.bin"), "--queue", "Night", "--later"]);
+    assert_eq!(code, 0, "{v}");
+    let id1 = v["ids"][0].as_u64().unwrap();
+
+    // Listed download carries queue id and queue_name.
+    let (code, v) = rdm.run(&["list"]);
+    assert_eq!(code, 0, "{v}");
+    let rec = &v["data"][0];
+    assert_eq!(rec["id"], id1);
+    assert_eq!(rec["state"], "later");
+    assert_eq!(rec["queue"], 2);
+    assert_eq!(rec["queue_name"], "Night");
+
+    // `rdm queue add` + `rdm queue set` (partial keys).
+    let (code, v) = rdm.run(&["queue", "add", "Movies"]);
+    assert_eq!(code, 0, "{v}");
+    assert_eq!(v["data"]["queue"]["name"], "Movies");
+    let movies_id = v["data"]["queue"]["id"].as_u64().unwrap();
+
+    let (code, v) = rdm.run(&["queue", "set", "Movies", r#"{"max_active":3,"end_action":"sleep"}"#]);
+    assert_eq!(code, 0, "{v}");
+    assert_eq!(v["data"]["queue"]["max_active"], 3);
+    assert_eq!(v["data"]["queue"]["end_action"], "sleep");
+    assert_eq!(v["data"]["queue"]["name"], "Movies");
+
+    // `rdm schedule` keeps working on queue 1.
+    let (code, v) = rdm.run(&["schedule", "--set", r#"{"enabled":false,"start_minute":180}"#]);
+    assert_eq!(code, 0, "{v}");
+    assert_eq!(v["data"]["start_minute"], 180);
+    let (_, v) = rdm.run(&["queue"]);
+    assert_eq!(v["data"][0]["queue"]["schedule"]["start_minute"], 180);
+
+    // `rdm move <id> --queue Movies` moves download to Movies.
+    let (code, v) = rdm.run(&["move", &id1.to_string(), "--queue", "Movies"]);
+    assert_eq!(code, 0, "{v}");
+    let (_, v) = rdm.run(&["info", &id1.to_string()]);
+    assert_eq!(v["data"]["queue"], movies_id);
+    assert_eq!(v["data"]["queue_name"], "Movies");
+
+    // `rdm queue start Movies` runs it to completion.
+    let (code, v) = rdm.run(&["queue", "start", "Movies"]);
+    assert_eq!(code, 0, "{v}");
+    let (code, v) = rdm.run(&["wait", &id1.to_string(), "--timeout", "20"]);
+    assert_eq!(code, 0, "{v}");
+    assert_eq!(v["data"][0]["state"], "done");
+
+    // `rdm queue stop` & `rdm queue remove`.
+    let (code, _) = rdm.run(&["queue", "stop", "Night"]);
+    assert_eq!(code, 0);
+    let (code, _) = rdm.run(&["queue", "remove", "Night"]);
+    assert_eq!(code, 0);
+    // Cannot remove default queue (id 1).
+    let (code, _) = rdm.run(&["queue", "remove", "1"]);
+    assert_eq!(code, 6);
+
+    // `rdm move <id> --queue none` moves a waiting download to the main queue and starts it.
+    let (code, v) = rdm.run(&["add", &format!("{base}/n2.bin"), "--queue", "Movies", "--later"]);
+    assert_eq!(code, 0, "{v}");
+    let id2 = v["ids"][0].as_u64().unwrap();
+    let (code, v) = rdm.run(&["move", &id2.to_string(), "--queue", "none"]);
+    assert_eq!(code, 0, "{v}");
+    let (code, v) = rdm.run(&["wait", &id2.to_string(), "--timeout", "20"]);
+    assert_eq!(code, 0, "{v}");
+    assert_eq!(v["data"][0]["state"], "done");
+    assert_eq!(v["data"][0]["queue"], 1);
+}

@@ -1,4 +1,5 @@
 {
+  "readingQualities": { "message": "Reading the qualities…" },
   "extName": {
     "message": "RDM – download manager"
   },

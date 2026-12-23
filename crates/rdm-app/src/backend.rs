@@ -4,7 +4,7 @@
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
-use rdm_core::{AddRequest, DownloadId, DownloadInfo, Engine, FileProbe, Lane, ProxyConfig, Route, Settings};
+use rdm_core::{AddRequest, DownloadId, DownloadInfo, Engine, FileProbe, Lane, ProxyConfig, Queue, QueueId, QueueState, Route, Settings};
 
 use crate::api::Backend;
 
@@ -54,8 +54,17 @@ impl Backend for EngineBackend {
     fn settings(&self) -> Settings {
         self.engine.settings()
     }
-    fn later_running(&self) -> bool {
-        self.engine.later_running()
+    fn queues(&self) -> Vec<QueueState> {
+        self.engine.queues()
+    }
+    fn add_queue(&self, name: &str) -> Result<QueueId, String> {
+        self.engine.add_queue(name).map_err(e2s)
+    }
+    fn update_queue(&self, q: Queue) -> Result<(), String> {
+        self.engine.update_queue(q).map_err(e2s)
+    }
+    fn remove_queue(&self, id: QueueId) -> Result<(), String> {
+        self.engine.remove_queue(id).map_err(e2s)
     }
     fn update_settings(&self, s: Settings) -> Result<(), String> {
         self.engine.update_settings(s).map_err(e2s)
@@ -80,6 +89,9 @@ impl Backend for EngineBackend {
     }
     fn undo_remove(&self, id: DownloadId) -> Result<(), String> {
         self.engine.undo_remove(id).map_err(e2s)
+    }
+    fn set_queue(&self, id: DownloadId, queue: QueueId) -> Result<(), String> {
+        self.engine.set_queue(id, Some(queue)).map_err(e2s)
     }
     fn set_lane(&self, id: DownloadId, lane: Lane) -> Result<(), String> {
         self.engine.set_lane(id, lane).map_err(e2s)
@@ -106,11 +118,11 @@ impl Backend for EngineBackend {
     fn set_global_limit(&self, bps: u64) -> Result<(), String> {
         self.engine.set_global_speed_limit(bps).map_err(e2s)
     }
-    fn start_later(&self) {
-        self.engine.start_later()
+    fn start_queue(&self, id: QueueId) {
+        self.engine.start_queue(id)
     }
-    fn stop_later(&self) {
-        self.engine.stop_later()
+    fn stop_queue(&self, id: QueueId) {
+        self.engine.stop_queue(id)
     }
     fn verify(&self, id: DownloadId, checksum: &str) -> Result<(), String> {
         self.engine.verify(id, checksum).map_err(e2s)

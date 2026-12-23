@@ -30,7 +30,10 @@ mod webm;
 
 pub use category::{Category, category_for, default_categories};
 pub use checksum::{Checksum, ChecksumKind, compute_file_checksum};
-pub use config::{CatchSettings, LaterEndAction, ProxyConfig, Settings, Theme, default_data_dir};
+pub use config::{
+    CatchSettings, DEFAULT_QUEUE, LaterEndAction, ProxyConfig, Queue, QueueId, QueueState, Settings, Theme,
+    default_data_dir,
+};
 pub use download::DetailedProbe;
 pub use engine::Engine;
 pub use filename::sanitize_file_name;
@@ -72,6 +75,8 @@ pub enum Error {
     StateUnreadable(String),
     /// A file operation on a finished download failed.
     File(String),
+    /// A queue operation failed (invalid name, duplicate, unknown or protected queue).
+    Queue(String),
 }
 
 impl std::fmt::Display for Error {
@@ -85,6 +90,7 @@ impl std::fmt::Display for Error {
             Error::Locked(p) => write!(f, "another RDM is already using {}", p.display()),
             Error::StateUnreadable(e) => write!(f, "can't read the download list: {e}"),
             Error::File(e) => write!(f, "{e}"),
+            Error::Queue(e) => write!(f, "{e}"),
         }
     }
 }

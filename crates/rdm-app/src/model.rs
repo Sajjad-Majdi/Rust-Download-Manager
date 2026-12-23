@@ -408,7 +408,7 @@ pub fn parts(i: &DownloadInfo) -> Vec<Part> {
 }
 
 /// The state of a row in one line.
-pub fn still_text(i: &DownloadInfo, s: RowState, lang: Lang, line_pos: Option<usize>, sched: &Schedule, later_open: bool) -> String {
+pub fn still_text(i: &DownloadInfo, s: RowState, lang: Lang, line_pos: Option<usize>, sched: Option<&Schedule>, later_open: bool) -> String {
     let t = tr(lang);
     let sep = fmt::sep(lang);
     let size = i.total.map(|x| fmt::size(x, lang));
@@ -434,7 +434,7 @@ pub fn still_text(i: &DownloadInfo, s: RowState, lang: Lang, line_pos: Option<us
         RowState::Later => {
             let a = if later_open {
                 t.waiting.to_string()
-            } else if sched.enabled {
+            } else if let Some(sched) = sched.filter(|s| s.enabled) {
                 format!("{} {}", t.starts_at, fmt::clock(sched.start_minute as i64, lang))
             } else {
                 t.planned.to_string()
@@ -486,6 +486,7 @@ mod tests {
             category: "archive".into(),
             status,
             lane: Lane::Now,
+            queue: None,
             total: Some(1000),
             downloaded: 400,
             speed: 100.0,
@@ -633,18 +634,18 @@ mod tests {
         let s = Schedule::default();
         let mut w = info(2, Status::Queued);
         w.total = Some(140 * 1024 * 1024);
-        assert_eq!(still_text(&w, RowState::Waiting, Lang::En, Some(1), &s, false), "Next in line · 140 MB");
-        assert_eq!(still_text(&w, RowState::Waiting, Lang::En, Some(3), &s, false), "3rd in line · 140 MB");
-        assert_eq!(still_text(&w, RowState::Waiting, Lang::Fa, Some(3), &s, false).replace('\u{200F}', ""), "نفر سوم صف، ۱۴۰ MB");
+        assert_eq!(still_text(&w, RowState::Waiting, Lang::En, Some(1), Some(&s), false), "Next in line · 140 MB");
+        assert_eq!(still_text(&w, RowState::Waiting, Lang::En, Some(3), Some(&s), false), "3rd in line · 140 MB");
+        assert_eq!(still_text(&w, RowState::Waiting, Lang::Fa, Some(3), Some(&s), false).replace('\u{200F}', ""), "نفر سوم صف، ۱۴۰ MB");
         let mut f = info(4, Status::Failed);
         f.error_kind = Some(ErrorKind::LinkExpired);
-        assert_eq!(still_text(&f, RowState::Failed, Lang::Fa, None, &s, false), "لینک منقضی شده");
+        assert_eq!(still_text(&f, RowState::Failed, Lang::Fa, None, Some(&s), false), "لینک منقضی شده");
         let mut r = info(5, Status::Running);
         r.retry = Some(RetryInfo { attempt: 3, of: 8, in_secs: 8, whole: true });
-        assert_eq!(still_text(&r, RowState::Retrying, Lang::En, None, &s, false), "Try 3 of 8 in 8 s");
+        assert_eq!(still_text(&r, RowState::Retrying, Lang::En, None, Some(&s), false), "Try 3 of 8 in 8 s");
         let on = Schedule { enabled: true, ..Schedule::default() };
         w.lane = Lane::Later;
-        assert_eq!(still_text(&w, RowState::Later, Lang::En, None, &on, false), "Starts 02:00 · 140 MB");
+        assert_eq!(still_text(&w, RowState::Later, Lang::En, None, Some(&on), false), "Starts 02:00 · 140 MB");
         assert_eq!(host_of("https://user:x@www.a.org:8080/x?y=/z"), "a.org:8080");
         assert_eq!(cat_of_ext("MKV"), "video");
         assert_eq!(cat_of_ext("xyz"), "other");

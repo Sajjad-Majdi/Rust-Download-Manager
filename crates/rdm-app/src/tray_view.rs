@@ -87,13 +87,13 @@ pub fn panel(app: &mut App, cv: &Canvas<'static>, a: &mut Anims, inp: &Input, t0
         if i.status.is_active() {
             let parts = model::parts(&i);
             bar(&mut ui, id.0 | 1 << 62, R::new(x, b.y + 30.0, x1 - x, 5.0), &parts, st);
-            let s = if st == RowState::Running { fmt::speed(i.speed, app.lang) } else { model::still_text(&i, st, app.lang, None, &app.settings.schedule, app.later_running) };
+            let s = if st == RowState::Running { fmt::speed(i.speed, app.lang) } else { app.still(&i, st, None) };
             ui.cv.text_num(&s, R::new(x, b.y + 37.0, x1 - x, 16.0), 12.0, 400, Align::Left, th.text2.fade(fade));
             if let Some(e) = i.eta.filter(|_| st == RowState::Running) {
                 ui.cv.text_num(&fmt::eta(e, app.lang), R::new(x, b.y + 37.0, x1 - x, 16.0), 12.0, 400, Align::Right, th.text2.fade(fade));
             }
         } else {
-            let s = model::still_text(&i, st, app.lang, None, &app.settings.schedule, app.later_running);
+            let s = app.still(&i, st, None);
             ui.swap(key(("ts", id)), &s, R::new(x, b.y + 28.0, x1 - x, 18.0), 12.0, 400, Align::Left, if st == RowState::Failed { th.bad_text } else { th.text3 }.fade(fade));
         }
         if let Some(a) = App::main_act(&i) {

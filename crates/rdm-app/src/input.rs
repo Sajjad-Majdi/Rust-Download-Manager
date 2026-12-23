@@ -92,7 +92,7 @@ pub fn drag_scroll(app: &mut App, now: f64) -> bool {
     }
     app.scroll[p] = to;
     app.scroll_t = now;
-    drag(app, 0.0, y);
+    drag(app, -1.0, y);
     true
 }
 
@@ -126,6 +126,13 @@ pub fn drag(app: &mut App, x: f32, y: f32) -> bool {
             // the rows of the same line, as they stand now
             let state = app.state(id);
             let line: Vec<_> = app.order().into_iter().filter(|x| app.state(*x) == state).collect();
+            // over the tab of another queue: it goes there when the button is let go
+            app.drop_tab = app.queues.iter().map(|q| q.queue.id).find(|q| {
+                app.queue_of(id) != Some(*q) && app.anchors.get(&(Win::Main, Hit::QTab(*q))).is_some_and(|r| r.has(x, y))
+            });
+            if app.drop_tab.is_some() {
+                return true;
+            }
             let Some(me) = line.iter().position(|x| *x == id) else { return true };
             let h = app.rects.get(&id).map(|r| r.h).unwrap_or(54.0);
             let mid = top + h / 2.0;
@@ -160,7 +167,12 @@ pub fn release(app: &mut App) -> bool {
         app.fptr = app.fptr.filter(|p| matches!(p, FPtr::Press { .. }));
     }
     match app.drag.take() {
-        Some(Drag::Row { moved, .. }) => moved,
+        Some(Drag::Row { id, moved, .. }) => {
+            if let Some(q) = app.drop_tab.take() {
+                app.to_queue(&[id], Some(q));
+            }
+            moved
+        }
         Some(Drag::Scroll { .. }) => true,
         None => false,
     }
@@ -272,22 +284,34 @@ pub fn click(app: &mut App, h: Hit, m: Mods, win: Win) {
                 app.out.push(Out::PickFolder(PickFor::Row(id)));
             }
         }
-        Hit::SchedOn => app.change(|s| s.schedule.enabled = !s.schedule.enabled),
-        Hit::ClockStep(k, d) => app.step_clock(k, d as i32),
-        Hit::SchedDay(d) => app.toggle_day(d),
-        Hit::SchedEndless => app.change(|s| s.schedule.stop_minute = if s.schedule.stop_minute.is_some() { None } else { Some(8 * 60) }),
-        Hit::SchedAction => {
-            let items = settings_view::end_menu(app);
-            app.toggle_menu(h, items, win);
-        }
-        Hit::LaterRun => {
-            if app.later_running {
-                app.be.stop_later();
+        Hit::QTab(q) => app.open_tab(q),
+        Hit::QRun(q) => {
+            if app.queue(q).is_some_and(|s| s.running) {
+                app.be.stop_queue(q);
             } else {
-                app.be.start_later();
+                app.be.start_queue(q);
             }
             app.refresh();
         }
+        Hit::QGear(q) => {
+            if app.popup.as_ref().is_some_and(|p| p.owner == h && p.leave.is_none()) {
+                app.close_popup();
+            } else {
+                app.show_queue(q);
+            }
+        }
+        // the main queue goes by the general setting
+        Hit::QMax(d) if app.open_queue().is_some_and(|q| q.id == rdm_core::DEFAULT_QUEUE) => set(app, Set::AtOnce(d), h, win),
+        Hit::QMax(d) => app.change_queue(|q| q.max_active = (q.max_active as i32 + d as i32).clamp(1, 16) as u32),
+        Hit::QDelete => app.delete_queue(),
+        Hit::QNew => {
+            app.new_queue();
+        }
+        Hit::SchedOn => app.change_queue(|s| s.schedule.enabled = !s.schedule.enabled),
+        Hit::ClockStep(k, d) => app.step_clock(k, d as i32),
+        Hit::SchedDay(d) => app.toggle_day(d),
+        Hit::SchedEndless => app.change_queue(|s| s.schedule.stop_minute = if s.schedule.stop_minute.is_some() { None } else { Some(8 * 60) }),
+        Hit::QEnd(k) => app.change_queue(|q| q.end_action = crate::over::ENDS[k as usize % 4]),
         Hit::SortBtn => {
             let t = app.t();
             let cur = Sort::from_key(&app.prefs.sort);
@@ -372,8 +396,23 @@ fn card(app: &mut App, id: u64, c: CardHit, win: Win) {
     match c {
         CardHit::Close => app.close_card(),
         CardHit::Start => app.finish_card(id, StartMode::Now),
+        CardHit::Queue => {
+            let now = app.card_ref(id).filter(|c| !c.new_queue).map(|c| c.queue);
+            let mut items = app.queue_menu(None, |q| Pick::CardQueue(id, q));
+            for i in &mut items {
+                i.checked = Some(matches!(i.pick, Pick::CardQueue(_, Some(q)) if Some(q) == now));
+            }
+            app.toggle_menu(owner, items, win);
+        }
         CardHit::Later => app.finish_card(id, StartMode::Later),
-        CardHit::Paused => app.finish_card(id, StartMode::Paused),
+        CardHit::QueueBack => {
+            if let Some(c) = app.card_mut(id) {
+                c.new_queue = false;
+            }
+            if app.focus == Some(FieldId::CardQueue(id)) {
+                app.focus = None;
+            }
+        }
         CardHit::ToBrowser => app.decline(id),
         CardHit::More => {
             if let Some(c) = app.card_mut(id) {
@@ -400,12 +439,14 @@ fn card(app: &mut App, id: u64, c: CardHit, win: Win) {
         CardHit::ShowDup => {
             let Some(d) = app.card_ref(id).and_then(|c| c.dups.first()).map(|d| d.id) else { return };
             let page = match app.state(d) {
-                Some(RowState::Later) => Page::Later,
                 Some(s) if model::finished(s) => Page::Finished,
                 _ => Page::Now,
             };
             app.close_card();
             app.go(page);
+            if let Some(q) = app.queue_of(d) {
+                app.open_tab(q);
+            }
             app.sel = vec![d];
             app.sel_anchor = Some(d);
             app.open_row(Some(d));
@@ -554,7 +595,18 @@ fn pick(app: &mut App, n: usize) {
             }
         }
         Pick::ChooseDir(id) => app.out.push(Out::PickFolder(PickFor::Card(id))),
-        Pick::EndAction(a) => app.change(|s| s.later_end_action = a),
+        Pick::CardQueue(id, q) => {
+            if let Some(c) = app.card_mut(id) {
+                c.queue = q.unwrap_or(c.queue);
+                c.new_queue = q.is_none();
+            }
+            if q.is_none() {
+                let n = app.free_queue_name();
+                app.fields.set(FieldId::CardQueue(id), &n);
+                app.focus_field(FieldId::CardQueue(id));
+            }
+        }
+        Pick::ToQueue(ids, q) => app.to_queue(&ids, q),
         Pick::Tries(v) => app.change(|s| s.auto_retry_max = v),
         Pick::MinPart(v) => app.change(|s| s.min_segment_size = v),
         Pick::NetTries(v) => app.change(|s| s.max_retries = v),
@@ -687,6 +739,10 @@ pub fn wheel(app: &mut App, hit: Option<Hit>, by: f32) {
     if app.popup_open() {
         return;
     }
+    if matches!(hit, Some(Hit::QTab(_) | Hit::QNew)) && app.tab_max > 1.0 {
+        app.tab_x = (app.tab_x - by).clamp(0.0, app.tab_max);
+        return;
+    }
     let p = app.page.index();
     app.scroll[p] = (app.scroll[p] - by).clamp(0.0, app.scroll_max[p]);
     app.scroll_t = anim::now();
@@ -743,11 +799,14 @@ pub fn key(app: &mut App, k: u16, m: Mods, win: Win) -> bool {
         }
     }
     // everywhere
+    if m.ctrl && !m.alt && k == vk::TAB && win == Win::Main && app.page == Page::Now {
+        app.step_tab(if m.shift { -1 } else { 1 });
+        return true;
+    }
     if m.ctrl && !m.alt && !m.shift {
         let page = match k {
             0x31 => Some(Page::Now),
-            0x32 => Some(Page::Later),
-            0x33 => Some(Page::Finished),
+            0x32 => Some(Page::Finished),
             vk::COMMA => Some(Page::Settings),
             _ => None,
         };
@@ -822,8 +881,8 @@ pub fn key(app: &mut App, k: u16, m: Mods, win: Win) -> bool {
         vk::END => app.move_cursor(i32::MAX / 2, m.shift),
         vk::SPACE if app.page != Page::Finished => app.act(Act::Main, &sel),
         vk::RETURN => {
-            if let Some(c) = app.card.as_ref().filter(|c| c.leave.is_none()).map(|c| (c.id, c.later)) {
-                app.finish_card(c.0, if c.1 { StartMode::Later } else { StartMode::Now });
+            if let Some(c) = app.card.as_ref().filter(|c| c.leave.is_none()).map(|c| c.id) {
+                app.finish_card(c, StartMode::Now);
                 return true;
             }
             let Some(id) = one else { return false };
@@ -916,11 +975,10 @@ fn field_key(app: &mut App, f: FieldId, k: u16, m: Mods, win: Win) -> bool {
                     app.focus = None;
                     app.move_cursor(0, false);
                 }
-                FieldId::CardName(id) | FieldId::CardLimit(id) | FieldId::CardSum(id) => {
-                    let later = app.card_ref(id).is_some_and(|c| c.later);
-                    app.finish_card(id, if later { StartMode::Later } else { StartMode::Now });
+                FieldId::CardName(id) | FieldId::CardLimit(id) | FieldId::CardSum(id) | FieldId::CardQueue(id) => {
+                    app.finish_card(id, StartMode::Now);
                 }
-                FieldId::DetName => app.blur(),
+                FieldId::DetName | FieldId::QueueName | FieldId::QueueLimit => app.blur(),
                 FieldId::DetLink => app.save_link(),
                 FieldId::DetSum => app.save_checksum(),
                 FieldId::Limit => app.set_own_limit(),
@@ -932,6 +990,8 @@ fn field_key(app: &mut App, f: FieldId, k: u16, m: Mods, win: Win) -> bool {
         vk::ESCAPE => {
             match f {
                 FieldId::Search => close_search(app),
+                FieldId::CardQueue(id) => card(app, id, CardHit::QueueBack, win),
+                FieldId::QueueName | FieldId::QueueLimit => app.close_popup(),
                 FieldId::Add => {
                     app.fields.set(f, "");
                     app.focus = None;

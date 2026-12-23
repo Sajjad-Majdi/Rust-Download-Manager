@@ -14,7 +14,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::category::{OTHER, category_for};
 use crate::checksum::{Checksum, compute_file_checksum};
-use crate::config::{LaterEndAction, Settings};
+use crate::config::{DEFAULT_QUEUE, LaterEndAction, Queue, QueueId, QueueState, Settings};
 use crate::download::{self, Failure, Job, Live, Outcome, Record, Sink, move_file, part_path};
 use crate::filename;
 use crate::http;
@@ -87,16 +87,11 @@ struct State {
     order: Vec<DownloadId>,
     items: HashMap<DownloadId, Item>,
     next_id: u64,
-    /// The Later list is running.
-    later_open: bool,
-    /// Day the open-ended schedule last started the Later list.
-    later_last_run: Option<chrono::NaiveDate>,
-    /// Finished and failed downloads of the current Later run.
-    later_counts: (usize, usize),
-    /// A Later download started in the current run (the end action is due
-    /// once the list runs out, also inside a schedule window).
-    later_had_work: bool,
-    sched_in_window: bool,
+    next_queue_id: QueueId,
+    /// Per-queue runtime state (running, last_run, counts, had_work, window).
+    queue_rt: HashMap<QueueId, QueueRuntime>,
+    /// Deferred end action waiting until no other queue runs and nothing downloads.
+    pending_end: Option<PendingEnd>,
     /// Unfinished list changed.
     dirty: bool,
     /// Finished list changed.
@@ -106,6 +101,75 @@ struct State {
     /// Removed downloads that can still be undone.
     undo: Vec<Removed>,
     files_checked: Instant,
+    /// One speed limiter per queue, shared by what runs in it.
+    queue_limiters: HashMap<QueueId, Arc<RateLimiter>>,
+}
+
+impl State {
+    fn queue_limiter(&mut self, id: QueueId) -> Arc<RateLimiter> {
+        let rate = self.settings.queues.iter().find(|q| q.id == id).map_or(0, |q| q.speed_limit);
+        let l = self.queue_limiters.entry(id).or_insert_with(|| Arc::new(RateLimiter::new(rate)));
+        l.set_rate(rate);
+        l.clone()
+    }
+
+    fn sync_queue_limits(&mut self) {
+        let ids: Vec<QueueId> = self.settings.queues.iter().map(|q| q.id).collect();
+        self.queue_limiters.retain(|id, _| ids.contains(id));
+        for id in ids {
+            let l = self.queue_limiter(id);
+            for i in self.items.values().filter(|i| i.rec.queue.unwrap_or(DEFAULT_QUEUE) == id) {
+                if let Some(run) = &i.run {
+                    run.limiter.set_parent(&l);
+                }
+            }
+        }
+    }
+}
+
+#[derive(Default, Clone)]
+struct QueueRuntime {
+    running: bool,
+    last_run: Option<chrono::NaiveDate>,
+    counts: (usize, usize),
+    had_work: bool,
+    in_window: bool,
+}
+
+#[derive(Clone, Copy)]
+struct PendingEnd {
+    queue: QueueId,
+    finished: usize,
+    failed: usize,
+    action: LaterEndAction,
+}
+
+/// How many of a queue run together. The default queue goes by the general setting, so one number rules it.
+fn queue_limit(s: &Settings, id: QueueId) -> usize {
+    if id == DEFAULT_QUEUE {
+        return s.max_concurrent;
+    }
+    s.queues.iter().find(|q| q.id == id).map_or(1, |q| q.max_active as usize)
+}
+
+fn action_rank(a: LaterEndAction) -> u8 {
+    match a {
+        LaterEndAction::Nothing => 0,
+        LaterEndAction::Exit => 1,
+        LaterEndAction::Sleep => 2,
+        LaterEndAction::Shutdown => 3,
+    }
+}
+
+#[derive(Serialize, Deserialize, Default, Clone)]
+#[serde(default)]
+struct SavedQueueState {
+    running: bool,
+    last_run: Option<chrono::NaiveDate>,
+    finished: usize,
+    failed: usize,
+    had_work: bool,
+    in_window: bool,
 }
 
 struct Removed {
@@ -147,9 +211,14 @@ struct Running {
 struct SavedActive {
     version: u64,
     next_id: u64,
+    #[serde(default)]
+    next_queue_id: QueueId,
+    #[serde(default)]
     later_open: bool,
     #[serde(default)]
     later_last_run: Option<chrono::NaiveDate>,
+    #[serde(default)]
+    queues: HashMap<QueueId, SavedQueueState>,
     /// Queue order of every download (finished ones too).
     #[serde(default)]
     order: Vec<DownloadId>,
@@ -261,7 +330,19 @@ impl Engine {
         }
         let log = Log::new(store.dir());
 
+        let migrated_settings = store
+            .read(SETTINGS_FILE)
+            .ok()
+            .and_then(|r| match r {
+                Read::Bytes(b) => serde_json::from_slice::<Value>(&b).ok(),
+                Read::Missing => None,
+            })
+            .is_some_and(|v| v.is_object() && v.get("queues").is_none());
         let settings: Settings = store.load::<Settings>(SETTINGS_FILE).unwrap_or_default().normalized();
+        if migrated_settings {
+            store.backup(SETTINGS_FILE);
+            let _ = store.save(SETTINGS_FILE, &settings);
+        }
 
         // The download list: two files since format 2, one before.
         let active = load_list(&store, &log, ACTIVE_FILE)?;
@@ -301,8 +382,45 @@ impl Engine {
             meta.get("order").and_then(|o| serde_json::from_value(o.clone()).ok()).unwrap_or_default();
         let later_open = meta.get("later_open").and_then(Value::as_bool).unwrap_or(false);
         let later_last_run = meta.get("later_last_run").and_then(|v| serde_json::from_value(v.clone()).ok());
-        let mut next_id = meta.get("next_id").and_then(Value::as_u64).unwrap_or(1);
+        let saved_next_queue_id = meta.get("next_queue_id").and_then(Value::as_u64).unwrap_or(0) as QueueId;
+        let max_existing_q = settings.queues.iter().map(|q| q.id).max().unwrap_or(DEFAULT_QUEUE);
+        let next_queue_id: QueueId = saved_next_queue_id
+            .max(max_existing_q.saturating_add(1))
+            .max(DEFAULT_QUEUE + 1);
+        let valid_queues: std::collections::HashSet<QueueId> = settings.queues.iter().map(|q| q.id).collect();
+        let mut queue_rt = HashMap::new();
+        let mut migrated_queue_rt = false;
+        if let Some(saved_qs) = meta
+            .get("queues")
+            .and_then(|v| serde_json::from_value::<HashMap<QueueId, SavedQueueState>>(v.clone()).ok())
+        {
+            for (qid, s) in saved_qs {
+                if valid_queues.contains(&qid) {
+                    queue_rt.insert(
+                        qid,
+                        QueueRuntime {
+                            running: if settings.resume_on_start { s.running } else { false },
+                            last_run: s.last_run,
+                            counts: if settings.resume_on_start { (s.finished, s.failed) } else { (0, 0) },
+                            had_work: if settings.resume_on_start { s.had_work } else { false },
+                            in_window: s.in_window,
+                        },
+                    );
+                }
+            }
+        } else if later_open || later_last_run.is_some() {
+            migrated_queue_rt = true;
+            queue_rt.insert(
+                DEFAULT_QUEUE,
+                QueueRuntime {
+                    running: if settings.resume_on_start { later_open } else { false },
+                    last_run: later_last_run,
+                    ..Default::default()
+                },
+            );
+        }
 
+        let mut next_id = meta.get("next_id").and_then(Value::as_u64).unwrap_or(1);
         let client = http::build_client(&settings).or_else(|_| {
             // A broken proxy setting must not lock the user out.
             http::build_client(&Settings { proxy: crate::ProxyConfig::None, ..settings.clone() })
@@ -332,6 +450,7 @@ impl Engine {
             if rec.status == Status::Failed && rec.error_kind.is_some_and(|k| k.retryable()) && settings.auto_retry {
                 retry_ids.push(rec.id);
             }
+            rec.queue = Some(rec.queue.filter(|q| valid_queues.contains(q)).unwrap_or(DEFAULT_QUEUE));
             next_id = next_id.max(rec.id.0 + 1);
             order.push(rec.id);
             items.insert(rec.id, Item::new(rec));
@@ -359,12 +478,11 @@ impl Engine {
                 order,
                 items,
                 next_id: next_id.max(1),
-                later_open,
-                later_last_run,
-                later_counts: (0, 0),
-                later_had_work: false,
-                sched_in_window: false,
-                dirty: migrating || active_restored,
+                next_queue_id,
+                queue_rt,
+                queue_limiters: HashMap::new(),
+                pending_end: None,
+                dirty: migrating || active_restored || migrated_queue_rt,
                 history_dirty: migrating || history_restored,
                 closing: false,
                 awake: None,
@@ -404,16 +522,59 @@ impl Engine {
     pub fn update_settings(&self, settings: Settings) -> Result<()> {
         let settings = settings.normalized();
         let client = http::build_client(&settings).map_err(Error::Http)?;
+        let _save = self.inner.save_lock.lock().unwrap();
         self.inner.store.save(SETTINGS_FILE, &settings)?;
         self.inner.global_limiter.set_rate(settings.speed_limit);
+        let mut reassigned = Vec::new();
         {
             let mut st = self.inner.state.lock().unwrap();
             if !settings.keep_awake {
                 st.awake = None;
             }
+            let valid: std::collections::HashSet<QueueId> = settings.queues.iter().map(|q| q.id).collect();
+            let max_qid = settings.queues.iter().map(|q| q.id).max().unwrap_or(DEFAULT_QUEUE);
+            st.next_queue_id = st.next_queue_id.max(max_qid.saturating_add(1)).max(DEFAULT_QUEUE + 1);
+            st.queue_rt.retain(|qid, _| valid.contains(qid));
+            if st.pending_end.as_ref().is_some_and(|p| !valid.contains(&p.queue)) {
+                st.pending_end = None;
+            }
+            let default_running = st.queue_rt.get(&DEFAULT_QUEUE).is_some_and(|r| r.running);
+            let default_max = st.settings.max_concurrent;
+            let mut cur_default_running = st
+                .items
+                .values()
+                .filter(|i| i.run.is_some() && i.rec.queue == Some(DEFAULT_QUEUE))
+                .count();
+            let mut any_reassigned = false;
+            let mut any_reassigned_done = false;
+            for item in st.items.values_mut() {
+                if item.rec.queue.is_none_or(|q| !valid.contains(&q))
+                {
+                    item.rec.queue = Some(DEFAULT_QUEUE);
+                    if let Some(run) = &mut item.run {
+                        if (item.rec.lane == Lane::Now || default_running) && cur_default_running < default_max {
+                            cur_default_running += 1;
+                        } else {
+                            run.after_stop = Status::Queued;
+                            run.cancel.cancel();
+                        }
+                    }
+                    reassigned.push(item.rec.id);
+                    any_reassigned = true;
+                    if item.rec.status == Status::Completed {
+                        any_reassigned_done = true;
+                    }
+                }
+            }
+            st.dirty |= any_reassigned;
+            st.history_dirty |= any_reassigned_done;
             st.settings = Arc::new(settings);
             st.client = client;
             st.route_clients.clear();
+        }
+        drop(_save);
+        for id in reassigned {
+            self.inner.emit(Event::Changed(id));
         }
         self.inner.emit(Event::SettingsChanged);
         self.inner.wake.notify_one();
@@ -446,6 +607,9 @@ impl Engine {
             category_for(&st.settings.categories, &guess).map(|c| c.key.clone()).unwrap_or_else(|| OTHER.into());
         let id = DownloadId(st.next_id);
         st.next_id += 1;
+        // every download stands in a queue; Later ones wait there until the queue itself is started
+        let queue = Some(req.queue.filter(|q| st.settings.queues.iter().any(|x| x.id == *q)).unwrap_or(DEFAULT_QUEUE));
+        let lane = if req.start == StartMode::Later { Lane::Later } else { Lane::Now };
         let rec = Record {
             id,
             url: url.to_string(),
@@ -471,7 +635,8 @@ impl Engine {
             remaining: vec![],
             downloaded: 0,
             status: if req.start == StartMode::Paused { Status::Paused } else { Status::Queued },
-            lane: if req.start == StartMode::Later { Lane::Later } else { Lane::Now },
+            lane,
+            queue,
             error: None,
             error_kind: None,
             checksum,
@@ -779,15 +944,51 @@ impl Engine {
         })
     }
 
+    /// Now: it runs as soon as its queue has a free slot. Later: it waits until its queue is started.
     pub fn set_lane(&self, id: DownloadId, lane: Lane) -> Result<()> {
-        self.inner.with_item(id, |st, item| {
-            item.rec.lane = lane;
-            if let Some(run) = item.run.as_mut().filter(|_| lane == Lane::Later && !st.later_open) {
+        self.place(id, None, Some(lane))
+    }
+
+    /// Moves a download into another queue; it stays Now or Later. `None`: into the default queue, as Now.
+    pub fn set_queue(&self, id: DownloadId, queue: Option<QueueId>) -> Result<()> {
+        match queue {
+            Some(q) => self.place(id, Some(q), None),
+            None => self.place(id, Some(DEFAULT_QUEUE), Some(Lane::Now)),
+        }
+    }
+
+    fn place(&self, id: DownloadId, queue: Option<QueueId>, lane: Option<Lane>) -> Result<()> {
+        let mut st = self.inner.state.lock().unwrap();
+        let Some(rec) = st.items.get(&id).map(|i| &i.rec) else { return Err(Error::NotFound(id)) };
+        let qid = queue.or(rec.queue).unwrap_or(DEFAULT_QUEUE);
+        let lane = lane.unwrap_or(rec.lane);
+        if !st.settings.queues.iter().any(|q| q.id == qid) {
+            return Err(Error::Queue(format!("queue {qid} not found")));
+        }
+        let others = st.items.values().filter(|o| o.rec.id != id && o.run.is_some() && o.rec.queue == Some(qid)).count();
+        let full = others >= queue_limit(&st.settings, qid);
+        let open = st.queue_rt.get(&qid).is_some_and(|r| r.running);
+        let item = st.items.get_mut(&id).unwrap();
+        let moved = item.rec.queue != Some(qid);
+        item.rec.queue = Some(qid);
+        item.rec.lane = lane;
+        let mut joined = false;
+        if let Some(run) = item.run.as_mut() {
+            if (lane == Lane::Later && !open) || (moved && full) {
                 run.after_stop = Status::Queued;
                 run.cancel.cancel();
+            } else {
+                joined = lane == Lane::Later;
             }
-            st.dirty = true;
-        })?;
+        }
+        let done = item.rec.status == Status::Completed;
+        if joined {
+            st.queue_rt.entry(qid).or_default().had_work = true;
+        }
+        st.dirty = true;
+        st.history_dirty |= done;
+        drop(st);
+        self.inner.emit(Event::Changed(id));
         self.inner.wake.notify_one();
         Ok(())
     }
@@ -1019,26 +1220,207 @@ impl Engine {
             .map_err(Error::Http)
     }
 
-    /// Runs the Later list now.
-    pub fn start_later(&self) {
-        let mut st = self.inner.state.lock().unwrap();
-        if !st.later_open {
-            st.later_counts = (0, 0);
+    /// All configured queues in display order, with their current running state.
+    pub fn queues(&self) -> Vec<QueueState> {
+        let st = self.inner.state.lock().unwrap();
+        st.settings
+            .queues
+            .iter()
+            .map(|q| QueueState {
+                queue: q.clone(),
+                running: st.queue_rt.get(&q.id).is_some_and(|r| r.running),
+            })
+            .collect()
+    }
+
+    /// Creates a new named queue and saves settings.
+    pub fn add_queue(&self, name: &str) -> Result<QueueId> {
+        let trimmed = name.trim();
+        let len = trimmed.chars().count();
+        if len == 0 || len > 60 {
+            return Err(Error::Queue("queue name must be 1 to 60 characters".into()));
         }
-        st.later_open = true;
+        let lower = trimmed.to_lowercase();
+        let _save = self.inner.save_lock.lock().unwrap();
+        let (id, new_settings) = {
+            let st = self.inner.state.lock().unwrap();
+            if st.settings.queues.iter().any(|q| !q.name.is_empty() && q.name.to_lowercase() == lower) {
+                return Err(Error::Queue("a queue with that name already exists".into()));
+            }
+            let id = st.next_queue_id.max(DEFAULT_QUEUE + 1);
+            let mut new_settings = (*st.settings).clone();
+            new_settings.queues.push(Queue {
+                id,
+                name: trimmed.to_string(),
+                schedule: crate::Schedule::default(),
+                end_action: LaterEndAction::Nothing,
+                max_active: (st.settings.max_concurrent as u32).clamp(1, 16),
+                speed_limit: 0,
+            });
+            (id, new_settings)
+        };
+        self.inner.store.save(SETTINGS_FILE, &new_settings)?;
+        {
+            let mut st = self.inner.state.lock().unwrap();
+            st.next_queue_id = id.saturating_add(1);
+            st.settings = Arc::new(new_settings);
+            st.dirty = true;
+        }
+        drop(_save);
+        self.inner.emit(Event::SettingsChanged);
+        Ok(id)
+    }
+
+    /// Updates an existing queue's settings (name, schedule, end_action, max_active).
+    pub fn update_queue(&self, q: Queue) -> Result<()> {
+        let mut q = q.normalized();
+        let trimmed = q.name.trim().to_string();
+        if q.id != DEFAULT_QUEUE {
+            let len = trimmed.chars().count();
+            if len == 0 || len > 60 {
+                return Err(Error::Queue("queue name must be 1 to 60 characters".into()));
+            }
+        } else if trimmed.chars().count() > 60 {
+            return Err(Error::Queue("queue name must be at most 60 characters".into()));
+        }
+        q.name = trimmed;
+        let lower = q.name.to_lowercase();
+        let _save = self.inner.save_lock.lock().unwrap();
+        let new_settings = {
+            let st = self.inner.state.lock().unwrap();
+            if !q.name.is_empty()
+                && st
+                    .settings
+                    .queues
+                    .iter()
+                    .any(|x| x.id != q.id && !x.name.is_empty() && x.name.to_lowercase() == lower)
+            {
+                return Err(Error::Queue("a queue with that name already exists".into()));
+            }
+            let mut new_settings = (*st.settings).clone();
+            let Some(slot) = new_settings.queues.iter_mut().find(|x| x.id == q.id) else {
+                return Err(Error::Queue(format!("queue {} not found", q.id)));
+            };
+            *slot = q;
+            new_settings
+        };
+        self.inner.store.save(SETTINGS_FILE, &new_settings)?;
+        {
+            let mut st = self.inner.state.lock().unwrap();
+            st.settings = Arc::new(new_settings);
+        }
+        drop(_save);
+        self.inner.emit(Event::SettingsChanged);
+        self.inner.wake.notify_one();
+        Ok(())
+    }
+
+    /// Removes a queue. Its downloads move to the end of `DEFAULT_QUEUE`.
+    pub fn remove_queue(&self, id: QueueId) -> Result<()> {
+        if id == DEFAULT_QUEUE {
+            return Err(Error::Queue("the default queue cannot be removed".into()));
+        }
+        let _save = self.inner.save_lock.lock().unwrap();
+        let new_settings = {
+            let st = self.inner.state.lock().unwrap();
+            if !st.settings.queues.iter().any(|q| q.id == id) {
+                return Err(Error::Queue(format!("queue {id} not found")));
+            }
+            let mut new_settings = (*st.settings).clone();
+            new_settings.queues.retain(|q| q.id != id);
+            new_settings
+        };
+        self.inner.store.save(SETTINGS_FILE, &new_settings)?;
+        let moved = {
+            let mut st = self.inner.state.lock().unwrap();
+            let default_max = new_settings.max_concurrent;
+            st.settings = Arc::new(new_settings);
+            st.queue_rt.remove(&id);
+            if st.pending_end.as_ref().is_some_and(|p| p.queue == id) {
+                st.pending_end = None;
+            }
+            let default_running = st.queue_rt.get(&DEFAULT_QUEUE).is_some_and(|r| r.running);
+            let mut cur_default_running = st
+                .items
+                .values()
+                .filter(|i| i.run.is_some() && i.rec.queue == Some(DEFAULT_QUEUE))
+                .count();
+            let mut moved = Vec::new();
+            for &dl_id in &st.order {
+                if let Some(it) = st.items.get(&dl_id)
+                    && it.rec.queue == Some(id)
+                {
+                    moved.push(dl_id);
+                }
+            }
+            let mut default_took_running = false;
+            let mut moved_done = false;
+            for &dl_id in &moved {
+                st.order.retain(|x| *x != dl_id);
+                st.order.push(dl_id);
+                if let Some(it) = st.items.get_mut(&dl_id) {
+                    it.rec.queue = Some(DEFAULT_QUEUE);
+                    if it.rec.status == Status::Completed {
+                        moved_done = true;
+                    }
+                    if let Some(run) = it.run.as_mut() {
+                        if (it.rec.lane == Lane::Now || default_running) && cur_default_running < default_max {
+                            cur_default_running += 1;
+                            default_took_running |= it.rec.lane == Lane::Later;
+                        } else {
+                            run.after_stop = Status::Queued;
+                            run.cancel.cancel();
+                        }
+                    }
+                }
+            }
+            st.history_dirty |= moved_done;
+            if default_took_running {
+                st.queue_rt.entry(DEFAULT_QUEUE).or_default().had_work = true;
+            }
+            st.dirty = true;
+            moved
+        };
+        drop(_save);
+        for dl_id in moved {
+            self.inner.emit(Event::Changed(dl_id));
+        }
+        self.inner.emit(Event::SettingsChanged);
+        self.inner.wake.notify_one();
+        Ok(())
+    }
+
+    /// Starts running a queue now.
+    pub fn start_queue(&self, id: QueueId) {
+        let mut st = self.inner.state.lock().unwrap();
+        if !st.settings.queues.iter().any(|q| q.id == id) {
+            return;
+        }
+        let rt = st.queue_rt.entry(id).or_default();
+        if !rt.running {
+            rt.counts = (0, 0);
+            rt.had_work = false;
+        }
+        rt.running = true;
         st.dirty = true;
         drop(st);
+        self.inner.emit(Event::SettingsChanged);
         self.inner.wake.notify_one();
     }
 
-    /// Stops the Later list; its running downloads go back to waiting.
-    pub fn stop_later(&self) {
+    /// Stops a queue; its running downloads go back to waiting.
+    pub fn stop_queue(&self, id: QueueId) {
         let mut st = self.inner.state.lock().unwrap();
-        self.inner.close_later(&mut st);
-    }
-
-    pub fn later_running(&self) -> bool {
-        self.inner.state.lock().unwrap().later_open
+        if !st.settings.queues.iter().any(|q| q.id == id) {
+            return;
+        }
+        let event = self.inner.close_queue(&mut st, id);
+        drop(st);
+        if let Some(e) = event {
+            self.inner.emit(e);
+        }
+        self.inner.emit(Event::SettingsChanged);
+        self.inner.wake.notify_one();
     }
 
     /// Checks a finished file against a checksum (sets it on the download).
@@ -1265,6 +1647,7 @@ impl Item {
             category: r.category.clone(),
             status: r.status,
             lane: r.lane,
+            queue: Some(r.queue.unwrap_or(DEFAULT_QUEUE)),
             total: r.total,
             downloaded,
             speed,
@@ -1337,25 +1720,32 @@ impl Inner {
         st.undo.push(Removed { at: Instant::now(), rec: item.rec, index, delete_file });
     }
 
-    fn close_later(self: &Arc<Self>, st: &mut State) {
-        let was_open = st.later_open;
-        st.later_open = false;
+    fn close_queue(self: &Arc<Self>, st: &mut State, qid: QueueId) -> Option<Event> {
+        let rt = st.queue_rt.entry(qid).or_default();
+        let was_open = rt.running;
+        rt.running = false;
+        let had_work = std::mem::take(&mut rt.had_work);
+        let (finished, failed) = std::mem::take(&mut rt.counts);
         for item in st.items.values_mut() {
             if item.rec.lane == Lane::Later
-                && let Some(run) = &mut item.run {
-                    run.after_stop = Status::Queued;
-                    run.cancel.cancel();
-                }
+                && item.rec.queue.unwrap_or(DEFAULT_QUEUE) == qid
+                && let Some(run) = &mut item.run
+            {
+                run.after_stop = Status::Queued;
+                run.cancel.cancel();
+            }
         }
         st.dirty = true;
-        if was_open && std::mem::take(&mut st.later_had_work) {
-            // Stopped (by hand or the window ended): report, no end action.
-            let (finished, failed) = std::mem::take(&mut st.later_counts);
-            self.emit(Event::LaterFinished { finished, failed, action: LaterEndAction::Nothing });
+        if was_open && had_work {
+            Some(Event::QueueFinished { queue: qid, finished, failed, action: LaterEndAction::Nothing })
+        } else {
+            None
         }
     }
 
     fn start_item(self: &Arc<Self>, st: &mut State, id: DownloadId) {
+        let qid = st.items.get(&id).and_then(|i| i.rec.queue).unwrap_or(DEFAULT_QUEUE);
+        let above = st.queue_limiter(qid);
         let (client, alt_client, host) = {
             let Some(item) = st.items.get(&id) else { return };
             let route = item.rec.route.clone();
@@ -1393,6 +1783,7 @@ impl Inner {
         let live = Arc::new(Live::default());
         live.downloaded.store(item.rec.downloaded, Ordering::Relaxed);
         let limiter = Arc::new(RateLimiter::new(item.rec.speed_limit));
+        limiter.set_parent(&above);
         let job = Job {
             rec: item.rec.clone(),
             client,
@@ -1423,7 +1814,6 @@ impl Inner {
 
     fn finish(self: &Arc<Self>, id: DownloadId, outcome: Outcome) {
         let mut st = self.state.lock().unwrap();
-        let later_open = st.later_open;
         let settings = st.settings.clone();
         let Some(item) = st.items.get_mut(&id) else { return };
         let Some(run) = item.run.take() else { return };
@@ -1435,7 +1825,7 @@ impl Inner {
             self.wake.notify_one();
             return;
         }
-        let in_later = item.rec.lane == Lane::Later && later_open;
+        let dl_queue = (item.rec.lane == Lane::Later).then(|| item.rec.queue.unwrap_or(DEFAULT_QUEUE));
         let mut count = (0, 0);
         let event = match outcome {
             Outcome::Completed if item.rec.checksum.is_some() => {
@@ -1479,9 +1869,12 @@ impl Inner {
                 }
             }
         };
-        if in_later {
-            st.later_counts.0 += count.0;
-            st.later_counts.1 += count.1;
+        if let Some(qid) = dl_queue
+            && let Some(rt) = st.queue_rt.get_mut(&qid)
+            && rt.running
+        {
+            rt.counts.0 += count.0;
+            rt.counts.1 += count.1;
         }
         st.dirty = true;
         if st.items.get(&id).is_some_and(|i| i.rec.status == Status::Completed) {
@@ -1523,9 +1916,8 @@ impl Inner {
             let kind = ck.kind;
             let res = tokio::task::spawn_blocking(move || compute_file_checksum(&path, kind)).await;
             let mut st = self.state.lock().unwrap();
-            let later_open = st.later_open;
             let Some(item) = st.items.get_mut(&id) else { return };
-            let in_later = item.rec.lane == Lane::Later && later_open;
+            let dl_queue = (item.rec.lane == Lane::Later).then(|| item.rec.queue.unwrap_or(DEFAULT_QUEUE));
             item.rec.status = Status::Completed;
             item.rec.completed_at.get_or_insert_with(now_ts);
             let event = match res {
@@ -1554,11 +1946,15 @@ impl Inner {
                 }
             };
             self.log.write(format!("#{} checked: {}", id.0, if item.rec.checksum_ok == Some(true) { "ok" } else { "not ok" }));
-            if in_later {
-                if item.rec.checksum_ok == Some(false) {
-                    st.later_counts.1 += 1;
+            let failed_ck = item.rec.checksum_ok == Some(false);
+            if let Some(qid) = dl_queue
+                && let Some(rt) = st.queue_rt.get_mut(&qid)
+                && rt.running
+            {
+                if failed_ck {
+                    rt.counts.1 += 1;
                 } else {
-                    st.later_counts.0 += 1;
+                    rt.counts.0 += 1;
                 }
             }
             st.dirty = true;
@@ -1576,7 +1972,8 @@ impl Inner {
             return;
         }
         let mut any_running = false;
-        let mut later_done = None;
+        let mut queues_changed = false;
+        let mut queue_events: Vec<Event> = Vec::new();
         if tick {
             let now = Instant::now();
             for item in st.items.values_mut() {
@@ -1643,32 +2040,52 @@ impl Inner {
                 });
             }
 
-            // The Later schedule.
+            // Queue schedules.
             let local = chrono::Local::now().naive_local();
-            let schedule = st.settings.schedule.clone();
-            if schedule.stop_minute.is_none() {
-                if schedule.due_today(local, st.later_last_run, CATCH_UP_MINUTES) {
-                    st.later_last_run = Some(local.date());
-                    if !st.later_open {
-                        st.later_counts = (0, 0);
-                    }
-                    st.later_open = true;
-                    st.dirty = true;
-                }
-                st.sched_in_window = false;
-            } else {
-                let (inside, change) = schedule.transition(st.sched_in_window, local);
-                st.sched_in_window = inside;
-                match change {
-                    Some(true) => {
-                        if !st.later_open {
-                            st.later_counts = (0, 0);
+            let queues = st.settings.queues.clone();
+            for q in queues {
+                let schedule = &q.schedule;
+                if schedule.stop_minute.is_none() {
+                    let last_run = st.queue_rt.get(&q.id).and_then(|r| r.last_run);
+                    if schedule.due_today(local, last_run, CATCH_UP_MINUTES) {
+                        let rt = st.queue_rt.entry(q.id).or_default();
+                        rt.last_run = Some(local.date());
+                        if !rt.running {
+                            rt.counts = (0, 0);
+                            rt.had_work = false;
+                            queues_changed = true;
                         }
-                        st.later_open = true;
+                        rt.running = true;
                         st.dirty = true;
                     }
-                    Some(false) => self.close_later(&mut st),
-                    None => {}
+                    if let Some(rt) = st.queue_rt.get_mut(&q.id) {
+                        rt.in_window = false;
+                    }
+                } else {
+                    let prev = st.queue_rt.get(&q.id).is_some_and(|r| r.in_window);
+                    let (inside, change) = schedule.transition(prev, local);
+                    st.queue_rt.entry(q.id).or_default().in_window = inside;
+                    match change {
+                        Some(true) => {
+                            let rt = st.queue_rt.entry(q.id).or_default();
+                            if !rt.running {
+                                rt.counts = (0, 0);
+                                rt.had_work = false;
+                                queues_changed = true;
+                            }
+                            rt.running = true;
+                            st.dirty = true;
+                        }
+                        Some(false) => {
+                            if st.queue_rt.get(&q.id).is_some_and(|r| r.running) {
+                                queues_changed = true;
+                            }
+                            if let Some(ev) = self.close_queue(&mut st, q.id) {
+                                queue_events.push(ev);
+                            }
+                        }
+                        None => {}
+                    }
                 }
             }
 
@@ -1703,50 +2120,123 @@ impl Inner {
             }
         }
 
-        // The Later list ran out: tell the app (its end action is due).
-        // It closes itself, unless its window is still open (a download
-        // added at night then still runs).
-        if st.later_open {
-            let has_later = st.items.values().any(|i| {
+        // Check running queues that ran out.
+        let queues_snap = st.settings.queues.clone();
+        for q in &queues_snap {
+            let is_running = st.queue_rt.get(&q.id).is_some_and(|r| r.running);
+            if !is_running {
+                continue;
+            }
+            let has_work = st.items.values().any(|i| {
                 i.rec.lane == Lane::Later
+                    && i.rec.queue.unwrap_or(DEFAULT_QUEUE) == q.id
                     && (i.run.is_some()
                         || i.rec.status == Status::Queued
                         || i.rec.status == Status::Verifying
                         || i.retry_at.is_some())
             });
-            if !has_later {
-                if st.later_had_work {
-                    st.later_had_work = false;
-                    let (finished, failed) = std::mem::take(&mut st.later_counts);
-                    later_done = Some(Event::LaterFinished { finished, failed, action: st.settings.later_end_action });
-                }
-                if !st.sched_in_window {
-                    st.later_open = false;
-                    st.dirty = true;
+            if !has_work {
+                let (had_work, counts) = {
+                    let rt = st.queue_rt.entry(q.id).or_default();
+                    let had = std::mem::take(&mut rt.had_work);
+                    let counts = if had { std::mem::take(&mut rt.counts) } else { (0, 0) };
+                    if !rt.in_window {
+                        rt.running = false;
+                        st.dirty = true;
+                        queues_changed = true;
+                    }
+                    (had, counts)
+                };
+                if had_work {
+                    let (finished, failed) = counts;
+                    if q.end_action != LaterEndAction::Nothing || st.pending_end.is_some() {
+                        match &mut st.pending_end {
+                            Some(p) => {
+                                p.finished += finished;
+                                p.failed += failed;
+                                if action_rank(q.end_action) > action_rank(p.action) {
+                                    p.action = q.end_action;
+                                    p.queue = q.id;
+                                }
+                            }
+                            None => {
+                                st.pending_end = Some(PendingEnd {
+                                    queue: q.id,
+                                    finished,
+                                    failed,
+                                    action: q.end_action,
+                                });
+                            }
+                        }
+                    } else {
+                        queue_events.push(Event::QueueFinished {
+                            queue: q.id,
+                            finished,
+                            failed,
+                            action: LaterEndAction::Nothing,
+                        });
+                    }
                 }
             }
         }
 
-        // Fill free slots in queue order.
+        // The speed limit of every queue, for what runs in it now.
+        st.sync_queue_limits();
+
+        // Fill free slots in queue order, respecting per-queue and global max_active.
         let max = st.settings.max_concurrent;
-        let running = st.items.values().filter(|i| i.run.is_some()).count();
-        let candidates: Vec<DownloadId> = st
-            .order
-            .iter()
-            .copied()
-            .filter(|id| {
-                let i = &st.items[id];
-                i.run.is_none()
-                    && i.moving_to.is_none()
-                    && i.rec.status == Status::Queued
-                    && (i.rec.lane == Lane::Now || st.later_open)
-            })
-            .collect();
-        for id in candidates.into_iter().take(max.saturating_sub(running)) {
-            if st.items.get(&id).is_some_and(|i| i.rec.lane == Lane::Later) {
-                st.later_had_work = true;
+        let mut running = st.items.values().filter(|i| i.run.is_some()).count();
+        let mut q_running: HashMap<QueueId, usize> = HashMap::new();
+        for i in st.items.values().filter(|i| i.run.is_some()) {
+            *q_running.entry(i.rec.queue.unwrap_or(DEFAULT_QUEUE)).or_default() += 1;
+        }
+        let q_limits: HashMap<QueueId, usize> =
+            st.settings.queues.iter().map(|q| (q.id, queue_limit(&st.settings, q.id))).collect();
+        let order_snap = st.order.clone();
+        for id in order_snap {
+            if running >= max {
+                break;
             }
+            let Some(i) = st.items.get(&id) else { continue };
+            if i.run.is_some() || i.moving_to.is_some() || i.rec.status != Status::Queued {
+                continue;
+            }
+            let later = i.rec.lane == Lane::Later;
+            let qid = i.rec.queue.unwrap_or(DEFAULT_QUEUE);
+            if later && !st.queue_rt.get(&qid).is_some_and(|r| r.running) {
+                continue;
+            }
+            if q_running.get(&qid).copied().unwrap_or(0) >= q_limits.get(&qid).copied().unwrap_or(1) {
+                continue;
+            }
+            *q_running.entry(qid).or_default() += 1;
+            if later {
+                st.queue_rt.entry(qid).or_default().had_work = true;
+            }
+            running += 1;
             self.start_item(&mut st, id);
+        }
+
+        // Deferred end action fires only when no other queue is running with work and nothing else downloads.
+        if st.pending_end.is_some() {
+            let something_busy = st.items.values().any(|i| {
+                i.run.is_some()
+                    || i.rec.status == Status::Verifying
+                    || (i.rec.lane == Lane::Now && (i.rec.status == Status::Queued || i.retry_at.is_some()))
+                    || (i.rec.lane == Lane::Later
+                        && st.queue_rt.get(&i.rec.queue.unwrap_or(DEFAULT_QUEUE)).is_some_and(|r| r.running)
+                        && (i.rec.status == Status::Queued || i.retry_at.is_some()))
+            });
+            if !something_busy
+                && let Some(p) = st.pending_end.take()
+            {
+                queue_events.push(Event::QueueFinished {
+                    queue: p.queue,
+                    finished: p.finished,
+                    failed: p.failed,
+                    action: p.action,
+                });
+            }
         }
 
         // Keep the PC awake while something downloads.
@@ -1766,8 +2256,11 @@ impl Inner {
         if any_running {
             self.emit(Event::Progress);
         }
-        if let Some(e) = later_done {
-            self.log.write("Later list finished");
+        if queues_changed {
+            self.emit(Event::SettingsChanged);
+        }
+        for e in queue_events {
+            self.log.write("queue finished");
             self.emit(e);
         }
         if check_files {
@@ -1815,8 +2308,26 @@ impl Inner {
             let active = st.dirty.then(|| SavedActive {
                 version: FORMAT_VERSION,
                 next_id: st.next_id,
-                later_open: st.later_open,
-                later_last_run: st.later_last_run,
+                next_queue_id: st.next_queue_id,
+                later_open: st.queue_rt.get(&DEFAULT_QUEUE).is_some_and(|r| r.running),
+                later_last_run: st.queue_rt.get(&DEFAULT_QUEUE).and_then(|r| r.last_run),
+                queues: st
+                    .queue_rt
+                    .iter()
+                    .map(|(&qid, r)| {
+                        (
+                            qid,
+                            SavedQueueState {
+                                running: r.running,
+                                last_run: r.last_run,
+                                finished: r.counts.0,
+                                failed: r.counts.1,
+                                had_work: r.had_work,
+                                in_window: r.in_window,
+                            },
+                        )
+                    })
+                    .collect(),
                 order: st.order.clone(),
                 downloads: st
                     .order

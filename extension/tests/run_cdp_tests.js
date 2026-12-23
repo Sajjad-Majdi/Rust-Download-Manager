@@ -568,7 +568,7 @@ async function main() {
           const get = () => evalIn(cdp, `(() => { const h = document.querySelector('rdm-pill'); const m = /translate\\((-?[\\d.]+)px, (-?[\\d.]+)px\\)/.exec(h.style.transform) || []; return { on: h.style.display === 'block', x: +m[1], y: +m[2] }; })()`);
           const s = await get();
           if (!s.on) { bad.push(`${q}${id}: no button`); continue; }
-          if (id !== "aud" && (s.x < r.x || s.x + 84 > r.x + r.w + 2 || s.y < r.y || s.y + 32 > r.y + r.h)) bad.push(`${q}${id}: button outside the player ${JSON.stringify({ s, r })}`);
+          if (id !== "aud" && (s.x < r.x || s.x + 84 > r.x + r.w + 2 || s.y < r.y - 36 || s.y > r.y + 8)) bad.push(`${q}${id}: button not at the player's top edge ${JSON.stringify({ s, r })}`);
           for (let i = 1; i <= 25; i++) {
             await cdp.send("Input.dispatchMouseEvent", { type: "mouseMoved", x: at.x + ((s.x + 42 - at.x) * i) / 25, y: at.y + ((s.y + 16 - at.y) * i) / 25 });
             await wait(25);

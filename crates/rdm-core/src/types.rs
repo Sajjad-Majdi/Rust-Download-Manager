@@ -3,6 +3,7 @@ use std::path::PathBuf;
 use serde::{Deserialize, Serialize};
 
 use crate::checksum::Checksum;
+use crate::config::QueueId;
 
 /// Stable id of a download. Survives restarts.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
@@ -205,6 +206,8 @@ pub struct AddRequest {
     /// Expected checksum, e.g. `sha256:9f86d0...` or a bare hex digest.
     pub checksum: Option<String>,
     pub start: StartMode,
+    /// Target queue when `start == StartMode::Later`. `None` uses `DEFAULT_QUEUE`.
+    pub queue: Option<QueueId>,
     /// Connections for this download. Uses the setting when empty.
     pub connections: Option<usize>,
     /// Bytes per second for this download, 0 or empty = no own limit.
@@ -243,6 +246,8 @@ pub struct DownloadInfo {
     pub category: String,
     pub status: Status,
     pub lane: Lane,
+    /// The queue it stands in (always `Some` from the engine), whatever its lane is.
+    pub queue: Option<QueueId>,
     pub total: Option<u64>,
     pub downloaded: u64,
     /// Bytes per second, smoothed.
@@ -289,9 +294,9 @@ pub enum Event {
     /// Periodic tick while something is downloading (speeds changed).
     Progress,
     SettingsChanged,
-    /// The Later list ran out (or its window closed). The app performs
-    /// `action` (sleep, shut down, exit) if it is not `Nothing`.
-    LaterFinished { finished: usize, failed: usize, action: crate::LaterEndAction },
+    /// A queue ran out (or its window closed). The app performs `action`
+    /// (sleep, shut down, exit) if it is not `Nothing`.
+    QueueFinished { queue: QueueId, finished: usize, failed: usize, action: crate::LaterEndAction },
     /// A finished file was moved or deleted outside RDM (or came back).
     FilesChecked,
 }

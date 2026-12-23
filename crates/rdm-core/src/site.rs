@@ -1084,6 +1084,12 @@ fn first_error_line(stderr: &str) -> String {
         .unwrap_or_else(|| "Could not read video formats from this page.".into())
 }
 
+fn is_youtube(url: &str) -> bool {
+    reqwest::Url::parse(url).ok().and_then(|u| u.host_str().map(str::to_ascii_lowercase)).is_some_and(|h| {
+        ["youtube.com", "youtu.be", "youtube-nocookie.com"].iter().any(|d| h == *d || h.strip_suffix(d).is_some_and(|p| p.ends_with('.')))
+    })
+}
+
 /// Runs `yt-dlp --dump-single-json` (without cookies first; retrying with a temporary
 /// cookie file ONLY if the video requires cookies and headers contain them).
 pub async fn probe_formats(
@@ -1132,8 +1138,12 @@ pub async fn probe_formats(
     }
 
     let proxy = proxy_url_for(settings, route_proxy);
-    let run_once = |cookie_file: Option<&Path>| {
+    let run_once = |cookie_file: Option<&Path>, client: Option<&str>| {
         let mut args = vec!["--dump-single-json".to_string()];
+        if let Some(c) = client {
+            args.push("--extractor-args".into());
+            args.push(format!("youtube:player_client={c}"));
+        }
         if let Some(cf) = cookie_file {
             args.push("--cookies".into());
             args.push(cf.display().to_string());
@@ -1172,8 +1182,19 @@ pub async fn probe_formats(
         }
     };
 
+    // YouTube: this client hands out plain links. The usual ones need a script solved first, which takes QuickJS
+    // more than ten seconds. Whatever it cannot answer (sign-in, live, age) goes the usual way below.
+    if is_youtube(url)
+        && let Ok(json_text) = run_once(None, Some("visionos")).await
+        && let Ok(parsed) = parse_ytdlp_json(&json_text, false)
+        && parsed.output.rows.iter().any(|r| !r.audio_only)
+    {
+        cache_put(url, &parsed);
+        return Ok(parsed);
+    }
+
     // 1) Try WITHOUT cookies first!
-    match run_once(None).await {
+    match run_once(None, None).await {
         Ok(json_text) => {
             let parsed = parse_ytdlp_json(&json_text, false)?;
             cache_put(url, &parsed);
@@ -1182,7 +1203,7 @@ pub async fn probe_formats(
         Err(SiteError::Login(msg)) => {
             // 2) Only pass browser cookies when the video actually needs them, via a temp file that is deleted on Drop!
             if let Some(temp_ck) = TempCookieFile::from_headers(data_dir, url, headers) {
-                let json_text = run_once(Some(&temp_ck.path)).await?;
+                let json_text = run_once(Some(&temp_ck.path), None).await?;
                 let parsed = parse_ytdlp_json(&json_text, true)?;
                 cache_put(url, &parsed);
                 Ok(parsed)

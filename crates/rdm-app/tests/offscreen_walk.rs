@@ -65,7 +65,7 @@ fn offscreen_walk_all_pages_controls_folder_move_anchors_and_idle() {
     anim::fix_time(Some(5000.0));
 
     // 1. Open every main page & paint
-    for p in [Page::Now, Page::Later, Page::Finished, Page::Settings] {
+    for p in [Page::Now, Page::Finished, Page::Settings] {
         input::click(&mut app, Hit::Tab(p), Mods::default(), Win::Main);
         if p == Page::Settings {
             input::click(&mut app, Hit::Gear, Mods::default(), Win::Main);

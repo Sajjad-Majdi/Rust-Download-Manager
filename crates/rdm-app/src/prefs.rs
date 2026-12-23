@@ -24,6 +24,8 @@ pub struct Prefs {
     pub sort: String,
     /// The side bar shows names (else icons only).
     pub nav_open: bool,
+    /// The queue whose tab is open.
+    pub queue: u32,
     /// Window place in DIPs, and maximized.
     pub window: Option<(i32, i32, i32, i32, bool)>,
     /// Last time the browser handed something over (unix seconds).
@@ -45,6 +47,7 @@ impl Default for Prefs {
             ask_each: false,
             sort: "newest".into(),
             nav_open: true,
+            queue: rdm_core::DEFAULT_QUEUE,
             window: None,
             browser_seen: 0,
             recent_dirs: vec![],

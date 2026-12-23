@@ -992,10 +992,11 @@ impl Shell {
                     self.notify(tr.downloading, &n, None);
                 }
             }
-            Event::LaterFinished { finished, failed, action } => {
+            Event::QueueFinished { queue, finished, failed, action } => {
                 if self.app.prefs.notify_later {
                     let body = format!("{} {}{}{} {}", fmt::int(finished as i64, self.app.lang), tr.finished_n, fmt::sep(self.app.lang), fmt::int(failed as i64, self.app.lang), tr.failed_n);
-                    self.notify(tr.later_summary, &body, None);
+                    let head = format!("{}: {}", tr.later_summary, self.app.queue_label(queue));
+                    self.notify(&head, &body, None);
                 }
                 self.power(action, fx);
             }

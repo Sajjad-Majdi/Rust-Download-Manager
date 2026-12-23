@@ -1,0 +1,100 @@
+//! Several queues: links go into a chosen or a new one, rows move between them, settings change only their own queue.
+
+use std::cell::RefCell;
+use std::rc::Rc;
+
+use rdm_app::app::{App, PopKind, Win};
+use rdm_app::fake::{self, FakeBackend, FakeState, FakeSys};
+use rdm_app::input::{self, Mods, vk};
+use rdm_app::ui::{Act, CardHit, FieldId, Hit};
+use rdm_core::{DownloadId, Lane, LaterEndAction};
+
+fn click(app: &mut App, h: Hit) {
+    input::click(app, h, Mods::default(), Win::Main);
+}
+
+/// Chooses the row of the open menu that holds this text.
+fn choose(app: &mut App, text: &str) {
+    let Some(PopKind::Menu(v)) = app.popup.as_ref().map(|p| p.kind.clone()) else { panic!("no menu is open") };
+    let n = v.iter().position(|i| i.label == text).unwrap_or_else(|| panic!("no {text} in the menu"));
+    click(app, Hit::MenuRow(n as _));
+}
+
+#[test]
+fn queues_from_links_to_delete() {
+    let state = Rc::new(RefCell::new(FakeState { list: fake::sample(), settings: fake::settings(), ..Default::default() }));
+    let dir = std::env::temp_dir().join(format!("rdm-ui-queues-{}", std::process::id()));
+    let _ = std::fs::create_dir_all(&dir);
+    let mut app = App::new(Box::new(FakeBackend(state.clone())), Box::new(FakeSys::default()), dir.clone());
+    let of = |app: &App, q: u32| app.infos.iter().filter(|i| i.queue == Some(q)).count();
+
+    // three links into a new queue
+    assert!(app.add_text("https://e.org/1.rar\nhttps://e.org/2.rar\nhttps://e.org/3.rar"));
+    let id = app.card.as_ref().expect("the form").id;
+    click(&mut app, Hit::Card(id, CardHit::Queue));
+    choose(&mut app, "New queue");
+    assert_eq!(app.focus, Some(FieldId::CardQueue(id)));
+    app.fields.set(FieldId::CardQueue(id), "main queue");
+    input::key(&mut app, vk::RETURN, Mods::default(), Win::Main);
+    assert_eq!(app.queues.len(), 1, "a taken name makes no queue");
+    app.fields.set(FieldId::CardQueue(id), "Series");
+    input::key(&mut app, vk::RETURN, Mods::default(), Win::Main);
+    assert_eq!(app.queues.len(), 2);
+    let q = app.queues[1].queue.id;
+    assert_eq!((app.queues[1].queue.name.as_str(), of(&app, q)), ("Series", 3));
+
+    // two more links go straight into it
+    assert!(app.add_text("https://e.org/4.rar\nhttps://e.org/5.rar"));
+    let id = app.card.as_ref().expect("the form").id;
+    assert_eq!(app.card.as_ref().map(|c| c.queue), Some(q), "the open tab is chosen already");
+    click(&mut app, Hit::Card(id, CardHit::Later));
+    assert_eq!(of(&app, q), 5);
+    let lanes: Vec<Lane> = app.infos.iter().filter(|i| i.queue == Some(q)).map(|i| i.lane).collect();
+    assert_eq!(lanes, [Lane::Now, Lane::Now, Lane::Now, Lane::Later, Lane::Later], "Start and Later");
+
+    // a row moves over, and out again
+    app.sel = vec![DownloadId(7)];
+    app.act(Act::ToQueue, &[DownloadId(7)]);
+    choose(&mut app, "Series");
+    assert_eq!((app.queue_of(DownloadId(7)), of(&app, q)), (Some(q), 6));
+    app.act(Act::ToLater, &[DownloadId(7)]);
+    assert_eq!(app.info(DownloadId(7)).map(|i| (i.lane, i.queue)), Some((Lane::Later, Some(q))));
+    app.act(Act::StartNow, &[DownloadId(7), DownloadId(11)]);
+    assert_eq!(app.info(DownloadId(7)).map(|i| i.lane), Some(Lane::Now), "several started together wait for their turn");
+
+    // its settings are its own
+    click(&mut app, Hit::QGear(q));
+    click(&mut app, Hit::SchedOn);
+    click(&mut app, Hit::QMax(1));
+    click(&mut app, Hit::QEnd(1));
+    app.focus_field(FieldId::QueueLimit);
+    app.fields.set(FieldId::QueueLimit, "2");
+    app.focus_field(FieldId::QueueName);
+    app.fields.set(FieldId::QueueName, "Shows");
+    input::key(&mut app, vk::RETURN, Mods::default(), Win::Main);
+    let s = app.queue(q).expect("the queue").queue.clone();
+    assert_eq!(s.speed_limit, 2 * 1024 * 1024);
+    assert_eq!((s.name.as_str(), s.max_active, s.schedule.enabled, s.end_action), ("Shows", 2, true, LaterEndAction::Sleep));
+    let m = app.queue(1).expect("the main queue").queue.clone();
+    assert_eq!((m.schedule.enabled, m.end_action), (false, LaterEndAction::Nothing));
+
+    // start, stop, tabs, delete: the rows go to the main queue
+    click(&mut app, Hit::QRun(q));
+    assert!(app.queue(q).is_some_and(|s| s.running) && !app.queue(1).is_some_and(|s| s.running));
+    click(&mut app, Hit::QRun(q));
+    assert!(!app.queue(q).is_some_and(|s| s.running));
+    assert_eq!(app.tab(), q, "links that went into a queue show its tab");
+    let n = app.count(rdm_app::ui::Page::Now);
+    let mine = app.order().len();
+    click(&mut app, Hit::QTab(1));
+    assert_eq!((app.tab(), app.popup_open()), (1, false));
+    assert_eq!((mine, app.order().len()), (6, n - 6));
+    input::key(&mut app, vk::TAB, Mods { ctrl: true, ..Default::default() }, Win::Main);
+    assert_eq!(app.tab(), q);
+    assert_eq!(app.count(rdm_app::ui::Page::Now), n);
+    click(&mut app, Hit::QGear(q));
+    click(&mut app, Hit::QDelete);
+    assert_eq!((app.queues.len(), of(&app, q), app.popup_open(), app.tab()), (1, 0, false, 1));
+    assert_eq!(app.order().len(), n);
+    let _ = std::fs::remove_dir_all(dir);
+}

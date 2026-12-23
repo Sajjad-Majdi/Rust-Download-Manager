@@ -634,6 +634,7 @@ mod tests {
             action: Action::Pause,
             delete_file: false,
             recycle: false,
+            queue: None,
         };
         assert_eq!(client(&ep, pause).await.unwrap().ids, [3, 4]);
         let none = Request::Control {
@@ -641,6 +642,7 @@ mod tests {
             action: Action::Remove,
             delete_file: true,
             recycle: true,
+            queue: None,
         };
         assert_eq!(
             client(&ep, none).await.unwrap().reason.as_deref(),

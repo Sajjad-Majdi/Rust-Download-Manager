@@ -1,4 +1,4 @@
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex, RwLock};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
@@ -14,6 +14,8 @@ pub struct RateLimiter {
     inner: Mutex<Bucket>,
     /// Copy of the rate, read without the lock on every chunk.
     fast_rate: AtomicU64,
+    /// The limit this one stands under (a queue's); both are kept.
+    parent: RwLock<Option<Arc<RateLimiter>>>,
 }
 
 #[derive(Debug)]
@@ -43,6 +45,7 @@ impl RateLimiter {
         RateLimiter {
             inner: Mutex::new(Bucket { rate: bytes_per_sec, tokens: 0.0, last: Instant::now() }),
             fast_rate: AtomicU64::new(bytes_per_sec),
+            parent: RwLock::new(None),
         }
     }
 
@@ -50,8 +53,19 @@ impl RateLimiter {
         self.inner.lock().unwrap().rate
     }
 
-    /// A limit is set (no lock taken).
+    pub fn set_parent(&self, p: &Arc<RateLimiter>) {
+        if self.parent.read().unwrap().as_ref().is_some_and(|q| Arc::ptr_eq(q, p)) {
+            return;
+        }
+        *self.parent.write().unwrap() = Some(p.clone());
+    }
+
+    /// A limit is set, here or above.
     pub fn is_limited(&self) -> bool {
+        self.own() || self.parent.read().unwrap().as_ref().is_some_and(|p| p.is_limited())
+    }
+
+    fn own(&self) -> bool {
         self.fast_rate.load(Ordering::Relaxed) != 0
     }
 
@@ -68,7 +82,12 @@ impl RateLimiter {
 
     /// How long until the bucket is out of debt (zero when it already is).
     pub fn wait_time(&self) -> Duration {
-        if !self.is_limited() {
+        let above = self.parent.read().unwrap().as_ref().map_or(Duration::ZERO, |p| p.wait_time());
+        self.own_wait().max(above)
+    }
+
+    fn own_wait(&self) -> Duration {
+        if !self.own() {
             return Duration::ZERO;
         }
         let mut b = self.inner.lock().unwrap();
@@ -81,7 +100,10 @@ impl RateLimiter {
 
     /// Pays for `n` bytes already used.
     pub fn charge(&self, n: usize) {
-        if !self.is_limited() {
+        if let Some(p) = self.parent.read().unwrap().as_ref() {
+            p.charge(n);
+        }
+        if !self.own() {
             return;
         }
         let mut b = self.inner.lock().unwrap();

@@ -74,8 +74,7 @@ strings! {
     checksum: "Checksum", "چک‌سام";
     verify: "Verify", "بررسی";
     details: "Details", "جزئیات";
-    to_later: "Move to Later", "انتقال به بعداً";
-    to_now: "Move to Now", "انتقال به اکنون";
+    to_queue: "Move to queue", "انتقال به صف";
     first: "Move to front", "انتقال به اول صف";
     last: "Move to end", "انتقال به آخر صف";
     remove: "Remove", "حذف";
@@ -167,9 +166,18 @@ strings! {
     end_sleep: "Sleep", "خواب";
     end_shutdown: "Shut down", "خاموش کردن";
     end_exit: "Close RDM", "بستن RDM";
-    start_list: "Start now", "شروع لیست";
-    stop_list: "Stop", "توقف لیست";
-    later_empty: "Nothing planned", "چیزی برنامه‌ریزی نشده";
+    start_list: "Start queue", "شروع صف";
+    stop_list: "Stop queue", "توقف صف";
+    total_limit: "Total speed limit", "سقف سرعت کل";
+    main_queue: "Main queue", "صف اصلی";
+    queue: "Queue", "صف";
+    new_queue: "New queue", "صف تازه";
+    queue_name: "Name", "نام";
+    queue_max: "At the same time", "هم‌زمان";
+    delete_queue: "Delete queue", "حذف صف";
+    queue_gone: "Queue deleted", "صف حذف شد";
+    queue_settings: "Queue settings", "تنظیمات صف";
+    queue_name_taken: "This name is taken", "این نام گرفته شده";
 
     // finished
     today: "Today", "امروز";
@@ -201,7 +209,7 @@ strings! {
     notify: "Notifications", "اعلان‌ها";
     n_finished: "Finished", "تمام شد";
     n_failed: "Failed", "ناموفق";
-    n_later: "Later list done", "پایان لیست بعداً";
+    n_later: "Queue done", "پایان صف";
     dl_folder: "Download folder", "پوشه دانلود";
     sort_type: "Sort into folders by type", "پوشه جدا برای هر نوع";
     at_once: "At the same time", "دانلود همزمان";
@@ -251,7 +259,7 @@ strings! {
     tray_note: "RDM keeps working here", "RDM اینجا به کار ادامه می‌دهد";
     done: "Finished", "تمام شد";
     downloading_name: "Downloading", "در حال دانلود";
-    later_summary: "The Later list is done", "لیست بعداً تمام شد";
+    later_summary: "Queue finished", "صف تمام شد";
     downloading_n: "downloading", "در حال دانلود";
     failed_n: "failed", "ناموفق";
     finished_n: "finished", "تمام‌شده";

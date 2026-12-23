@@ -1,6 +1,5 @@
 //! The settings: five sections, one line per setting, no texts under them.
 
-use rdm_core::LaterEndAction;
 
 use crate::anim::{NORMAL, Spring, key};
 use crate::app::{App, Item, Pick};
@@ -171,11 +170,15 @@ fn downloads(ui: &mut Ui, app: &mut App, p: &mut Pen) {
     let r = line(ui, p, t.dl_folder);
     dropv(ui, app, r, Hit::Set(Set::Folder), ic::FOLDER, &s.download_dir.display().to_string());
     sw(ui, p, t.sort_type, Set::SortType, s.sort_by_type);
-    group(ui, p, LINE * 2.0);
+    group(ui, p, LINE * 3.0);
     let r = line(ui, p, t.at_once);
     ui.stepper(Hit::Set(Set::AtOnce(-1)), Hit::Set(Set::AtOnce(1)), R::new(r.r() - 124.0, r.y + 8.0, 124.0, 34.0), &fmt::int(s.max_concurrent as i64, app.lang));
     let r = line(ui, p, t.per_download);
     ui.stepper(Hit::Set(Set::Conns(-1)), Hit::Set(Set::Conns(1)), R::new(r.r() - 124.0, r.y + 8.0, 124.0, 34.0), &fmt::int(s.connections as i64, app.lang));
+    // all queues together
+    let r = line(ui, p, t.total_limit);
+    let l = app.limit_text(s.speed_limit);
+    dropv(ui, app, r, Hit::LimitBtn, ic::SPEED, &l);
     let h = ui.a.spring(key("triesh"), if s.auto_retry { LINE } else { 0.0 }, Spring::Snappy);
     group(ui, p, LINE * 3.0 + h);
     sw(ui, p, t.resume_start, Set::ResumeStart, s.resume_on_start);
@@ -338,8 +341,4 @@ pub fn menu(app: &App, s: Set) -> Vec<Item> {
         Set::SaveEvery => [5u64, 15, 30, 60].iter().map(|n| Item::new(0, &secs(*n), Pick::SaveEvery(*n)).check(st.checkpoint_secs == *n)).collect(),
         _ => vec![],
     }
-}
-
-pub fn end_menu(app: &App) -> Vec<Item> {
-    [LaterEndAction::Nothing, LaterEndAction::Sleep, LaterEndAction::Shutdown, LaterEndAction::Exit].into_iter().map(|a| Item::new(0, app.end_label(a), Pick::EndAction(a)).check(app.settings.later_end_action == a)).collect()
 }

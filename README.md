@@ -90,15 +90,20 @@ tray (no window); without the app installed it starts a windowless
 
 ```
 rdm add <url>... [-o DIR] [-n NAME] [-c N] [-l 2M] [-k sha256:..] [-H 'Name: value'] [-r REFERRER]
-                 [--later | --paused] [--by AGENT] [--wait [--timeout SECS]]
+                 [--later | --paused] [--queue NAME] [--by AGENT] [--wait [--timeout SECS]]
 rdm probe <url>
 rdm list [--state downloading]... [--search TEXT] [--by AGENT]
 rdm info <id>
 rdm pause|resume|start|retry|later <id>...
+rdm move <id>... --queue NAME|none
 rdm remove <id>... [--delete-file]        # files go to the Recycle Bin
+rdm queue                                 # list queues
+rdm queue add NAME
+rdm queue start|stop|remove NAME
+rdm queue set NAME JSON                   # name, schedule, end_action, max_active, speed_limit
 rdm set-url <id> <url>                    # fresh link, keeps the data
 rdm limit <SPEED|0> [--id ID]
-rdm schedule [--set JSON]
+rdm schedule [--set JSON]                 # default queue schedule
 rdm settings [--set JSON]                 # only the given keys change
 rdm wait [<id>...] [--timeout SECS]
 rdm watch [<id>...]                       # one JSON event per line
@@ -108,11 +113,11 @@ rdm ping | rdm quit
 For agents: add `--json` to any command. stdout is then one JSON line:
 `{"ok":bool,"v":1,"ids":[..],"outcome":"taken|declined|failed"?,"reason":".."?,"error":".."?,"data":..?}`.
 `data` holds download records: the engine's fields (`id`, `url`, `file_name`,
-`path`, `status`, `total`, `downloaded`, `speed`, `eta`, `connections`,
-`error`, `error_kind`, `retry`, `source`, `added_at`, `completed_at`, ...)
-plus `state`: `queued`, `later`, `downloading`, `retrying`, `paused`,
-`verifying`, `done` or `failed`. `--by NAME` tags downloads with the agent's
-name; the app shows it.
+`path`, `status`, `queue`, `queue_name`, `total`, `downloaded`, `speed`, `eta`,
+`connections`, `error`, `error_kind`, `retry`, `source`, `added_at`,
+`completed_at`, ...) plus `state`: `queued`, `later`, `downloading`, `retrying`,
+`paused`, `verifying`, `done` or `failed`. `--by NAME` tags downloads with the
+agent's name; the app shows it.
 
 Exit codes: `0` ok, `1` a download failed or another error, `2` bad command
 line, `3` no such download, `4` timed out, `5` RDM unreachable, `6` refused

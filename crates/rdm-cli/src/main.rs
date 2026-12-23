@@ -9,7 +9,7 @@ use std::io::IsTerminal;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use rdm_ipc::{Action, AddOptions, Item, ListFilter, Reply, Request, reason};
+use rdm_ipc::{Action, AddOptions, Item, ListFilter, QueueAction, Reply, Request, reason};
 use serde_json::{Value, json};
 
 const USAGE: &str = "\
@@ -24,7 +24,8 @@ hidden when needed. Add --json to any command for one JSON reply on stdout.
       -k, --checksum SUM            check the file, e.g. sha256:9f86d0...
       -H, --header 'Name: value'    request header (cookie, authorization, ...)
       -r, --referrer URL            page the link came from
-          --later | --paused        put on the Later list / add paused
+          --later | --paused        put on the default queue / add paused
+          --queue NAME              put into queue NAME (creates it when missing)
           --by NAME                 who adds it (an agent name); shown in RDM
           --wait [--timeout SECS]   wait until done or failed
   rdm probe <url>                 name, size and resume support, no download
@@ -33,10 +34,15 @@ hidden when needed. Add --json to any command for one JSON reply on stdout.
                                   paused verifying done failed
   rdm info <id>                   one download
   rdm pause|resume|start|retry|later <id>...
+  rdm move <id>... --queue NAME|none   move downloads to a queue (none = the main one, started)
   rdm remove <id>... [--delete-file]   the file goes to the Recycle Bin
+  rdm queue                       list queues
+  rdm queue add NAME              create a named queue
+  rdm queue start|stop|remove NAME   start, stop or remove a queue
+  rdm queue set NAME JSON         update a queue (name, schedule, end_action, max_active, speed_limit)
   rdm set-url <id> <url>          new link for an expired one (keeps the data)
   rdm limit <SPEED|0> [--id ID]   speed limit for all (or one) downloads
-  rdm schedule [--set JSON]       read or change the Later schedule
+  rdm schedule [--set JSON]       read or change the default queue schedule
   rdm settings [--set JSON]       read or change settings (only the given keys)
   rdm wait [<id>...] [--timeout SECS]  block until done or failed
   rdm watch [<id>...]             one JSON event per line until Ctrl+C
@@ -169,6 +175,7 @@ fn parse(cmd: &str, args: &[String]) -> Result<Cmd, Option<String>> {
     let mut delete_file = false;
     let mut set = None;
     let mut id_opt = None;
+    let mut queue_opt = None;
     while let Some(a) = it.next() {
         let mut val = |name: &str| it.next().cloned().ok_or_else(|| Some(format!("{name} needs a value")));
         match a.as_str() {
@@ -187,6 +194,7 @@ fn parse(cmd: &str, args: &[String]) -> Result<Cmd, Option<String>> {
             "-r" | "--referrer" => item.referrer = Some(val(a)?),
             "--later" => opts.later = true,
             "--paused" => opts.paused = true,
+            "--queue" => queue_opt = Some(val(a)?),
             "--by" => by = Some(val(a)?),
             "--wait" => wait = true,
             "--timeout" => {
@@ -212,12 +220,16 @@ fn parse(cmd: &str, args: &[String]) -> Result<Cmd, Option<String>> {
         pos.iter().map(|p| p.parse::<u64>().map_err(|_| Some(format!("not an id: {p}")))).collect()
     };
     let call = |req: Request| Ok(Cmd::Call { req, start: true, then_wait: None });
-    let control = |action: Action, pos: &[String], delete_file: bool| -> Result<Cmd, Option<String>> {
+    let control = |action: Action, pos: &[String], delete_file: bool, queue: Option<String>| -> Result<Cmd, Option<String>> {
         let ids = ids(pos)?;
         if ids.is_empty() {
             return Err(Some("give at least one id".into()));
         }
-        Ok(Cmd::Call { req: Request::Control { ids, action, delete_file, recycle: true }, start: true, then_wait: None })
+        Ok(Cmd::Call {
+            req: Request::Control { ids, action, delete_file, recycle: true, queue },
+            start: true,
+            then_wait: None,
+        })
     };
     match cmd {
         "help" | "-h" | "--help" => Err(None),
@@ -228,6 +240,7 @@ fn parse(cmd: &str, args: &[String]) -> Result<Cmd, Option<String>> {
             if pos.len() > 1 && item.file_name.is_some() {
                 return Err(Some("--name works with one link".into()));
             }
+            opts.queue = queue_opt;
             let items = pos.into_iter().map(|url| Item { url, ..item.clone() }).collect();
             let req = Request::Add { items, ask: false, options: opts, source: rdm_ipc::Source::Cli, by };
             Ok(Cmd::Call { req, start: true, then_wait: wait.then_some(timeout) })
@@ -241,12 +254,47 @@ fn parse(cmd: &str, args: &[String]) -> Result<Cmd, Option<String>> {
             [id] => call(Request::Info { id: *id }),
             _ => Err(Some("usage: rdm info <id>".into())),
         },
-        "pause" => control(Action::Pause, &pos, false),
-        "resume" => control(Action::Resume, &pos, false),
-        "start" | "start-now" => control(Action::StartNow, &pos, false),
-        "retry" => control(Action::Retry, &pos, false),
-        "later" => control(Action::Later, &pos, false),
-        "remove" | "rm" => control(Action::Remove, &pos, delete_file),
+        "pause" => control(Action::Pause, &pos, false, None),
+        "resume" => control(Action::Resume, &pos, false, None),
+        "start" | "start-now" => control(Action::StartNow, &pos, false, None),
+        "retry" => control(Action::Retry, &pos, false, None),
+        "later" => control(Action::Later, &pos, false, None),
+        "move" => {
+            let Some(q) = queue_opt else {
+                return Err(Some("usage: rdm move <id>... --queue NAME|none".into()));
+            };
+            let target = if q.trim().eq_ignore_ascii_case("none") { None } else { Some(q) };
+            control(Action::Move, &pos, false, target)
+        }
+        "remove" | "rm" => control(Action::Remove, &pos, delete_file, None),
+        "queue" | "queues" => match pos.as_slice() {
+            [] | [..] if pos.is_empty() || (pos.len() == 1 && pos[0] == "list") => {
+                call(Request::Queues { action: QueueAction::List, queue: None, set: None })
+            }
+            [sub, name] if sub == "add" => {
+                call(Request::Queues { action: QueueAction::Add, queue: Some(name.clone()), set: None })
+            }
+            [sub, name] if sub == "start" => {
+                call(Request::Queues { action: QueueAction::Start, queue: Some(name.clone()), set: None })
+            }
+            [sub, name] if sub == "stop" => {
+                call(Request::Queues { action: QueueAction::Stop, queue: Some(name.clone()), set: None })
+            }
+            [sub, name] if sub == "remove" || sub == "rm" => {
+                call(Request::Queues { action: QueueAction::Remove, queue: Some(name.clone()), set: None })
+            }
+            [sub, name, raw] if sub == "set" => {
+                let val = serde_json::from_str::<Value>(raw)
+                    .map_err(|e| Some(format!("queue set JSON is invalid: {e}")))?;
+                call(Request::Queues { action: QueueAction::Set, queue: Some(name.clone()), set: Some(val) })
+            }
+            [sub, name] if sub == "set" && set.is_some() => {
+                call(Request::Queues { action: QueueAction::Set, queue: Some(name.clone()), set })
+            }
+            _ => Err(Some(
+                "usage: rdm queue [list | add NAME | start|stop|remove NAME | set NAME JSON]".into(),
+            )),
+        },
         "set-url" => match pos.as_slice() {
             [id, url] => {
                 let id = id.parse().map_err(|_| Some(format!("not an id: {id}")))?;
@@ -383,11 +431,34 @@ fn human(cmd: &str, r: &Reply) {
     match cmd {
         "add" | "get" => println!("added {}", ids_text(&r.ids)),
         "list" | "ls" | "status" | "info" => print_records(r),
+        "queue" | "queues" => print_queues(r),
         "ping" => println!("RDM {} is running", r.version.as_deref().unwrap_or("?")),
         _ => match &r.data {
             Some(d) => println!("{}", serde_json::to_string_pretty(d).unwrap_or_default()),
             None => println!("ok"),
         },
+    }
+}
+
+fn print_queues(r: &Reply) {
+    let list = match &r.data {
+        Some(Value::Array(a)) => a.clone(),
+        Some(v @ Value::Object(_)) => vec![v.clone()],
+        _ => {
+            println!("ok");
+            return;
+        }
+    };
+    for qs in list {
+        let q = &qs["queue"];
+        let id = q["id"].as_u64().unwrap_or(0);
+        let raw_name = q["name"].as_str().unwrap_or("");
+        let name = if raw_name.is_empty() { "(default)" } else { raw_name };
+        let running = if qs["running"].as_bool().unwrap_or(false) { "running" } else { "stopped" };
+        let max_active = q["max_active"].as_u64().unwrap_or(1);
+        let end = q["end_action"].as_str().unwrap_or("nothing");
+        let sched_on = q["schedule"]["enabled"].as_bool().unwrap_or(false);
+        println!("{id:>3}  {name:<20} {running:<8} max={max_active:<2} end={end:<8} sched={}", if sched_on { "on" } else { "off" });
     }
 }
 

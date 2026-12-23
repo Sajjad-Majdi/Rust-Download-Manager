@@ -38,6 +38,9 @@ pub fn main(app: &mut App, cv: &Canvas<'static>, a: &mut Anims, inp: &Input) -> 
     cv.clear(ui.th.bg);
     ui.hit(R::new(0.0, 0.0, w, h), Hit::Nothing);
     let body = nav(&mut ui, app, w, h);
+    // the queues stand as tabs on the page
+    let strip = ui.a.spring(key("tabsh"), if app.page == Page::Now && app.query().is_empty() { TABS_H } else { 0.0 }, Spring::Snappy);
+    let body = R::new(body.x, body.y + strip, body.w, body.h - strip);
     ui.cv.fill_round(body, PANEL_R, ui.th.bg.mix(ui.th.field, 0.5));
     ui.cv.push_clip_round(body, PANEL_R);
     // Pages slide past each other in the order of the side bar, never faded: a fade through nothing looks like a blink. Only the page
@@ -81,6 +84,9 @@ pub fn main(app: &mut App, cv: &Canvas<'static>, a: &mut Anims, inp: &Input) -> 
     ui.a.settled = false;
     ui.cv.pop_layer();
     ui.cv.stroke_round(body, PANEL_R, ui.th.line, ui.cv.hair().max(0.8));
+    if strip > 1.0 {
+        tabs(&mut ui, app, body, strip);
+    }
     title(&mut ui, app, w);
     over::ghosts(&mut ui, app);
     over::bar(&mut ui, app, body);
@@ -167,9 +173,8 @@ fn nav(ui: &mut Ui, app: &mut App, w: f32, h: f32) -> R {
 
     let y0 = tr.b() + 6.0;
     let items = [
-        (Page::Now, ic::BOTTOM, t.now, y0),
-        (Page::Later, ic::CLOCK, t.later, y0 + IH + 4.0),
-        (Page::Finished, ic::CHECK, t.finished, y0 + 2.0 * (IH + 4.0)),
+        (Page::Now, ic::BOTTOM, t.downloads, y0),
+        (Page::Finished, ic::CHECK, t.finished, y0 + IH + 4.0),
         (Page::Settings, ic::GEAR, t.settings, h - 8.0 - IH),
     ];
     let searching = !app.query().is_empty();
@@ -232,7 +237,7 @@ fn list_page(ui: &mut Ui, app: &mut App, page: Page, body: R) {
     let pi = page.index();
     let live = page == app.page;
     // the line on top stays, the rows scroll under it
-    let card_here = app.card.as_ref().is_some_and(|c| c.later == (page == Page::Later)) && page != Page::Finished;
+    let card_here = app.card.is_some() && page == Page::Now;
     let has_card = card_here && app.card.as_ref().is_some_and(|c| c.leave.is_none());
     let groups = app.groups(page);
     let total: usize = groups.iter().map(|g| g.1.len()).sum();
@@ -272,25 +277,28 @@ fn list_page(ui: &mut Ui, app: &mut App, page: Page, body: R) {
             y += want + 10.0;
         }
     }
-    if page == Page::Later {
-        let want = 172.0;
-        let r = slot(ui, "alarm", R::new(col.x, y, col.w, want), y0);
-        alarm(ui, app, r);
-        y += want + 14.0;
-    }
-
     if total == 0 {
         let space = R::new(col.x, y0 + y, col.w, (view.b() - y0 - y).max(170.0));
         empty(ui, app, page, space, searching, first_time);
         y += 170.0;
     }
-    let pos = model::line_positions(&app.infos);
-    let one = groups.len() == 1 && page != Page::Now;
+    // the rows of a tab come in from its side
+    let slide = if anim::reduced() { 1.0 } else { ((ui.a.now - app.tab_t0) / 0.24).clamp(0.0, 1.0) as f32 };
+    let slide_x = if slide < 1.0 && page == Page::Now {
+        ui.a.keep();
+        app.tab_dir * 56.0 * (1.0 - slide).powi(3)
+    } else {
+        0.0
+    };
+    let tab = app.tab();
+    let line: Vec<_> = app.infos.iter().filter(|i| searching || app.queue_of(i.id) == Some(tab)).cloned().collect();
+    let pos = model::line_positions(&line);
     let mut in_hand = None;
+    let dx = slide_x;
     for (gi, (label, ids)) in groups.iter().enumerate() {
-        if !(label.is_empty() || (one && page == Page::Later)) {
+        if !label.is_empty() {
             let gy = ui.a.spring(key(("gy", page, label)), y, Spring::Snappy);
-            let r = R::new(col.x + 4.0, y0 + gy, col.w - 8.0, HEAD_H);
+            let r = R::new(col.x + 4.0 + dx, y0 + gy, col.w - 8.0, HEAD_H);
             if r.intersects(&view) {
                 let fade = ui.a.appear(key(("gya", page, label)), true, SLOW);
                 heading(ui, app, page, label, ids, r, fade);
@@ -317,7 +325,12 @@ fn list_page(ui: &mut Ui, app: &mut App, page: Page, body: R) {
                 lifted = 1.0;
             }
             let lift = ui.a.fade(key(("lift", id)), lifted > 0.0, NORMAL, NORMAL);
-            let r = R::new(col.x, y0 + ry, col.w, hh);
+            if dx != 0.0 {
+                ui.a.snap(key(("ra", page, id)), 1.0);
+                ui.a.snap(key(("ry", page, id)), y);
+                ry = y;
+            }
+            let r = R::new(col.x + dx, y0 + ry, col.w, hh);
             let gap = if card_like(st) { 8.0 } else { 2.0 };
             // a row just opened: scroll as far as its details need, never past its own top
             if open && app.show_open {
@@ -369,12 +382,6 @@ fn list_page(ui: &mut Ui, app: &mut App, page: Page, body: R) {
     if hk > 0.01 {
         head(ui, app, page, R::new(col.x, body.y + 6.0, col.w, 40.0), hk, total);
     }
-}
-
-/// A block that glides to its place.
-fn slot(ui: &mut Ui, k: &str, r: R, y0: f32) -> R {
-    let y = ui.a.spring(key(("slot", k)), r.y, Spring::Snappy);
-    R::new(r.x, y0 + y, r.w, r.h)
 }
 
 pub fn scrollbar(ui: &mut Ui, app: &mut App, page: Page, view: R, sc: f32) {
@@ -436,14 +443,19 @@ fn head(ui: &mut Ui, app: &mut App, page: Page, r: R, k: f32, total: usize) {
             }
             x -= 8.0;
         }
-        if page == Page::Now {
-            let lim = app.limit_text(app.settings.speed_limit);
-            let open = app.popup.as_ref().is_some_and(|p| p.owner == Hit::LimitBtn && p.leave.is_none());
-            let w = ui.drop_w(&lim, ic::SPEED);
-            let w = ui.a.spring(key("limw"), w, Spring::Snappy);
+        // the queue of the open tab: its Later ones start, or stop
+        let q = app.tab();
+        let running = app.queue(q).is_some_and(|s| s.running);
+        if page == Page::Now && (running || app.infos.iter().any(|i| i.lane == rdm_core::Lane::Later && app.queue_of(i.id) == Some(q))) {
+            let (g, l) = if running { (ic::PAUSE, t.stop_list) } else { (ic::PLAY, t.start_list) };
+            let w = if narrow { 40.0 } else { ui.btn_w(t.start_list, g).max(ui.btn_w(t.stop_list, g)) };
             x -= w;
-            ui.drop(Hit::LimitBtn, R::new(x, r.y, w, r.h), ic::SPEED, &lim, open);
-            ui.tip(Hit::LimitBtn, R::new(x, r.y, w, r.h), t.limit);
+            let b = R::new(x, r.y, w, r.h);
+            ui.btn(Hit::QRun(q), b, if narrow { 0 } else { g }, if narrow { "" } else { l }, if running { Btn::Tonal } else { Btn::Primary });
+            if narrow {
+                ui.glyph_swap(key("qrg"), g, b, 15.0, if running { th.text } else { th.on_accent });
+                ui.tip(Hit::QRun(q), b, l);
+            }
             x -= 8.0;
         }
         add_box(ui, app, R::new(r.x, r.y, x - r.x, r.h));
@@ -509,11 +521,12 @@ fn heading(ui: &mut Ui, app: &App, page: Page, label: &str, ids: &[DownloadId], 
     ui.swap(key(("hn", page, label)), &n, R::new(base.x + lw + 8.0, base.y, 60.0, base.h), 13.0, 400, Align::Left, th.text3.fade(fade));
     if page == Page::Now && label == ui.tr.downloading {
         // the speed together and the time of day when the last one is done
-        let (_, speed, _, _) = model::totals(&app.infos);
+        let mine: Vec<_> = app.infos.iter().filter(|i| !app.query().is_empty() || app.queue_of(i.id) == Some(app.tab())).cloned().collect();
+        let (_, speed, _, _) = model::totals(&mine);
         let mut s = String::new();
         if speed > 0.0 {
             s = fmt::speed(speed, app.lang);
-            let left: Vec<Option<u64>> = app.infos.iter().filter(|i| i.lane == rdm_core::Lane::Now && matches!(i.status, Status::Running | Status::Queued)).map(|i| i.total.map(|t| t.saturating_sub(i.downloaded))).collect();
+            let left: Vec<Option<u64>> = mine.iter().filter(|i| i.lane == rdm_core::Lane::Now && matches!(i.status, Status::Running | Status::Queued)).map(|i| i.total.map(|t| t.saturating_sub(i.downloaded))).collect();
             if left.iter().all(|x| x.is_some()) && !left.is_empty() {
                 let secs = left.iter().flatten().sum::<u64>() as f64 / speed;
                 if secs < 86_400.0 {
@@ -535,7 +548,6 @@ fn empty(ui: &mut Ui, app: &mut App, page: Page, r: R, searching: bool, first: b
     } else {
         match page {
             Page::Now => (ic::BOTTOM, if first { t.paste_link } else { t.nothing_runs }),
-            Page::Later => (ic::CLOCK, t.later_empty),
             _ => (ic::CHECK, t.fin_empty),
         }
     };
@@ -674,7 +686,7 @@ fn row(ui: &mut Ui, app: &mut App, page: Page, i: &DownloadInfo, st: RowState, r
             xr = b.x - 18.0;
         }
         ui.name(&name, R::new(x0, r.y + 7.0, xr - x0, 21.0), 14.0, 500, if st == RowState::Missing { th.text2 } else { th.text }, &marks, th.accent);
-        let mut s = model::still_text(i, st, app.lang, line, &app.settings.schedule, app.later_running);
+        let mut s = app.still(i, st, line);
         if i.source.kind == rdm_core::SourceKind::Agent && !model::finished(st) {
             // the name keeps its own direction inside a Persian line
             s = format!("{s}{}{} \u{2068}{}\u{2069}", fmt::sep(app.lang), ui.tr.src_agent, i.source.by.as_deref().unwrap_or("AI"));
@@ -725,7 +737,7 @@ fn big_texts(i: &DownloadInfo, st: RowState, app: &App) -> (String, String) {
             }
             (s, i.eta.filter(|_| i.total.is_some()).map(|e| fmt::eta(e, l)).unwrap_or_default())
         }
-        _ => (model::still_text(i, st, l, None, &app.settings.schedule, app.later_running), String::new()),
+        _ => (app.still(i, st, None), String::new()),
     }
 }
 
@@ -988,89 +1000,223 @@ pub fn field(ui: &mut Ui, app: &mut App, id: FieldId, r: R, o: FieldOpts) {
 
 // ------------------------------------------------------------------------------------------------ the alarm clock
 
-fn alarm(ui: &mut Ui, app: &mut App, r: R) {
+const TABS_H: f32 = 38.0;
+
+/// The outline of a tab that grows out of the page below it: round shoulders, and feet that flow into the page.
+fn tab_shape(r: R) -> Vec<(f32, f32)> {
+    const TOP: f32 = 10.0;
+    const FOOT: f32 = 9.0;
+    let mut v = vec![];
+    // a quarter circle around (cx, cy) from angle a, clockwise when `turn` is positive
+    let mut arc = |cx: f32, cy: f32, rad: f32, a: f32, turn: f32| {
+        for k in 0..=10 {
+            let t = (a + turn * k as f32 / 10.0) * std::f32::consts::FRAC_PI_2;
+            v.push((cx + rad * t.cos(), cy + rad * t.sin()));
+        }
+    };
+    arc(r.x - FOOT, r.b() - FOOT, FOOT, 1.0, -1.0);
+    arc(r.x + TOP, r.y + TOP, TOP, 2.0, 1.0);
+    arc(r.r() - TOP, r.y + TOP, TOP, 3.0, 1.0);
+    arc(r.r() + FOOT, r.b() - FOOT, FOOT, 2.0, -1.0);
+    v
+}
+
+/// The queues as tabs on the page `body`; a new one behind them. The open tab is one surface with the page.
+fn tabs(ui: &mut Ui, app: &mut App, body: R, h: f32) {
     let th = ui.th.clone();
     let t = ui.tr;
-    let s = app.settings.schedule.clone();
-    let on = ui.a.fade(key("schon"), s.enabled, SLOW, SLOW);
-    ui.cv.shadow(r, 14.0, 1.0, 5.0, if th.dark { 0.24 } else { 0.07 });
-    ui.cv.fill_round(r, 14.0, th.card);
-    ui.cv.stroke_round(r, 14.0, th.line, ui.cv.hair().max(0.8));
-    let pad = 20.0;
-    // big digits: from, to
-    let fs = if r.w < 640.0 { 34.0 } else { 42.0 };
-    let c = th.text3.mix(th.text, on);
-    let mut x = r.x + pad;
-    let y = r.y + 16.0;
-    let hh = 64.0;
-    x = digits(ui, app, 0, x, y, hh, fs, c);
-    let dash = R::new(x + 12.0, y, 24.0, hh);
-    ui.cv.fill_round(R::new(dash.x, dash.cy() - 1.5, 24.0, 3.0), 1.5, c.fade(0.6));
-    x += 48.0;
-    let endless = s.stop_minute.is_none();
-    let eo = ui.a.fade(key("endless"), endless, NORMAL, NORMAL);
-    let xe = x;
-    if eo < 0.98 {
-        ui.cv.push_opacity(1.0 - eo);
+    let cur = app.tab();
+    let hair = ui.cv.hair().max(0.8);
+    let page = ui.th.bg.mix(ui.th.field, 0.5);
+    ui.cv.clip(R::new(body.x, body.y - h, body.w, h + 1.5));
+    ui.cv.push_opacity((h / TABS_H * 1.4 - 0.4).clamp(0.0, 1.0));
+    let r = R::new(body.x + PANEL_R + 8.0, body.y - TABS_H + 4.0, body.w - PANEL_R * 2.0 - 16.0, TABS_H - 4.0);
+
+    const PAD: f32 = 14.0;
+    const GEAR: f32 = 28.0;
+    let list: Vec<(rdm_core::QueueId, String, String, bool)> = app
+        .queues
+        .iter()
+        .map(|q| {
+            let id = q.queue.id;
+            let mine: Vec<Status> = app.infos.iter().filter(|i| app.queue_of(i.id) == Some(id)).map(|i| i.status).collect();
+            (id, app.queue_label(id), fmt::int(mine.len() as i64, app.lang), q.running || mine.contains(&Status::Running))
+        })
+        .collect();
+    let widths: Vec<(f32, f32, f32)> = list
+        .iter()
+        .map(|(id, name, n, run)| {
+            let nw = ui.cv.measure(name, 13.5, 600).min(170.0) + 1.0;
+            let cw = ui.cv.measure(n, 12.5, 500) + 1.0;
+            let w = PAD * 2.0 + nw + 7.0 + cw + if *run { 14.0 } else { 0.0 } + if *id == cur { GEAR - 6.0 } else { 0.0 };
+            (nw, cw, ui.a.spring(key(("tabw", id)), w, Spring::Snappy))
+        })
+        .collect();
+    let all: f32 = widths.iter().map(|w| w.2).sum();
+    let room = (r.w - 40.0).max(60.0).min(all);
+    app.tab_max = (all - room).max(0.0);
+    if std::mem::take(&mut app.show_tab) {
+        let mut x = 0.0;
+        for (k, l) in list.iter().enumerate() {
+            if l.0 == cur {
+                app.tab_x = app.tab_x.min(x).max(x + widths[k].2 + GEAR - room);
+            }
+            x += widths[k].2;
+        }
+    }
+    app.tab_x = app.tab_x.clamp(0.0, app.tab_max);
+    let off = ui.a.spring(key("tabx"), app.tab_x, Spring::Snappy);
+    let strip = R::new(r.x - 9.0, r.y - 2.0, room + 18.0, r.h + 4.0);
+    ui.cv.clip(strip);
+    let old_clip = ui.hit_clip;
+    ui.hit_clip = Some(strip);
+    // the open tab glides to its place
+    let mut x = 0.0;
+    for (k, l) in list.iter().enumerate() {
+        if l.0 == cur {
+            let mx = ui.a.spring(key("tabmx"), x, Spring::Snappy) + r.x - off;
+            let mw = ui.a.spring(key("tabmw"), widths[k].2, Spring::Snappy);
+            let shape = tab_shape(R::new(mx, r.y, mw, r.h + hair));
+            ui.cv.fill_poly(&shape, page);
+            ui.cv.polyline(&shape, 1.0, th.line, hair);
+            // the light on its shoulder
+            ui.cv.fill_round(R::new(mx + 12.0, r.y, mw - 24.0, 2.0), 1.0, th.accent);
+        }
+        x += widths[k].2;
+    }
+    let mut x = r.x - off;
+    let at = list.iter().position(|l| l.0 == cur).unwrap_or(0);
+    for (k, (id, name, n, run)) in list.iter().enumerate() {
+        let (nw, cw, w) = widths[k];
+        let b = R::new(x, r.y, w, r.h);
+        let h = Hit::QTab(*id);
+        let (hv, pr) = ui.hot(h);
+        let on = ui.a.fade(key(("tabon", id)), *id == cur, NORMAL, NORMAL);
+        let drop = ui.a.fade(key(("tabdrop", id)), app.drop_tab == Some(*id), NORMAL, NORMAL);
+        let inner = R::new(b.x + 3.0, b.y + 4.0, b.w - 6.0, b.h - 8.0);
+        ui.cv.fill_round(inner, 7.0, th.text.a((0.07 * hv + 0.05 * pr) * (1.0 - on)));
+        ui.cv.fill_round(inner, 7.0, th.accent.a(0.18 * drop));
+        ui.cv.stroke_round(inner, 7.0, th.accent.fade(drop), 1.6);
+        // a thin line between two closed tabs
+        if k + 1 < list.len() && k != at && k + 1 != at {
+            ui.cv.fill(R::new(b.r() - hair / 2.0, b.y + 10.0, hair, b.h - 20.0), th.line2);
+        }
+        let mut cx = b.x + PAD;
+        if *run {
+            ui.cv.circle(cx + 3.5, b.cy() + 0.5, 3.5, th.accent);
+            cx += 14.0;
+        }
+        ui.name(name, R::new(cx, b.y, nw, b.h), 13.5, if on > 0.5 { 600 } else { 400 }, th.text2.mix(th.text, on.max(hv)), &[], th.text);
+        ui.swap(key(("tabn", id)), n, R::new(cx + nw + 7.0, b.y, cw, b.h), 12.5, 500, Align::Left, th.text3.mix(th.text2, on));
+        ui.ring(h, inner, 7.0);
+        ui.hit(b, h);
+        if *id == cur {
+            let g = R::new(b.r() - GEAR - 3.0, b.cy() - GEAR / 2.0, GEAR, GEAR);
+            let open = app.popup.as_ref().is_some_and(|p| p.owner == Hit::QGear(cur) && p.leave.is_none());
+            let oo = ui.a.fade(key("qgear"), open, NORMAL, NORMAL);
+            ui.cv.push_opacity(on);
+            ui.icon_btn(Hit::QGear(cur), g, ic::GEAR, 12.5, th.text2.mix(th.accent, oo), t.queue_settings);
+            ui.cv.pop_layer();
+        }
+        x += w;
+    }
+    ui.hit_clip = old_clip;
+    ui.cv.unclip();
+    ui.icon_btn(Hit::QNew, R::new(r.x + room + 8.0, r.cy() - 15.0, 30.0, 30.0), ic::ADD, 11.5, th.text2, t.new_queue);
+    ui.cv.pop_layer();
+    ui.cv.unclip();
+}
+
+/// Height of a queue's settings; the plan takes its lines only when it is on.
+pub fn queue_panel_h(q: &rdm_core::Queue) -> f32 {
+    let lines = 5.0 + if q.schedule.enabled { 3.0 } else { 0.0 } + if q.id != rdm_core::DEFAULT_QUEUE { 1.0 } else { 0.0 };
+    lines * 42.0 + 20.0
+}
+
+pub fn queue_panel(ui: &mut Ui, app: &mut App, q: &rdm_core::Queue, r: R) {
+    let th = ui.th.clone();
+    let t = ui.tr;
+    let s = &q.schedule;
+    const L: f32 = 42.0;
+    let x = r.x + 18.0;
+    let xr = r.r() - 16.0;
+    let mut y = r.y + 10.0;
+    let mut line = || {
+        y += L;
+        R::new(x, y - L, xr - x, L)
+    };
+    let label = |ui: &Ui, l: R, s: &str| ui.cv.text(s, l, 13.0, 400, Align::Left, th.text2);
+
+    let l = line();
+    label(ui, l, t.queue_name);
+    field(ui, app, FieldId::QueueName, R::new(xr - 230.0, l.y + 4.0, 230.0, 34.0), FieldOpts { size: 13.5, ..Default::default() });
+    let l = line();
+    label(ui, l, t.queue_max);
+    let n = if q.id == rdm_core::DEFAULT_QUEUE { app.settings.max_concurrent as i64 } else { q.max_active as i64 };
+    ui.stepper(Hit::QMax(-1), Hit::QMax(1), R::new(xr - 124.0, l.y + 4.0, 124.0, 34.0), &fmt::int(n, app.lang));
+    let l = line();
+    label(ui, l, t.limit);
+    field(ui, app, FieldId::QueueLimit, R::new(xr - 160.0, l.y + 4.0, 160.0, 34.0), FieldOpts { hint: t.no_limit, suffix: "MB/s", size: 13.5, ..Default::default() });
+
+    // the plan
+    let l = line();
+    label(ui, l, t.schedule);
+    ui.switch(Hit::SchedOn, R::new(xr - 48.0, l.y + 3.0, 48.0, 36.0), s.enabled);
+    if s.enabled {
+        let o = ui.a.appear(key(("qplan", q.id)), true, 0.25);
+        ui.cv.push_opacity(o);
+        let l = line();
+        let endless = s.stop_minute.is_none();
+        let mut cx = digits(ui, app, 0, x - 6.0, l.y + 3.0, 36.0, 19.0, th.text);
+        ui.cv.fill_round(R::new(cx + 8.0, l.cy() - 1.0, 12.0, 2.0), 1.0, th.text3);
+        cx += 28.0;
+        let eo = ui.a.fade(key("endless"), endless, NORMAL, NORMAL);
+        ui.cv.push_opacity(1.0 - 0.7 * eo);
         let was = ui.dead;
         ui.dead |= endless;
-        x = digits(ui, app, 2, x, y, hh, fs, c);
+        digits(ui, app, 2, cx, l.y + 3.0, 36.0, 19.0, th.text);
         ui.dead = was;
         ui.cv.pop_layer();
+        let l = line();
+        let cr = R::new(x, l.y + 8.0, ui.cv.measure(t.until_empty, 13.0, 400) + 30.0, 24.0);
+        ui.check(Hit::SchedEndless, cr, endless);
+        ui.cv.text(t.until_empty, R::new(cr.x + 28.0, cr.y, cr.w, cr.h), 13.0, 400, Align::Left, th.text2);
+        let l = line();
+        let d = 30.0;
+        let step = d + ((l.w - 7.0 * d) / 6.0).min(14.0);
+        for k in 0..7u8 {
+            let day = rdm_core::Weekday::ALL[k as usize];
+            let sel = s.days.is_empty() || s.days.contains(&day);
+            let b = R::new(x + step * k as f32, l.y + 5.0, d, d);
+            let h = Hit::SchedDay(k);
+            let (hv, pr) = ui.hot(h);
+            let so = ui.a.fade(key(("dayo", k)), sel, NORMAL, NORMAL);
+            let bb = b.scale(1.0 - 0.07 * pr);
+            ui.cv.fill_round(bb, d / 2.0, th.track.a(0.55).mix(th.accent, so));
+            ui.cv.fill_round(bb, d / 2.0, th.text.a(0.10 * hv));
+            ui.cv.text(t.week[k as usize], b, 12.0, 600, Align::Center, th.text2.mix(th.on_accent, so));
+            ui.tip(h, b, t.week_long[k as usize]);
+            ui.ring(h, b, d / 2.0);
+            ui.hit(b, h);
+        }
+        ui.cv.pop_layer();
+    } else {
+        ui.a.forget(key(("qplan", q.id)));
     }
-    if eo > 0.02 {
-        ui.cv.text(t.until_empty, R::new(xe, y, 260.0, hh), 20.0, 600, Align::Left, c.fade(eo));
-    }
-    let _ = x;
-    // the switch
-    ui.switch(Hit::SchedOn, R::new(r.r() - pad - 48.0, y + 14.0, 48.0, 36.0), s.enabled);
-    ui.tip(Hit::SchedOn, R::new(r.r() - pad - 48.0, y + 14.0, 48.0, 36.0), t.schedule);
 
-    // days
-    let y2 = y + hh + 10.0;
-    let mut dx = r.x + pad;
-    let d = 32.0;
-    for k in 0..7u8 {
-        let day = rdm_core::Weekday::ALL[k as usize];
-        let sel = s.days.is_empty() || s.days.contains(&day);
-        let b = R::new(dx, y2, d, d);
-        let h = Hit::SchedDay(k);
-        let (hv, pr) = ui.hot(h);
-        let so = ui.a.fade(key(("dayo", k)), sel, NORMAL, NORMAL);
-        let bb = b.scale(1.0 - 0.07 * pr);
-        let fill = th.track.a(0.55).mix(th.tint_hi.mix(th.accent, on), so);
-        ui.cv.fill_round(bb, d / 2.0, fill);
-        ui.cv.fill_round(bb, d / 2.0, th.text.a(0.10 * hv));
-        ui.cv.text(t.week[k as usize], b, 12.5, 600, Align::Center, th.text2.mix(if s.enabled { th.on_accent } else { th.text }, so));
-        ui.tip(h, b, t.week_long[k as usize]);
-        ui.ring(h, b, d / 2.0);
-        ui.hit(b, h);
-        dx += d + 6.0;
+    // what happens at the end; away with it
+    let l = line();
+    label(ui, l, t.at_end);
+    let ends = crate::over::ENDS;
+    let labels = ends.map(|a| app.end_label(a));
+    let sel = ends.iter().position(|a| *a == q.end_action).unwrap_or(0);
+    let lw = ui.cv.measure(t.at_end, 13.0, 400) + 14.0;
+    ui.seg(&[Hit::QEnd(0), Hit::QEnd(1), Hit::QEnd(2), Hit::QEnd(3)], &labels, sel, R::new(x + lw, l.y + 4.0, xr - x - lw, 34.0));
+    if q.id != rdm_core::DEFAULT_QUEUE {
+        let l = line();
+        let w = ui.btn_w(t.delete_queue, ic::TRASH);
+        ui.btn(Hit::QDelete, R::new(xr - w, l.y + 5.0, w, 34.0), ic::TRASH, t.delete_queue, Btn::Danger);
     }
-    // what happens at the end, start now
-    let y3 = y2;
-    let run = app.later_running;
-    let has = app.infos.iter().any(|i| model::row_state(i) == RowState::Later) || run;
-    let mut xr = r.r() - pad;
-    let bl = if run { t.stop_list } else { t.start_list };
-    if has {
-        let bw = ui.btn_w(t.start_list, ic::PLAY).max(ui.btn_w(t.stop_list, ic::PAUSE));
-        xr -= bw;
-        ui.btn(Hit::LaterRun, R::new(xr, y3 - 1.0, bw, 34.0), if run { ic::PAUSE } else { ic::PLAY }, bl, if run { Btn::Tonal } else { Btn::Primary });
-        xr -= 10.0;
-    }
-    let l = app.end_label(app.settings.later_end_action);
-    let open = app.popup.as_ref().is_some_and(|p| p.owner == Hit::SchedAction && p.leave.is_none());
-    let label = format!("{}: {l}", t.at_end);
-    let label = if xr - dx < ui.drop_w(&label, ic::POWER) + 10.0 { l.to_string() } else { label };
-    let w = ui.drop_w(&label, ic::POWER);
-    let w = ui.a.spring(key("endw"), w, Spring::Snappy).min((xr - dx).max(60.0));
-    ui.drop(Hit::SchedAction, R::new(xr - w, y3 - 1.0, w, 34.0), ic::POWER, &label, open);
-    ui.tip(Hit::SchedAction, R::new(xr - w, y3 - 1.0, w, 34.0), t.at_end);
-    // no end time: the list runs until it is done
-    let cr = R::new(r.x + pad, y2 + d + 8.0, ui.cv.measure(t.until_empty, 13.0, 400) + 30.0, 24.0);
-    ui.check(Hit::SchedEndless, cr, endless);
-    ui.cv.text(t.until_empty, R::new(cr.x + 28.0, cr.y, cr.w, cr.h), 13.0, 400, Align::Left, th.text2);
 }
 
 /// Hour and minute as two numbers to turn: wheel, arrows, or typed digits.

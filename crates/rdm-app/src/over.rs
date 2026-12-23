@@ -162,6 +162,10 @@ pub fn drop_hint(ui: &mut Ui, app: &App, w: f32, h: f32) {
 
 pub const ROW: f32 = 34.0;
 
+/// What a queue can do when it is done, in the order it is shown.
+pub const ENDS: [rdm_core::LaterEndAction; 4] =
+    [rdm_core::LaterEndAction::Nothing, rdm_core::LaterEndAction::Sleep, rdm_core::LaterEndAction::Shutdown, rdm_core::LaterEndAction::Exit];
+
 /// Size of a popup's content.
 fn pop_size(ui: &Ui, app: &App, k: &PopKind) -> (f32, f32) {
     match k {
@@ -173,6 +177,7 @@ fn pop_size(ui: &Ui, app: &App, k: &PopKind) -> (f32, f32) {
             (w.clamp(150.0, 460.0), items.iter().map(|i| ROW + if i.line { 9.0 } else { 0.0 }).sum::<f32>() + 12.0)
         }
         PopKind::Limit(_) => (272.0, 176.0),
+        PopKind::Queue(id) => (436.0, app.queue(*id).map_or(200.0, |q| crate::view::queue_panel_h(&q.queue))),
         PopKind::Warn(_) => {
             let _ = app;
             (336.0, 122.0)
@@ -189,8 +194,12 @@ pub fn popup(ui: &mut Ui, app: &mut App, win: Win, w: f32, h: f32) {
         Some(l) => 1.0 - (ui.a.since(l, 0.14) / 0.14).clamp(0.0, 1.0),
         None => anim::ease(Ease::Out, (ui.a.since(t0, 0.18) / 0.18).clamp(0.0, 1.0)),
     };
-    let (mut pw, ph) = pop_size(ui, app, &kind);
-    let anchor = app.anchors.get(&(win, owner)).copied();
+    let (mut pw, mut ph) = pop_size(ui, app, &kind);
+    if matches!(kind, PopKind::Queue(_)) {
+        ph = ui.a.spring(key(("poph", t0.to_bits())), ph, Spring::Snappy);
+    }
+    // where its button stands in this very frame, else where it was
+    let anchor = ui.hits.iter().rev().find(|(_, h)| *h == owner).map(|(r, _)| *r).or(app.anchors.get(&(win, owner)).copied());
     if at.is_none() && let (Some(a), PopKind::Menu(_)) = (anchor, &kind) {
         pw = pw.max(a.w.min(460.0));
     }
@@ -302,6 +311,13 @@ pub fn popup(ui: &mut Ui, app: &mut App, win: Win, w: f32, h: f32) {
             let gw = ui.btn_w(ui.tr.set, 0);
             field(ui, app, FieldId::Limit, R::new(r.x + 12.0, y + 22.0, r.w - 24.0 - gw - 6.0, 34.0), FieldOpts { suffix: "MB/s", size: 13.5, ..Default::default() });
             ui.btn(Hit::LimitSet, R::new(r.r() - 12.0 - gw, y + 22.0, gw, 34.0), 0, ui.tr.set, Btn::Primary);
+        }
+        PopKind::Queue(id) => {
+            if let Some(q) = app.queue(id).map(|q| q.queue.clone()) {
+                ui.cv.clip(r);
+                crate::view::queue_panel(ui, app, &q, r);
+                ui.cv.unclip();
+            }
         }
         PopKind::Warn(_) => {
             ui.cv.text_wrap(ui.tr.pause_warn, R::new(r.x + 16.0, r.y + 14.0, r.w - 32.0, 48.0), 13.5, 400, Align::Left, th.text, 2);

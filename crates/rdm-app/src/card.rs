@@ -37,7 +37,7 @@ pub fn height(_ui: &Ui, app: &App, id: u64, _w: f32) -> f32 {
     if warn(app, c).is_some() {
         h += 42.0;
     }
-    h += LINE;
+    h += 2.0 * LINE;
     if c.more {
         h += LINE * if c.many() { 2.0 } else { 3.0 };
     }
@@ -58,7 +58,7 @@ fn warn(app: &App, c: &Card) -> Option<Warn> {
             RowState::Failed => app.t().n_failed,
             RowState::Paused => app.t().paused,
             RowState::Waiting => app.t().waiting,
-            RowState::Later => app.t().later,
+            RowState::Later => app.t().queue,
             _ => app.t().downloading,
         };
         return Some(Warn::Here(d.id, what.to_string()));
@@ -85,7 +85,7 @@ pub fn draw(ui: &mut Ui, app: &mut App, id: u64, r: R) {
         }
     }
     let Some(c) = app.card_ref(id) else { return };
-    let (many, more, asking, picked, n, chosen, conns, withdrawn, later, from_browser) = (c.many(), c.more, c.asking(), c.picked(), c.links.len(), c.dir.is_some(), c.conns, c.withdrawn.is_some(), c.later, c.from_browser);
+    let (many, more, asking, picked, n, chosen, conns, withdrawn, new_queue, from_browser) = (c.many(), c.more, c.asking(), c.picked(), c.links.len(), c.dir.is_some(), c.conns, c.withdrawn.is_some(), c.new_queue, c.from_browser);
     let free = c.free.as_ref().and_then(|f| f.1);
     let size = c.size();
     let failed = c.links.iter().filter(|l| matches!(l.probe, Probe::Failed)).count();
@@ -246,6 +246,26 @@ pub fn draw(ui: &mut Ui, app: &mut App, id: u64, r: R) {
     ui.swap(key(("free", id)), &fs, R::new(ix + dw + 12.0, y, fw, 34.0), 12.5, 400, Align::Left, if short { th.bad_text } else { th.text3 });
     y += LINE;
 
+    // the queue it goes into, or the name of a new one
+    label(ui, y, t.queue);
+    let no = ui.a.fade(key(("newq", id)), new_queue, NORMAL, NORMAL);
+    if new_queue {
+        ui.cv.push_opacity(no.max(0.05));
+        let w = (dw - 38.0).min(300.0);
+        field(ui, app, FieldId::CardQueue(id), R::new(ix, y, w, 34.0), FieldOpts { size: 13.5, ..Default::default() });
+        ui.icon_btn(Hit::Card(id, CardHit::QueueBack), R::new(ix + w + 4.0, y, 34.0, 34.0), ic::BACK, 13.0, th.text2, t.cancel);
+    } else {
+        ui.cv.push_opacity(1.0 - no);
+        let qh = Hit::Card(id, CardHit::Queue);
+        let open = app.popup.as_ref().is_some_and(|p| p.owner == qh && p.leave.is_none());
+        let name = app.card_ref(id).map(|c| app.queue_label(c.queue)).unwrap_or_default();
+        let w = ui.drop_w(&name, ic::LIST).clamp(170.0, dw);
+        let name = ui.middle(&name, w - 66.0, 13.0, 400);
+        ui.drop(qh, R::new(ix, y, w, 34.0), ic::LIST, &name, open);
+    }
+    ui.cv.pop_layer();
+    y += LINE;
+
     // The buttons stand where the full form ends, so an opening form is uncovered from above and nothing is drawn over
     // its lines; when "More" is pressed they glide down and uncover the new lines.
     let want = if ask { r.h } else { height(ui, app, id, r.w) };
@@ -286,24 +306,18 @@ pub fn draw(ui: &mut Ui, app: &mut App, id: u64, r: R) {
     }
     let mut xr = x + w;
     let sl = if many { format!("{} {}", t.start, fmt::int(picked as i64, lang)) } else { t.start.to_string() };
-    let order: [(CardHit, String, Btn); 3] = [
-        (if later { CardHit::Later } else { CardHit::Start }, if later { t.later.to_string() } else { sl.clone() }, Btn::Primary),
-        (if later { CardHit::Start } else { CardHit::Later }, if later { sl } else { t.later.to_string() }, Btn::Tonal),
-        (CardHit::Paused, t.paused_btn.to_string(), Btn::Tonal),
-    ];
     let dim = if picked == 0 || withdrawn { 0.45 } else { 1.0 };
-    for (k, (h, l, b)) in order.iter().enumerate() {
-        if k == 2 && from_browser {
-            // the small window keeps two answers and "more"
-            let bw = 36.0;
-            xr -= bw;
-            ui.icon_btn(Hit::Card(id, CardHit::More), R::new(xr, by, bw, 36.0), ic::TUNE, 15.0, th.text2, t.more);
-            break;
-        }
-        let bw = ui.btn_w(l, 0).max(if k == 0 { 96.0 } else { 0.0 });
-        xr -= bw;
-        ui.btn_a(Hit::Card(id, *h), R::new(xr, by, bw, 36.0), 0, l, *b, dim);
-        xr -= 8.0;
+    // the two answers
+    let bw = ui.btn_w(&sl, 0).max(96.0);
+    xr -= bw;
+    ui.btn_a(Hit::Card(id, CardHit::Start), R::new(xr, by, bw, 36.0), 0, &sl, Btn::Primary, dim);
+    xr -= 8.0;
+    let bw = ui.btn_w(t.later, 0).max(84.0);
+    xr -= bw;
+    ui.btn_a(Hit::Card(id, CardHit::Later), R::new(xr, by, bw, 36.0), 0, t.later, Btn::Tonal, dim);
+    if from_browser {
+        xr -= 44.0;
+        ui.icon_btn(Hit::Card(id, CardHit::More), R::new(xr, by, 36.0, 36.0), ic::TUNE, 15.0, th.text2, t.more);
     }
     ui.cv.unclip();
 }
