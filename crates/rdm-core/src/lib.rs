@@ -18,23 +18,28 @@ mod http;
 mod limiter;
 mod log;
 mod mp4;
+mod mux;
 mod schedule;
 mod secret;
+pub mod site;
 mod store;
 mod sys;
+mod ts_mp4;
 mod types;
+mod webm;
 
 pub use category::{Category, category_for, default_categories};
 pub use checksum::{Checksum, ChecksumKind, compute_file_checksum};
-pub use config::{LaterEndAction, ProxyConfig, Settings, Theme, default_data_dir};
+pub use config::{CatchSettings, LaterEndAction, ProxyConfig, Settings, Theme, default_data_dir};
+pub use download::DetailedProbe;
 pub use engine::Engine;
 pub use filename::sanitize_file_name;
 pub use limiter::RateLimiter;
 pub use schedule::{Schedule, Weekday};
 pub use sys::{power_off, sleep_now};
 pub use types::{
-    AddRequest, DownloadId, DownloadInfo, ErrorKind, Event, FileProbe, Lane, RetryInfo, Route, SegmentView,
-    Source, SourceKind, StartMode, Status,
+    AddRequest, DownloadId, DownloadInfo, ErrorKind, Event, FileProbe, Lane, MediaKind, MediaSpec, RetryInfo, Route,
+    SegmentView, Source, SourceKind, StartMode, Status,
 };
 
 /// Test helpers (not part of the API).

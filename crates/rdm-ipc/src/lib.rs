@@ -30,8 +30,11 @@ pub mod server;
 /// Protocol version spoken by this build.
 pub const PROTOCOL: u32 = 1;
 
-/// Longest line either side accepts, in bytes.
-pub const MAX_LINE: usize = 1024 * 1024;
+/// Longest incoming request line either side accepts, in bytes (enough for a
+/// 2 MB base64-encoded POST body plus headers and metadata).
+pub const MAX_LINE: usize = 4 * 1024 * 1024;
+/// Chrome's hard limit on host-to-browser native messaging frames.
+pub const MAX_OUTGOING: usize = 1024 * 1024;
 /// Most links in one `add`.
 pub const MAX_ITEMS: usize = 200;
 /// Longest link.
@@ -39,6 +42,16 @@ pub const MAX_URL: usize = 32 * 1024;
 /// Most request headers per link, and the longest value of one.
 pub const MAX_HEADERS: usize = 64;
 pub const MAX_HEADER_VALUE: usize = 64 * 1024;
+/// Largest request body allowed on a POST download (decoded bytes).
+pub const MAX_BODY_BYTES: usize = 2 * 1024 * 1024;
+/// Most form fields in a `form` POST body.
+pub const MAX_FORM_FIELDS: usize = 4096;
+/// Longest `content_type` header value for a POST body.
+pub const MAX_CONTENT_TYPE: usize = 1024;
+/// Largest inline manifest text allowed in `Item::media`.
+pub const MAX_MANIFEST: usize = 512 * 1024;
+/// Feature flags advertised in the `ping` reply.
+pub const FEATURES: &[&str] = &["post", "media", "formats", "component", "catch_settings", "proxy"];
 
 /// How long the browser waits for an offer by default: long enough for the
 /// user to answer the Add window.
@@ -74,8 +87,51 @@ pub mod reason {
     pub const CLOSING: &str = "closing";
     /// No download with that id.
     pub const NOT_FOUND: &str = "not_found";
+    /// The site extractor component (yt-dlp + QuickJS) is not installed yet.
+    pub const NEEDS_COMPONENT: &str = "needs_component";
+    /// The site extractor component is currently downloading/installing.
+    pub const COMPONENT_LOADING: &str = "component_loading";
+    /// The site requires a login or cookies to access this video/file.
+    pub const LOGIN: &str = "login";
+    /// The site or video is blocked (network filter, geo-block, or anti-bot).
+    pub const BLOCKED: &str = "blocked";
+    /// The browser or OS refused access to the native host.
+    pub const FORBIDDEN: &str = "forbidden";
+    /// The native host or RDM executable is missing.
+    pub const MISSING: &str = "missing";
+    /// The installed RDM version is too old for this extension.
+    pub const OLD_VERSION: &str = "old_version";
+    /// RDM is still starting up; retry in a moment.
+    pub const STARTING: &str = "starting";
     /// Anything else; see [`super::Reply::error`].
     pub const ERROR: &str = "error";
+
+    /// Plain user-facing explanation for any reply reason code.
+    pub fn message(code: &str) -> &'static str {
+        match code {
+            USER => "Cancelled by user.",
+            TIMEOUT => "RDM did not answer in time.",
+            PROBE_FAILED => "RDM could not read the link from the server.",
+            NOT_A_FILE => "The link returned a web page instead of a file.",
+            MISMATCH => "The server returned a different file than the browser saw.",
+            UNSUPPORTED => "RDM cannot handle this download; keeping it in the browser.",
+            DISABLED => "Browser download catching is turned off in RDM.",
+            BUSY => "RDM is busy handling other requests; try again.",
+            INVALID => "The request was invalid or too large.",
+            PROTOCOL | OLD_VERSION => "Your RDM version is too old for this extension; please update RDM.",
+            NOT_RUNNING => "RDM is not running and could not be started.",
+            STARTING => "RDM is starting up; please try again in a moment.",
+            CLOSING => "RDM is closing.",
+            NOT_FOUND => "The requested item or video was not found.",
+            NEEDS_COMPONENT => "Install the site support component in RDM to download from this site.",
+            COMPONENT_LOADING => "The site support component is being installed; please wait.",
+            LOGIN => "This site requires signing in before RDM can access it.",
+            BLOCKED => "This site is blocked or refused access on this network.",
+            FORBIDDEN => "The browser refused access to the RDM bridge (extension ID not allowed).",
+            MISSING => "RDM is not installed or its browser bridge is missing.",
+            _ => "RDM could not complete the request.",
+        }
+    }
 }
 
 /// Event names in a watch stream ([`Reply::event`]); `data` is the download
@@ -94,6 +150,272 @@ pub mod event {
     pub const HEARTBEAT: &str = "heartbeat";
 }
 
+/// Body of a POST download handed over by the browser.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum RequestBody {
+    Form {
+        #[serde(default)]
+        fields: Vec<(String, String)>,
+    },
+    Raw {
+        base64: String,
+    },
+}
+
+impl RequestBody {
+    /// Decodes the body into raw bytes and a `Content-Type` header value.
+    pub fn to_bytes(&self, content_type: Option<&str>) -> Result<(Vec<u8>, String), String> {
+        match self {
+            RequestBody::Raw { base64 } => {
+                let bytes = decode_base64(base64).ok_or_else(|| "invalid base64 body".to_string())?;
+                if bytes.len() > MAX_BODY_BYTES {
+                    return Err("request body exceeds 2 MB limit".into());
+                }
+                let ct = content_type
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("application/octet-stream")
+                    .to_string();
+                Ok((bytes, ct))
+            }
+            RequestBody::Form { fields } => {
+                if fields.len() > MAX_FORM_FIELDS {
+                    return Err("too many form fields".into());
+                }
+                let ct_raw = content_type.map(str::trim).unwrap_or("");
+                if ct_raw.to_ascii_lowercase().starts_with("multipart/form-data") {
+                    let boundary = extract_boundary(ct_raw).unwrap_or_else(|| "----RdmFormBoundary7MA4YWxkTrZu0gW".to_string());
+                    let mut out = Vec::new();
+                    for (k, v) in fields {
+                        if k.contains('\0') || k.contains('\r') || k.contains('\n') {
+                            return Err("invalid form field name".into());
+                        }
+                        out.extend_from_slice(b"--");
+                        out.extend_from_slice(boundary.as_bytes());
+                        out.extend_from_slice(b"\r\nContent-Disposition: form-data; name=\"");
+                        out.extend_from_slice(k.replace('"', "%22").as_bytes());
+                        out.extend_from_slice(b"\"\r\n\r\n");
+                        out.extend_from_slice(v.as_bytes());
+                        out.extend_from_slice(b"\r\n");
+                        if out.len() > MAX_BODY_BYTES {
+                            return Err("form body exceeds 2 MB limit".into());
+                        }
+                    }
+                    out.extend_from_slice(b"--");
+                    out.extend_from_slice(boundary.as_bytes());
+                    out.extend_from_slice(b"--\r\n");
+                    if out.len() > MAX_BODY_BYTES {
+                        return Err("form body exceeds 2 MB limit".into());
+                    }
+                    let ct = format!("multipart/form-data; boundary={boundary}");
+                    Ok((out, ct))
+                } else {
+                    let mut out = String::new();
+                    for (i, (k, v)) in fields.iter().enumerate() {
+                        if k.contains('\0') {
+                            return Err("invalid form field name".into());
+                        }
+                        if i > 0 {
+                            out.push('&');
+                        }
+                        url_form_encode(k, &mut out);
+                        out.push('=');
+                        url_form_encode(v, &mut out);
+                        if out.len() > MAX_BODY_BYTES {
+                            return Err("form body exceeds 2 MB limit".into());
+                        }
+                    }
+                    let ct = if ct_raw.is_empty() {
+                        "application/x-www-form-urlencoded".to_string()
+                    } else {
+                        ct_raw.to_string()
+                    };
+                    Ok((out.into_bytes(), ct))
+                }
+            }
+        }
+    }
+}
+
+fn extract_boundary(ct: &str) -> Option<String> {
+    for part in ct.split(';').skip(1) {
+        let part = part.trim();
+        if let Some((k, v)) = part.split_once('=')
+            && k.trim().eq_ignore_ascii_case("boundary")
+        {
+            let b = v.trim().trim_matches('"').trim();
+            if !b.is_empty() && b.len() <= 128 && b.bytes().all(|c| (0x21..=0x7e).contains(&c)) {
+                return Some(b.to_string());
+            }
+        }
+    }
+    None
+}
+
+fn url_form_encode(s: &str, out: &mut String) {
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    for &b in s.as_bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'*' => out.push(b as char),
+            b' ' => out.push('+'),
+            _ => {
+                out.push('%');
+                out.push(HEX[(b >> 4) as usize] as char);
+                out.push(HEX[(b & 0xf) as usize] as char);
+            }
+        }
+    }
+}
+
+/// Pure-Rust standard Base64 decoder (ignores ASCII whitespace, rejects bad chars).
+pub fn decode_base64(input: &str) -> Option<Vec<u8>> {
+    let mut vals = Vec::with_capacity(input.len());
+    let mut pad = 0usize;
+    for b in input.bytes() {
+        if b.is_ascii_whitespace() {
+            continue;
+        }
+        if b == b'=' {
+            pad += 1;
+            if pad > 2 {
+                return None;
+            }
+            vals.push(0u8);
+            continue;
+        }
+        if pad > 0 {
+            return None;
+        }
+        let v = match b {
+            b'A'..=b'Z' => b - b'A',
+            b'a'..=b'z' => b - b'a' + 26,
+            b'0'..=b'9' => b - b'0' + 52,
+            b'+' => 62,
+            b'/' => 63,
+            _ => return None,
+        };
+        vals.push(v);
+    }
+    if vals.len() % 4 != 0 {
+        return None;
+    }
+    let mut out = Vec::with_capacity(vals.len() / 4 * 3);
+    for chunk in vals.chunks_exact(4) {
+        let n = ((chunk[0] as u32) << 18)
+            | ((chunk[1] as u32) << 12)
+            | ((chunk[2] as u32) << 6)
+            | (chunk[3] as u32);
+        out.push((n >> 16) as u8);
+        out.push((n >> 8) as u8);
+        out.push(n as u8);
+    }
+    if pad > 0 {
+        if out.len() < pad {
+            return None;
+        }
+        out.truncate(out.len() - pad);
+    }
+    Some(out)
+}
+
+/// Proxy mode reported by the browser for this link.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum ProxyMode {
+    Direct,
+    System,
+    Http,
+    Socks5,
+    Pac,
+}
+
+/// Browser proxy setting for one request (RDM's own proxy setting wins when set).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ProxyInfo {
+    pub mode: ProxyMode,
+    #[serde(default)]
+    pub host: String,
+    #[serde(default)]
+    pub port: u16,
+}
+
+/// Kind of media stream or page.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum MediaKind {
+    Direct,
+    Hls,
+    Dash,
+    Page,
+}
+
+/// Media selection & inline manifest details sent by the extension.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct MediaSpec {
+    pub kind: MediaKind,
+    #[serde(default)]
+    pub video: Option<String>,
+    #[serde(default)]
+    pub audio: Option<String>,
+    #[serde(default)]
+    pub audio_only: bool,
+    #[serde(default)]
+    pub height: Option<u32>,
+    #[serde(default)]
+    pub format: Option<String>,
+    #[serde(default)]
+    pub title: Option<String>,
+    #[serde(default)]
+    pub manifest: Option<String>,
+    #[serde(default)]
+    pub audio_url: Option<String>,
+    #[serde(default)]
+    pub audio_headers: Vec<(String, String)>,
+}
+
+/// Action for [`Request::Component`].
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum ComponentAction {
+    Install,
+    Status,
+}
+
+/// Browser download-catching settings patch (allowed keys from the extension).
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct CatchSettingsPatch {
+    pub on: Option<bool>,
+    pub min_size_mb: Option<f64>,
+    pub types: Option<String>,
+    pub exclude_sites: Option<String>,
+    pub ask_each: Option<bool>,
+}
+
+/// One quality row returned by [`Request::Formats`].
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct FormatRow {
+    pub id: String,
+    pub height: u32,
+    pub fps: u32,
+    pub format: String,
+    pub size: Option<u64>,
+    pub approx: bool,
+    pub audio_only: bool,
+    pub note: String,
+}
+
+/// Data payload returned by [`Request::Formats`].
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct FormatsReply {
+    pub title: String,
+    pub duration: Option<f64>,
+    pub thumbnail: Option<String>,
+    pub rows: Vec<FormatRow>,
+    pub more_later: bool,
+}
+
 /// One download handed over by the browser or the command line.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
@@ -101,16 +423,36 @@ pub struct Item {
     pub url: String,
     /// Where the browser ended up after redirects, when that differs from `url`.
     pub final_url: Option<String>,
+    /// The original request URL before redirects, when different.
+    pub first_url: Option<String>,
+    /// Request headers sent on `first_url` before redirects.
+    pub first_headers: Vec<(String, String)>,
     pub file_name: Option<String>,
     pub referrer: Option<String>,
     /// The browser's real request headers (Cookie, User-Agent, Authorization,
     /// Origin, ...), already free of the ones only the HTTP client may set
     /// (see [`is_replayable_header`]). The referrer travels in `referrer`.
     pub headers: Vec<(String, String)>,
-    /// HTTP method of the browser's request. Only GET is taken over.
+    /// HTTP method of the browser's request ("GET" or "POST").
     pub method: String,
     /// The browser's request had a body (a form post).
     pub has_body: bool,
+    /// Captured request body for POST downloads (<= 2 MB, never a file upload).
+    pub body: Option<RequestBody>,
+    /// Content-Type of the POST request body (including boundary for multipart).
+    pub content_type: Option<String>,
+    /// Response MIME type observed by the browser, if known.
+    pub mime: Option<String>,
+    /// Response size observed by the browser, if known.
+    pub size: Option<u64>,
+    /// True when the browser's response had a `Content-Encoding`.
+    pub compressed: bool,
+    /// True when the browser's response was a `Content-Disposition: attachment`.
+    pub disposition: bool,
+    /// Proxy the browser uses for this link (RDM's own proxy wins when set).
+    pub proxy: Option<ProxyInfo>,
+    /// Media / stream / watch-page metadata.
+    pub media: Option<MediaSpec>,
 }
 
 impl Default for Item {
@@ -118,11 +460,21 @@ impl Default for Item {
         Item {
             url: String::new(),
             final_url: None,
+            first_url: None,
+            first_headers: Vec::new(),
             file_name: None,
             referrer: None,
             headers: Vec::new(),
             method: "GET".into(),
             has_body: false,
+            body: None,
+            content_type: None,
+            mime: None,
+            size: None,
+            compressed: false,
+            disposition: false,
+            proxy: None,
+            media: None,
         }
     }
 }
@@ -281,6 +633,15 @@ pub enum Request {
         #[serde(default)]
         wait_ms: Option<u64>,
     },
+    /// Ask the engine for downloadable qualities of a watch page (YouTube, ...).
+    Formats { item: Item },
+    /// Install or check status of the site extractor component (yt-dlp + QuickJS).
+    Component { action: ComponentAction },
+    /// Read or update browser download-catching settings (allowed keys only).
+    CatchSettings {
+        #[serde(default)]
+        set: Option<CatchSettingsPatch>,
+    },
 }
 
 /// Options for [`Request::Add`]; every field may be left out.
@@ -360,6 +721,10 @@ impl Request {
                 .unwrap_or(DEFAULT_OFFER_WAIT)
                 .clamp(MIN_OFFER_WAIT, MAX_OFFER_WAIT),
             Request::Probe { .. } => Duration::from_secs(30),
+            Request::Formats { .. } => Duration::from_secs(60),
+            Request::Component { action: ComponentAction::Install } => Duration::from_secs(30),
+            Request::Component { action: ComponentAction::Status } => Duration::from_secs(5),
+            Request::CatchSettings { .. } => Duration::from_secs(5),
             Request::Wait { timeout_ms, .. } => {
                 timeout_ms
                     .map(Duration::from_millis)
@@ -408,7 +773,7 @@ impl Request {
                     .map(|c| c.trim().to_string())
                     .filter(|c| !c.is_empty());
             }
-            Request::Probe { item } | Request::SetUrl { item, .. } => item.sanitize(),
+            Request::Probe { item } | Request::SetUrl { item, .. } | Request::Formats { item } => item.sanitize(),
             Request::Offer { item, mime, .. } => {
                 item.sanitize();
                 if let Some(m) = mime {
@@ -416,6 +781,14 @@ impl Request {
                     if m.is_empty() || m.len() > 255 || m.chars().any(char::is_control) {
                         *mime = None;
                     }
+                }
+            }
+            Request::CatchSettings { set: Some(p) } => {
+                if let Some(t) = &mut p.types {
+                    *t = t.trim().to_string();
+                }
+                if let Some(s) = &mut p.exclude_sites {
+                    *s = s.trim().to_string();
                 }
             }
             _ => {}
@@ -448,6 +821,31 @@ impl Request {
             Request::Offer { item, .. }
             | Request::Probe { item }
             | Request::SetUrl { item, .. } => item.check(),
+            Request::Formats { item } => {
+                item.check()?;
+                if !item.method.eq_ignore_ascii_case("GET") || item.body.is_some() {
+                    return Err(Reply::failed(reason::INVALID, "formats only accepts GET"));
+                }
+                Ok(())
+            }
+            Request::CatchSettings { set: Some(p) } => {
+                if let Some(mb) = p.min_size_mb
+                    && (!mb.is_finite() || !(0.0..=100_000.0).contains(&mb))
+                {
+                    return Err(Reply::failed(reason::INVALID, "bad min_size_mb"));
+                }
+                if let Some(t) = &p.types
+                    && (t.len() > 4096 || t.chars().any(|c| c.is_control() && c != '\n' && c != '\r' && c != '\t'))
+                {
+                    return Err(Reply::failed(reason::INVALID, "bad types"));
+                }
+                if let Some(s) = &p.exclude_sites
+                    && (s.len() > 16 * 1024 || s.contains('\0'))
+                {
+                    return Err(Reply::failed(reason::INVALID, "bad exclude_sites"));
+                }
+                Ok(())
+            }
             Request::Control { ids, .. } if ids.is_empty() || ids.len() > 10_000 => {
                 Err(Reply::failed(reason::INVALID, "1 to 10000 ids"))
             }
@@ -459,8 +857,12 @@ impl Request {
 impl Item {
     /// Why this download must stay in the browser, if it must.
     pub fn stays_in_browser(&self) -> Option<&'static str> {
-        if !self.method.eq_ignore_ascii_case("GET") || self.has_body {
-            return Some("form downloads (POST) stay in the browser");
+        let m = self.method.as_str();
+        if !m.eq_ignore_ascii_case("GET") && !m.eq_ignore_ascii_case("POST") {
+            return Some("only GET and POST downloads are supported");
+        }
+        if self.has_body && self.body.is_none() {
+            return Some("form download without captured body stays in the browser");
         }
         if !is_http(&self.url) {
             return Some("only http and https links");
@@ -470,16 +872,93 @@ impl Item {
 
     fn check(&self) -> Result<(), Reply> {
         let bad = |why: &str| Err(Reply::failed(reason::INVALID, why.to_string()));
-        if self.url.len() > MAX_URL || self.final_url.as_ref().is_some_and(|u| u.len() > MAX_URL) {
+        if self.url.len() > MAX_URL
+            || self.final_url.as_ref().is_some_and(|u| u.len() > MAX_URL)
+            || self.first_url.as_ref().is_some_and(|u| u.len() > MAX_URL)
+        {
             return bad("link too long");
+        }
+        if self.final_url.as_deref().is_some_and(|u| !is_http(u))
+            || self.first_url.as_deref().is_some_and(|u| !is_http(u))
+        {
+            return bad("only http and https links");
         }
         if self.headers.len() > MAX_HEADERS
             || self.headers.iter().any(|(_, v)| v.len() > MAX_HEADER_VALUE)
+            || self.first_headers.len() > MAX_HEADERS
+            || self.first_headers.iter().any(|(_, v)| v.len() > MAX_HEADER_VALUE)
         {
             return bad("too many or too large headers");
         }
         if self.method.is_empty() || self.method.len() > 16 || !self.method.bytes().all(is_token) {
             return bad("bad method");
+        }
+        if let Some(ct) = &self.content_type
+            && (ct.len() > MAX_CONTENT_TYPE || ct.bytes().any(|b| b == b'\r' || b == b'\n' || b == 0))
+        {
+            return bad("bad content_type");
+        }
+        if let Some(body) = &self.body {
+            if !self.method.eq_ignore_ascii_case("POST") {
+                return bad("body is only allowed on POST requests");
+            }
+            if let Err(e) = body.to_bytes(self.content_type.as_deref()) {
+                return bad(&e);
+            }
+        }
+        if let Some(proxy) = &self.proxy {
+            match proxy.mode {
+                ProxyMode::Http | ProxyMode::Socks5 => {
+                    if proxy.host.is_empty()
+                        || proxy.host.len() > 255
+                        || proxy.port == 0
+                        || proxy.host.bytes().any(|b| b.is_ascii_control() || b.is_ascii_whitespace() || b == b'@' || b == b'/')
+                    {
+                        return bad("bad proxy host or port");
+                    }
+                }
+                ProxyMode::Pac => {
+                    if proxy.host.len() > 2048 || proxy.host.bytes().any(|b| b.is_ascii_control()) {
+                        return bad("bad proxy pac");
+                    }
+                }
+                ProxyMode::Direct | ProxyMode::System => {}
+            }
+        }
+        if let Some(media) = &self.media {
+            if let Some(m) = &media.manifest
+                && (m.len() > MAX_MANIFEST || m.contains('\0'))
+            {
+                return bad("manifest too large or invalid");
+            }
+            for track in [&media.video, &media.audio].into_iter().flatten() {
+                if track.len() > MAX_URL || track.chars().any(char::is_control) {
+                    return bad("bad media track selector");
+                }
+                if track.contains("://") && !is_http(track) {
+                    return bad("bad media track url");
+                }
+            }
+            if let Some(au) = &media.audio_url
+                && (au.len() > MAX_URL || !is_http(au))
+            {
+                return bad("bad media audio_url");
+            }
+            if media.audio_headers.len() > MAX_HEADERS
+                || media.audio_headers.iter().any(|(_, v)| v.len() > MAX_HEADER_VALUE)
+            {
+                return bad("too many or too large audio headers");
+            }
+            if let Some(h) = media.height
+                && h > 16_384
+            {
+                return bad("bad media height");
+            }
+            if let Some(f) = &media.format
+                && (f.len() > 32 || !f.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_'))
+            {
+                return bad("bad media format");
+            }
         }
         if let Some(why) = self.stays_in_browser() {
             return Err(Reply::declined(reason::UNSUPPORTED).with_error(why));
@@ -494,6 +973,11 @@ impl Item {
         self.url = self.url.trim().to_string();
         self.final_url = self
             .final_url
+            .take()
+            .map(|u| u.trim().to_string())
+            .filter(|u| !u.is_empty() && *u != self.url);
+        self.first_url = self
+            .first_url
             .take()
             .map(|u| u.trim().to_string())
             .filter(|u| !u.is_empty() && *u != self.url);
@@ -514,35 +998,82 @@ impl Item {
         } else {
             method
         };
-        let mut seen: Vec<String> = Vec::new();
-        let mut keep = Vec::new();
-        for (name, value) in std::mem::take(&mut self.headers) {
-            let name = name.trim().to_string();
-            let lower = name.to_ascii_lowercase();
-            if name.is_empty()
-                || !name.bytes().all(is_token)
-                || value.bytes().any(|b| b == b'\r' || b == b'\n' || b == 0)
-                || seen.contains(&lower)
-            {
-                continue;
-            }
-            if lower == "referer" {
-                if self.referrer.is_none() && is_http(value.trim()) {
-                    self.referrer = Some(value.trim().to_string());
-                }
-                continue;
-            }
-            if !is_replayable_header(&lower) {
-                continue;
-            }
-            seen.push(lower);
-            keep.push((name, value));
-            if keep.len() == MAX_HEADERS {
-                break;
+        if self.body.is_some() {
+            self.has_body = true;
+        }
+        self.content_type = self
+            .content_type
+            .take()
+            .map(|c| c.trim().to_string())
+            .filter(|c| !c.is_empty());
+        self.mime = self
+            .mime
+            .take()
+            .map(|m| m.trim().to_ascii_lowercase())
+            .filter(|m| !m.is_empty() && m.len() <= 255 && !m.chars().any(char::is_control));
+        let mut extra_ref = None;
+        self.headers = sanitize_headers(std::mem::take(&mut self.headers), &mut extra_ref);
+        if self.referrer.is_none() {
+            self.referrer = extra_ref;
+        }
+        let mut ignored_ref = None;
+        self.first_headers = sanitize_headers(std::mem::take(&mut self.first_headers), &mut ignored_ref);
+        if let Some(proxy) = &mut self.proxy {
+            proxy.host = proxy.host.trim().to_string();
+            if matches!(proxy.mode, ProxyMode::Direct | ProxyMode::System) {
+                proxy.host.clear();
+                proxy.port = 0;
             }
         }
-        self.headers = keep;
+        if let Some(media) = &mut self.media {
+            media.video = media.video.take().map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
+            media.audio = media.audio.take().map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
+            media.format = media.format.take().map(|s| s.trim().to_ascii_uppercase()).filter(|s| !s.is_empty());
+            media.title = media.title.take().map(|s| {
+                s.chars()
+                    .filter(|c| !c.is_control())
+                    .take(512)
+                    .collect::<String>()
+                    .trim()
+                    .to_string()
+            }).filter(|s| !s.is_empty());
+            media.manifest = media.manifest.take().filter(|s| !s.trim().is_empty());
+            media.audio_url = media.audio_url.take().map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
+            let mut audio_ref = None;
+            media.audio_headers = sanitize_headers(std::mem::take(&mut media.audio_headers), &mut audio_ref);
+        }
     }
+}
+
+fn sanitize_headers(raw: Vec<(String, String)>, out_referrer: &mut Option<String>) -> Vec<(String, String)> {
+    let mut seen: Vec<String> = Vec::new();
+    let mut keep = Vec::new();
+    for (name, value) in raw {
+        let name = name.trim().to_string();
+        let lower = name.to_ascii_lowercase();
+        if name.is_empty()
+            || !name.bytes().all(is_token)
+            || value.bytes().any(|b| b == b'\r' || b == b'\n' || b == 0)
+            || seen.contains(&lower)
+        {
+            continue;
+        }
+        if lower == "referer" {
+            if out_referrer.is_none() && is_http(value.trim()) {
+                *out_referrer = Some(value.trim().to_string());
+            }
+            continue;
+        }
+        if !is_replayable_header(&lower) {
+            continue;
+        }
+        seen.push(lower);
+        keep.push((name, value));
+        if keep.len() == MAX_HEADERS {
+            break;
+        }
+    }
+    keep
 }
 
 /// False for headers that only the HTTP client may set (framing, ranges,
@@ -801,10 +1332,24 @@ fn parse_reply(raw: &str) -> std::io::Result<Reply> {
     serde_json::from_str(raw.trim()).map_err(std::io::Error::other)
 }
 
+/// Runs `f` while holding a per-endpoint cross-process startup lock so
+/// concurrent native ports or CLI calls start RDM at most once (F-14).
+pub fn with_start_lock<T>(endpoint: &Path, f: impl FnOnce() -> T) -> T {
+    let _guard = start_lock::acquire(endpoint);
+    f()
+}
+
+/// Fast check whether an RDM instance is already listening on `endpoint`.
+pub fn is_listening(endpoint: &Path) -> bool {
+    match exchange_at(endpoint, &encode(&Request::Ping), Duration::from_millis(800)) {
+        Ok(_) => true,
+        Err(e) => e.kind() != std::io::ErrorKind::NotFound,
+    }
+}
+
 /// Like [`call_at`], but when nothing listens it starts the app at `app`
 /// hidden in the tray (`--background`, no window) and tries again for up to
-/// `start_wait`. The request is only sent again when it was not sent at all,
-/// so nothing is added twice. For the CLI and the browser host.
+/// `start_wait`. Serialized across processes so RDM starts exactly once.
 pub fn call_or_start(
     endpoint: &Path,
     req: &Request,
@@ -815,15 +1360,30 @@ pub fn call_or_start(
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
         other => return other,
     }
-    start_hidden(app)?;
+    let started = with_start_lock(endpoint, || -> std::io::Result<bool> {
+        if is_listening(endpoint) {
+            return Ok(false);
+        }
+        start_hidden(app)?;
+        let deadline = std::time::Instant::now() + start_wait;
+        while std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(100));
+            if is_listening(endpoint) {
+                return Ok(true);
+            }
+        }
+        Ok(true)
+    })?;
     let deadline = std::time::Instant::now() + start_wait;
     loop {
-        std::thread::sleep(Duration::from_millis(150));
         match call_at(endpoint, req) {
             Err(e)
                 if e.kind() == std::io::ErrorKind::NotFound
-                    && std::time::Instant::now() < deadline => {}
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    && std::time::Instant::now() < deadline =>
+            {
+                std::thread::sleep(Duration::from_millis(120));
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound && started => {
                 return Err(std::io::Error::new(
                     std::io::ErrorKind::NotFound,
                     "RDM did not start",
@@ -835,8 +1395,8 @@ pub fn call_or_start(
 }
 
 /// Starts the app in the tray with no window (`--background`), detached from
-/// the caller, so it keeps running when the caller (a browser host, a CLI
-/// run by an agent) exits.
+/// the caller and outside any restrictive browser Job Object, so it keeps
+/// running when the browser host exits.
 pub fn start_hidden(app: &Path) -> std::io::Result<()> {
     use std::process::{Command, Stdio};
     let mut cmd = Command::new(app);
@@ -865,15 +1425,172 @@ pub fn start_hidden(app: &Path) -> std::io::Result<()> {
         const DETACHED_PROCESS: u32 = 0x0000_0008;
         const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
         const CREATE_BREAKAWAY_FROM_JOB: u32 = 0x0100_0000;
-        // Chrome runs hosts in a job that is killed with the host; leave it.
-        // Not every job allows that, so try both.
+        // 1) Fast path: break away from Chrome's Job Object directly.
         cmd.creation_flags(DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP | CREATE_BREAKAWAY_FROM_JOB);
         if cmd.spawn().is_ok() {
             return Ok(());
         }
+        // 2) Restrictive browser Job Object (BREAKAWAY_OK denied): reparent under
+        //    Explorer (GetShellWindow) via PROC_THREAD_ATTRIBUTE_PARENT_PROCESS so
+        //    RDM.exe is created completely outside the browser's Job Object (F-14).
+        if spawn_via_shell_parent(app, "--background").is_ok() {
+            return Ok(());
+        }
+        // 3) Headless / Session-0 fallback (no desktop shell window).
         cmd.creation_flags(DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP);
     }
     cmd.spawn().map(|_| ())
+}
+
+#[cfg(windows)]
+fn spawn_via_shell_parent(app: &Path, arg: &str) -> std::io::Result<()> {
+    use std::ffi::OsStr;
+    use std::os::windows::ffi::OsStrExt;
+    use std::ptr::{null, null_mut};
+    use windows_sys::Win32::Foundation::CloseHandle;
+    use windows_sys::Win32::System::Threading::{
+        CREATE_NEW_PROCESS_GROUP, CreateProcessW, DeleteProcThreadAttributeList, DETACHED_PROCESS,
+        EXTENDED_STARTUPINFO_PRESENT, InitializeProcThreadAttributeList, LPPROC_THREAD_ATTRIBUTE_LIST,
+        OpenProcess, PROCESS_CREATE_PROCESS, PROCESS_INFORMATION, STARTUPINFOEXW, UpdateProcThreadAttribute,
+    };
+    use windows_sys::Win32::UI::WindowsAndMessaging::{GetShellWindow, GetWindowThreadProcessId};
+
+    const PROC_THREAD_ATTRIBUTE_PARENT_PROCESS: usize = 0x0002_0000;
+
+    fn wide(s: &OsStr) -> Vec<u16> {
+        s.encode_wide().chain(Some(0)).collect()
+    }
+
+    // SAFETY: Win32 handles and attribute list buffers are properly sized, checked, and released.
+    unsafe {
+        let hwnd = GetShellWindow();
+        if hwnd.is_null() {
+            return Err(std::io::Error::new(std::io::ErrorKind::NotFound, "no shell window"));
+        }
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(hwnd, &mut pid);
+        if pid == 0 {
+            return Err(std::io::Error::new(std::io::ErrorKind::NotFound, "no shell pid"));
+        }
+        let parent = OpenProcess(PROCESS_CREATE_PROCESS, 0, pid);
+        if parent.is_null() {
+            return Err(std::io::Error::last_os_error());
+        }
+        let mut size: usize = 0;
+        InitializeProcThreadAttributeList(null_mut(), 1, 0, &mut size);
+        let mut attr_buf = vec![0u8; size.max(64)];
+        let attr_list = attr_buf.as_mut_ptr() as LPPROC_THREAD_ATTRIBUTE_LIST;
+        if InitializeProcThreadAttributeList(attr_list, 1, 0, &mut size) == 0 {
+            CloseHandle(parent);
+            return Err(std::io::Error::last_os_error());
+        }
+        let mut parent_val = parent;
+        if UpdateProcThreadAttribute(
+            attr_list,
+            0,
+            PROC_THREAD_ATTRIBUTE_PARENT_PROCESS,
+            &mut parent_val as *mut _ as *const _,
+            std::mem::size_of_val(&parent_val),
+            null_mut(),
+            null(),
+        ) == 0
+        {
+            let err = std::io::Error::last_os_error();
+            DeleteProcThreadAttributeList(attr_list);
+            CloseHandle(parent);
+            return Err(err);
+        }
+
+        let mut si: STARTUPINFOEXW = std::mem::zeroed();
+        si.StartupInfo.cb = std::mem::size_of::<STARTUPINFOEXW>() as u32;
+        si.lpAttributeList = attr_list;
+        let mut pi: PROCESS_INFORMATION = std::mem::zeroed();
+
+        let app_w = wide(app.as_os_str());
+        let cmdline_str = format!("\"{}\" {}", app.display(), arg);
+        let mut cmdline_w = wide(OsStr::new(&cmdline_str));
+        let ok = CreateProcessW(
+            app_w.as_ptr(),
+            cmdline_w.as_mut_ptr(),
+            null(),
+            null(),
+            0, // bInheritHandles = FALSE
+            EXTENDED_STARTUPINFO_PRESENT | DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP,
+            null(),
+            null(),
+            &si.StartupInfo,
+            &mut pi,
+        );
+        let err = if ok == 0 { Some(std::io::Error::last_os_error()) } else { None };
+        DeleteProcThreadAttributeList(attr_list);
+        CloseHandle(parent);
+        if let Some(e) = err {
+            return Err(e);
+        }
+        CloseHandle(pi.hThread);
+        CloseHandle(pi.hProcess);
+        Ok(())
+    }
+}
+
+mod start_lock {
+    use std::path::Path;
+
+    fn tag(endpoint: &Path) -> String {
+        endpoint
+            .to_string_lossy()
+            .chars()
+            .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
+            .take(96)
+            .collect()
+    }
+
+    #[cfg(windows)]
+    pub struct Guard(windows_sys::Win32::Foundation::HANDLE);
+
+    #[cfg(windows)]
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                unsafe {
+                    windows_sys::Win32::System::Threading::ReleaseMutex(self.0);
+                    windows_sys::Win32::Foundation::CloseHandle(self.0);
+                }
+            }
+        }
+    }
+
+    #[cfg(windows)]
+    pub fn acquire(endpoint: &Path) -> Guard {
+        use std::ffi::OsStr;
+        use std::os::windows::ffi::OsStrExt;
+        use windows_sys::Win32::System::Threading::{CreateMutexW, WaitForSingleObject};
+        let name: Vec<u16> = OsStr::new(&format!("Local\\RDM-Start-{}", tag(endpoint)))
+            .encode_wide()
+            .chain(Some(0))
+            .collect();
+        // SAFETY: null-terminated mutex name, handle closed in Drop.
+        let h = unsafe { CreateMutexW(std::ptr::null(), 0, name.as_ptr()) };
+        if !h.is_null() {
+            unsafe {
+                WaitForSingleObject(h, 20_000);
+            }
+        }
+        Guard(h)
+    }
+
+    #[cfg(not(windows))]
+    pub struct Guard(Option<std::fs::File>);
+
+    #[cfg(not(windows))]
+    pub fn acquire(endpoint: &Path) -> Guard {
+        let p = std::env::temp_dir().join(format!("rdm-start-{}.lock", tag(endpoint)));
+        if let Ok(f) = std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(p) {
+            let _ = f.lock();
+            return Guard(Some(f));
+        }
+        Guard(None)
+    }
 }
 
 /// Sends a raw JSON line (already a valid request) and returns the raw reply.
@@ -1365,6 +2082,156 @@ mod tests {
             true,
         );
         assert!(ok.check().is_ok());
+    }
+
+    #[test]
+    fn contract_fields_and_strict_checks() {
+        // Valid POST with raw base64 body, proxy, media, first_url/headers, flags.
+        let raw_json = serde_json::json!({
+            "v": 1,
+            "type": "offer",
+            "item": {
+                "url": "https://cdn.example/dl",
+                "final_url": "https://cdn2.example/dl",
+                "first_url": "https://origin.example/go",
+                "first_headers": [["X-Token", "abc"], ["Range", "bytes=0-"]],
+                "method": "POST",
+                "has_body": true,
+                "body": {"type": "raw", "base64": "aGVsbG8="},
+                "content_type": "application/json",
+                "mime": "text/html",
+                "size": 1234,
+                "compressed": true,
+                "disposition": true,
+                "proxy": {"mode": "http", "host": "127.0.0.1", "port": 10820},
+                "media": {
+                    "kind": "hls",
+                    "video": "https://cdn.example/v.m3u8",
+                    "audio": "https://cdn.example/a.m3u8",
+                    "audio_only": false,
+                    "height": 1080,
+                    "format": "MP4",
+                    "title": "My Video 1.5",
+                    "manifest": "#EXTM3U\n",
+                    "audio_url": "https://cdn.example/a.m4a",
+                    "audio_headers": [["Authorization", "Bearer t"], ["Range", "bytes=0-"]]
+                },
+                "unknown_future_field": 42
+            }
+        });
+        let (v, mut req) = decode(raw_json.to_string().as_bytes()).unwrap();
+        assert_eq!(v, 1);
+        req.sanitize();
+        assert!(req.check().is_ok(), "{:?}", req.check());
+        let Request::Offer { item, .. } = req else { panic!() };
+        assert_eq!(item.first_headers, vec![("X-Token".into(), "abc".into())]);
+        let (bytes, ct) = item.body.as_ref().unwrap().to_bytes(item.content_type.as_deref()).unwrap();
+        assert_eq!(bytes, b"hello");
+        assert_eq!(ct, "application/json");
+        let media = item.media.as_ref().unwrap();
+        assert_eq!(media.audio_headers, vec![("Authorization".into(), "Bearer t".into())]);
+
+        // Form POST body encoding (urlencoded + multipart).
+        let form = RequestBody::Form { fields: vec![("a b".into(), "1&2".into()), ("k".into(), "v".into())] };
+        let (fb, fct) = form.to_bytes(None).unwrap();
+        assert_eq!(String::from_utf8(fb).unwrap(), "a+b=1%262&k=v");
+        assert_eq!(fct, "application/x-www-form-urlencoded");
+        let (mb, mct) = form.to_bytes(Some("multipart/form-data; boundary=BOUND")).unwrap();
+        assert!(String::from_utf8(mb).unwrap().contains("--BOUND\r\nContent-Disposition: form-data; name=\"a b\"\r\n\r\n1&2\r\n"));
+        assert_eq!(mct, "multipart/form-data; boundary=BOUND");
+
+        // Strict rejections: PUT method, GET with body, bad base64, oversize body, oversize manifest, bad proxy, bad audio_url.
+        let put = Request::Offer {
+            item: Item { url: "https://x/f".into(), method: "PUT".into(), ..Default::default() },
+            size: None, mime: None, ask: false, source: Source::Download, wait_ms: None,
+        };
+        assert_eq!(put.check().unwrap_err().reason.as_deref(), Some(reason::UNSUPPORTED));
+
+        let get_body = Request::Offer {
+            item: Item {
+                url: "https://x/f".into(),
+                method: "GET".into(),
+                body: Some(RequestBody::Raw { base64: "aGVsbG8=".into() }),
+                ..Default::default()
+            },
+            size: None, mime: None, ask: false, source: Source::Download, wait_ms: None,
+        };
+        assert_eq!(get_body.check().unwrap_err().reason.as_deref(), Some(reason::INVALID));
+
+        let bad_b64 = Request::Offer {
+            item: Item {
+                url: "https://x/f".into(),
+                method: "POST".into(),
+                has_body: true,
+                body: Some(RequestBody::Raw { base64: "not*base64!".into() }),
+                ..Default::default()
+            },
+            size: None, mime: None, ask: false, source: Source::Download, wait_ms: None,
+        };
+        assert_eq!(bad_b64.check().unwrap_err().reason.as_deref(), Some(reason::INVALID));
+
+        let big_manifest = Request::Offer {
+            item: Item {
+                url: "https://x/f".into(),
+                media: Some(MediaSpec {
+                    kind: MediaKind::Hls,
+                    video: None, audio: None, audio_only: false, height: None,
+                    format: None, title: None,
+                    manifest: Some("a".repeat(MAX_MANIFEST + 1)),
+                    audio_url: None, audio_headers: vec![],
+                }),
+                ..Default::default()
+            },
+            size: None, mime: None, ask: false, source: Source::Media, wait_ms: None,
+        };
+        assert_eq!(big_manifest.check().unwrap_err().reason.as_deref(), Some(reason::INVALID));
+
+        let bad_proxy = Request::Offer {
+            item: Item {
+                url: "https://x/f".into(),
+                proxy: Some(ProxyInfo { mode: ProxyMode::Http, host: "127.0.0.1".into(), port: 0 }),
+                ..Default::default()
+            },
+            size: None, mime: None, ask: false, source: Source::Download, wait_ms: None,
+        };
+        assert_eq!(bad_proxy.check().unwrap_err().reason.as_deref(), Some(reason::INVALID));
+
+        let bad_audio_url = Request::Offer {
+            item: Item {
+                url: "https://x/f".into(),
+                media: Some(MediaSpec {
+                    kind: MediaKind::Direct,
+                    video: None, audio: None, audio_only: false, height: None,
+                    format: None, title: None, manifest: None,
+                    audio_url: Some("file:///C:/Windows/win.ini".into()),
+                    audio_headers: vec![],
+                }),
+                ..Default::default()
+            },
+            size: None, mime: None, ask: false, source: Source::Media, wait_ms: None,
+        };
+        assert_eq!(bad_audio_url.check().unwrap_err().reason.as_deref(), Some(reason::INVALID));
+
+        // New requests: formats, component, catch_settings.
+        let (_, fmt) = decode(br#"{"v":1,"type":"formats","item":{"url":"https://www.youtube.com/watch?v=abc"}}"#).unwrap();
+        assert!(fmt.check().is_ok());
+        let (_, cmp) = decode(br#"{"v":1,"type":"component","action":"install"}"#).unwrap();
+        assert!(matches!(cmp, Request::Component { action: ComponentAction::Install }));
+        let (_, cs) = decode(br#"{"v":1,"type":"catch_settings","set":{"on":true,"min_size_mb":2.5,"ask_each":true,"extra":1}}"#).unwrap();
+        assert!(cs.check().is_ok());
+        let (_, cs_bad) = decode(br#"{"v":1,"type":"catch_settings","set":{"min_size_mb":-1}}"#).unwrap();
+        assert_eq!(cs_bad.check().unwrap_err().reason.as_deref(), Some(reason::INVALID));
+
+        // Every reason has a non-empty user message.
+        for r in [
+            reason::FORBIDDEN, reason::MISSING, reason::OLD_VERSION, reason::NOT_RUNNING,
+            reason::STARTING, reason::LOGIN, reason::BLOCKED, reason::NEEDS_COMPONENT,
+            reason::COMPONENT_LOADING, reason::USER, reason::TIMEOUT, reason::PROBE_FAILED,
+            reason::NOT_A_FILE, reason::MISMATCH, reason::UNSUPPORTED, reason::DISABLED,
+            reason::BUSY, reason::INVALID, reason::PROTOCOL, reason::CLOSING, reason::NOT_FOUND,
+        ] {
+            assert!(!reason::message(r).is_empty(), "empty message for {r}");
+        }
     }
 
     #[test]

@@ -376,7 +376,7 @@ struct Track {
 }
 
 fn piece(url: String, range: Option<(u64, u64)>, seq: u64) -> Piece {
-    Piece { url, range, key: Key::none(), seq, track: 0 }
+    Piece { url, range, key: Key::none(), seq, track: 0, offset_secs: 0.0 }
 }
 
 fn base_url(mpd_url: &str, mpd: &Node, rep: &Rep) -> Result<Url, Failure> {
@@ -521,82 +521,281 @@ async fn track(job: &Job, mpd_url: &str, mpd: &Node, rep: &Rep<'_>, period_secs:
     Ok(Track { init: Some(init), pieces })
 }
 
-/// Reads a DASH list and lists what to fetch.
+/// Reads a DASH list and lists what to fetch (supports single & multi-Period,
+/// MP4 video+audio, and WebM video+audio).
 pub(crate) async fn plan(job: &Job, text: &str, url: &str) -> Result<Media, Failure> {
     let mpd = parse_xml(text).map_err(|e| Failure::new(ErrorKind::WebPage, e))?;
     if mpd.name != "MPD" {
         return Err(Failure::new(ErrorKind::WebPage, "the link gave something else than a video list"));
     }
     if mpd.attr("type") == Some("dynamic") {
-        return Err(fail("this is a live stream; RDM saves only finished videos for now"));
+        return Err(fail("This is a live stream; RDM can only download finished videos."));
     }
     let periods: Vec<&Node> = mpd.kids("Period").collect();
-    let period = match periods.as_slice() {
-        [] => return Err(fail("the video list is empty")),
-        [p] => *p,
-        _ => return Err(fail("videos made of several parts (DASH periods) are not supported yet")),
-    };
-    let period_secs = period
-        .attr("duration")
-        .or(mpd.attr("mediaPresentationDuration"))
-        .and_then(parse_duration);
-    let reps: Vec<Rep> = period
-        .kids("AdaptationSet")
-        .flat_map(|set| set.kids("Representation").filter_map(move |r| classify(period, set, r)))
-        .collect();
-    if reps.is_empty() {
-        return Err(fail("the video list has no video or sound"));
-    }
-    // The browser's quality list may ask for one video track: `#rdm-video=<Representation id>` on the link (a
-    // fragment never goes to the server). Else the best one.
-    let (video, audio) = if let Some(a) = wanted_audio(&reps, url).filter(|_| wanted(&reps, url).is_none()) {
-        (None, Some(a))
-    } else {
-        let v = wanted(&reps, url).or_else(|| best(&reps, Kind::Video, Some(Box_::Mp4)));
-        let a = wanted_audio(&reps, url).or_else(|| best(&reps, Kind::Audio, Some(v.map_or(Box_::Mp4, |v| v.container))));
-        (v, a)
-    };
-    if video.is_none() && audio.is_none() {
-        return Err(fail("this video is protected (DRM); RDM can't save protected streams"));
+    if periods.is_empty() {
+        return Err(fail("the video list is empty"));
     }
 
-    let ext_of = |r: &Rep| match (r.container, r.kind) {
+    let spec = job.rec.media.as_ref();
+    let want_v_id = spec.and_then(|s| s.video.as_deref());
+    let want_a_id = spec.and_then(|s| s.audio.as_deref());
+    let audio_only = spec.is_some_and(|s| s.audio_only);
+    let want_h = spec.and_then(|s| s.height).filter(|&h| h > 0).map(|h| h as u64);
+
+    let mpd_dur = mpd.attr("mediaPresentationDuration").and_then(parse_duration);
+
+    // Precompute start and duration for each period.
+    let mut period_times: Vec<(f64, Option<f64>)> = Vec::with_capacity(periods.len());
+    let mut cursor = 0.0f64;
+    for (i, p) in periods.iter().enumerate() {
+        let start = p.attr("start").and_then(parse_duration).unwrap_or(cursor);
+        let dur = p
+            .attr("duration")
+            .and_then(parse_duration)
+            .or_else(|| {
+                periods
+                    .get(i + 1)
+                    .and_then(|nx| nx.attr("start"))
+                    .and_then(parse_duration)
+                    .map(|ns| (ns - start).max(0.0))
+            })
+            .or_else(|| if periods.len() == 1 { mpd_dur } else { mpd_dur.map(|m| (m - start).max(0.0)) });
+        period_times.push((start, dur));
+        if let Some(d) = dur {
+            cursor = start + d;
+        }
+    }
+
+    // Collect candidate (period_idx, video, audio) per period.
+    let mut saw_any_rep = false;
+    let mut saw_any_unprotected = false;
+    struct PeriodPick<'a> {
+        idx: usize,
+        start_secs: f64,
+        dur_secs: Option<f64>,
+        video: Option<Rep<'a>>,
+        audio: Option<Rep<'a>>,
+    }
+    let mut picks: Vec<PeriodPick<'_>> = Vec::new();
+    let explicit_v = want_v_id.is_some() || url.contains("#rdm-video=");
+    let explicit_a = want_a_id.is_some() || url.contains("#rdm-audio=");
+
+    for (idx, period) in periods.iter().enumerate() {
+        let reps: Vec<Rep> = period
+            .kids("AdaptationSet")
+            .flat_map(|set| set.kids("Representation").filter_map(move |r| classify(period, set, r)))
+            .collect();
+        if !reps.is_empty() {
+            saw_any_rep = true;
+        }
+        if reps.iter().any(|r| !r.protected) {
+            saw_any_unprotected = true;
+        }
+
+        let pick_v = |reps: &[Rep<'_>]| -> Option<usize> {
+            if let Some(id) = want_v_id {
+                if let Some(pos) = reps.iter().position(|r| r.kind == Kind::Video && !r.protected && r.id() == id) {
+                    return Some(pos);
+                }
+            }
+            if let Some(w) = wanted(reps, url) {
+                return reps.iter().position(|r| std::ptr::eq(r, w));
+            }
+            if let Some(h) = want_h {
+                return reps
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, r)| r.kind == Kind::Video && !r.protected)
+                    .min_by_key(|(_, r)| (r.height.abs_diff(h), r.container != Box_::Mp4, std::cmp::Reverse(r.bandwidth)))
+                    .map(|(i, _)| i);
+            }
+            best(reps, Kind::Video, Some(Box_::Mp4)).and_then(|b| reps.iter().position(|r| std::ptr::eq(r, b)))
+        };
+
+        let pick_a = |reps: &[Rep<'_>], prefer: Option<Box_>| -> Option<usize> {
+            if let Some(id) = want_a_id {
+                if let Some(pos) = reps.iter().position(|r| r.kind == Kind::Audio && !r.protected && r.id() == id) {
+                    return Some(pos);
+                }
+            }
+            if let Some(w) = wanted_audio(reps, url) {
+                return reps.iter().position(|r| std::ptr::eq(r, w));
+            }
+            best(reps, Kind::Audio, prefer).and_then(|b| reps.iter().position(|r| std::ptr::eq(r, b)))
+        };
+
+        let (vi, ai) = if audio_only || (explicit_a && !explicit_v && wanted(&reps, url).is_none()) {
+            (None, pick_a(&reps, Some(Box_::Mp4)))
+        } else {
+            let vi = pick_v(&reps);
+            let prefer_box = vi.map(|i| reps[i].container).unwrap_or(Box_::Mp4);
+            let ai = pick_a(&reps, Some(prefer_box));
+            (vi, ai)
+        };
+        if vi.is_none() && ai.is_none() {
+            continue;
+        }
+        let v_rep = vi.map(|i| Rep {
+            period: reps[i].period,
+            set: reps[i].set,
+            rep: reps[i].rep,
+            kind: reps[i].kind,
+            container: reps[i].container,
+            bandwidth: reps[i].bandwidth,
+            height: reps[i].height,
+            protected: reps[i].protected,
+        });
+        let a_rep = ai.map(|i| Rep {
+            period: reps[i].period,
+            set: reps[i].set,
+            rep: reps[i].rep,
+            kind: reps[i].kind,
+            container: reps[i].container,
+            bandwidth: reps[i].bandwidth,
+            height: reps[i].height,
+            protected: reps[i].protected,
+        });
+        picks.push(PeriodPick {
+            idx,
+            start_secs: period_times[idx].0,
+            dur_secs: period_times[idx].1,
+            video: v_rep,
+            audio: a_rep,
+        });
+    }
+
+    if !saw_any_rep {
+        return Err(fail("the video list has no video or sound"));
+    }
+    if !saw_any_unprotected || picks.is_empty() {
+        return Err(fail("This video is protected with DRM and cannot be downloaded."));
+    }
+
+    // If an explicit track id matched in a subset of periods, keep only matching periods.
+    if let Some(vid) = want_v_id.or_else(|| {
+        url.split_once('#')
+            .and_then(|(_, f)| f.split('&').find_map(|kv| kv.strip_prefix("rdm-video=")))
+    }) {
+        let matched: Vec<_> = picks
+            .iter()
+            .filter(|p| p.video.as_ref().is_some_and(|v| v.id() == vid))
+            .map(|p| p.idx)
+            .collect();
+        if !matched.is_empty() && matched.len() < picks.len() {
+            picks.retain(|p| matched.contains(&p.idx));
+        }
+    }
+
+    // Validate container compatibility BEFORE downloading any pieces.
+    let first = &picks[0];
+    let ext_of = |c: Box_, k: Kind| match (c, k) {
         (Box_::Mp4, Kind::Video) => "mp4",
         (Box_::Mp4, Kind::Audio) => "m4a",
         (Box_::WebM, _) => "webm",
         (Box_::Ts, _) => "ts",
     };
-    let single = |r: &Rep, t: Track| Media {
-        inits: t.init.into_iter().collect(),
-        pieces: t.pieces,
-        ended: true,
-        ext: Some(ext_of(r)),
-        fmp4: r.container == Box_::Mp4,
-        mux: false,
-    };
-    match (video, audio) {
+
+    let (first_box, has_v, has_a) = match (&first.video, &first.audio) {
         (Some(v), Some(a)) => {
-            if v.container != Box_::Mp4 || a.container != Box_::Mp4 {
-                return Err(fail("RDM can join a separate sound track only for MP4 videos"));
+            if v.container != a.container {
+                return Err(fail(
+                    "RDM cannot join video and audio of different container formats (e.g. WebM video with MP4 audio); choose matching formats or audio-only.",
+                ));
             }
-            let vt = track(job, url, &mpd, v, period_secs).await?;
-            let at = track(job, url, &mpd, a, period_secs).await?;
-            let (Some(vi), Some(ai)) = (vt.init, at.init) else {
-                return Err(fail("RDM can't join this video and its sound (no init piece)"));
-            };
-            Ok(Media { inits: vec![vi, ai], pieces: interleave(vt.pieces, at.pieces), ended: true, ext: Some("mp4"), fmp4: true, mux: true })
+            if !matches!(v.container, Box_::Mp4 | Box_::WebM) {
+                return Err(fail("RDM can join a separate sound track only for MP4 or WebM videos"));
+            }
+            (v.container, true, true)
         }
-        (Some(r), None) | (None, Some(r)) => {
-            let t = track(job, url, &mpd, r, period_secs).await?;
-            Ok(single(r, t))
-        }
+        (Some(v), None) => (v.container, true, false),
+        (None, Some(a)) => (a.container, false, true),
         (None, None) => unreachable!(),
+    };
+
+    let base_offset = first.start_secs;
+    let mut inits: Vec<Piece> = Vec::new();
+    let mut all_pieces: Vec<Piece> = Vec::new();
+
+    for (p_ord, pick) in picks.iter().enumerate() {
+        let rel_offset = (pick.start_secs - base_offset).max(0.0);
+        match (&pick.video, &pick.audio) {
+            (Some(v), Some(a)) if has_v && has_a => {
+                if v.container != first_box || a.container != first_box {
+                    continue;
+                }
+                let mut vt = track(job, url, &mpd, v, pick.dur_secs).await?;
+                let mut at = track(job, url, &mpd, a, pick.dur_secs).await?;
+                if p_ord == 0 {
+                    let (Some(vi), Some(ai)) = (vt.init, at.init) else {
+                        return Err(fail("RDM can't join this video and its sound (missing init header)"));
+                    };
+                    inits = vec![vi, ai];
+                }
+                for p in &mut vt.pieces {
+                    p.offset_secs = rel_offset;
+                }
+                for p in &mut at.pieces {
+                    p.offset_secs = rel_offset;
+                }
+                all_pieces.extend(interleave(vt.pieces, at.pieces));
+            }
+            (Some(r), _) if has_v => {
+                if r.container != first_box {
+                    continue;
+                }
+                let mut t = track(job, url, &mpd, r, pick.dur_secs).await?;
+                if p_ord == 0
+                    && let Some(i) = t.init
+                {
+                    inits = vec![i];
+                }
+                for p in &mut t.pieces {
+                    p.offset_secs = rel_offset;
+                }
+                all_pieces.extend(t.pieces);
+            }
+            (_, Some(r)) if has_a => {
+                if r.container != first_box {
+                    continue;
+                }
+                let mut t = track(job, url, &mpd, r, pick.dur_secs).await?;
+                if p_ord == 0
+                    && let Some(i) = t.init
+                {
+                    inits = vec![i];
+                }
+                for p in &mut t.pieces {
+                    p.offset_secs = rel_offset;
+                }
+                all_pieces.extend(t.pieces);
+            }
+            _ => {}
+        }
     }
+
+    let kind = if has_v { Kind::Video } else { Kind::Audio };
+    let mux = has_v && has_a;
+    Ok(Media {
+        inits,
+        pieces: all_pieces,
+        ended: true,
+        ext: Some(ext_of(first_box, kind)),
+        fmp4: first_box == Box_::Mp4,
+        mux,
+        webm_mux: mux && first_box == Box_::WebM,
+        ts_mux: false,
+        video_is_ts: false,
+        audio_is_ts: false,
+        duration_secs: mpd_dur.or_else(|| {
+            let sum: f64 = picks.iter().filter_map(|p| p.dur_secs).sum();
+            (sum > 0.0).then_some(sum)
+        }),
+    })
 }
 
 /// Video pieces (track 1) and sound pieces (track 2) in time order, so
 /// the file plays while it is copied and seeks well.
-fn interleave(v: Vec<Piece>, a: Vec<Piece>) -> Vec<Piece> {
+pub(crate) fn interleave(v: Vec<Piece>, a: Vec<Piece>) -> Vec<Piece> {
     let (nv, na) = (v.len().max(1) as u128, a.len().max(1) as u128);
     let mut out = Vec::with_capacity(v.len() + a.len());
     let mut v = v.into_iter().enumerate().peekable();

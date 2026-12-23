@@ -143,11 +143,47 @@ pub struct Source {
     pub by: Option<String>,
 }
 
+/// Kind of media item requested from the browser or CLI.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MediaKind {
+    #[default]
+    Direct,
+    Hls,
+    Dash,
+    Page,
+}
+
+/// Optional media / stream / dual-file / page details attached to a download.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct MediaSpec {
+    pub kind: MediaKind,
+    pub video: Option<String>,
+    pub audio: Option<String>,
+    pub audio_only: bool,
+    pub height: Option<u32>,
+    pub format: Option<String>,
+    pub title: Option<String>,
+    /// Inline manifest text (<= 512 KB) when the page had no fetchable URL.
+    pub manifest: Option<String>,
+    /// Second direct file URL (audio) to download and join with the video URL.
+    pub audio_url: Option<String>,
+    /// Headers for `audio_url`.
+    pub audio_headers: Vec<(String, String)>,
+}
+
 /// A request to download something. Also the payload the browser extension sends.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AddRequest {
     pub url: String,
+    /// Final URL after redirects (when the browser already followed them).
+    pub final_url: Option<String>,
+    /// Original URL before redirects (fallback if `final_url` expires).
+    pub first_url: Option<String>,
+    /// Original request headers before redirects.
+    pub first_headers: Vec<(String, String)>,
     /// File name to save as. Detected from the server when empty.
     pub file_name: Option<String>,
     /// Folder to save into. When empty, the folder comes from the file type.
@@ -155,6 +191,16 @@ pub struct AddRequest {
     pub referrer: Option<String>,
     /// Extra request headers (cookies, user agent, ...) from the browser.
     pub headers: Vec<(String, String)>,
+    /// HTTP method ("GET" or "POST"). Empty means "GET".
+    pub method: String,
+    /// Raw request body bytes for POST downloads.
+    pub body: Option<Vec<u8>>,
+    /// Content-Type for POST request body.
+    pub content_type: Option<String>,
+    /// True when the browser confirmed `Content-Disposition: attachment`.
+    pub is_attachment: bool,
+    /// Media/stream/dual-file/watch-page instructions.
+    pub media: Option<MediaSpec>,
     /// Expected checksum, e.g. `sha256:9f86d0...` or a bare hex digest.
     pub checksum: Option<String>,
     pub start: StartMode,

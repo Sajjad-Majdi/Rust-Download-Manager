@@ -271,19 +271,34 @@ fn parse(cmd: &str, args: &[String]) -> Result<Cmd, Option<String>> {
     }
 }
 
-/// Sends a request; when nothing listens and `start`, starts RDM hidden first.
+/// Sends a request; when nothing listens and `start`, starts RDM hidden first
+/// (serialized across concurrent callers via `with_start_lock`).
 fn call(req: &Request, start: bool) -> std::io::Result<Reply> {
     let ep = rdm_ipc::endpoint();
     match rdm_ipc::call_at(&ep, req) {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound && start => {}
         other => return other,
     }
-    start_rdm()?;
+    rdm_ipc::with_start_lock(&ep, || -> std::io::Result<()> {
+        if rdm_ipc::is_listening(&ep) {
+            return Ok(());
+        }
+        start_rdm()?;
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(120));
+            if rdm_ipc::is_listening(&ep) {
+                return Ok(());
+            }
+        }
+        Ok(())
+    })?;
     let deadline = Instant::now() + Duration::from_secs(20);
     loop {
-        std::thread::sleep(Duration::from_millis(150));
         match rdm_ipc::call_at(&ep, req) {
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound && Instant::now() < deadline => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound && Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(120));
+            }
             other => return other,
         }
     }

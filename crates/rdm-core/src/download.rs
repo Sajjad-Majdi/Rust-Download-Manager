@@ -75,6 +75,24 @@ pub(crate) struct Record {
     /// pick another server each time). Falls back to `url` if it stops working.
     #[serde(default)]
     pub final_url: Option<String>,
+    /// Original URL before redirects (from the browser), used as fallback.
+    #[serde(default)]
+    pub first_url: Option<String>,
+    /// Headers sent on `first_url` before redirects (sealed on disk).
+    #[serde(default, with = "crate::secret::headers")]
+    pub first_headers: Vec<(String, String)>,
+    /// HTTP method ("GET" or "POST"). Empty means "GET".
+    #[serde(default)]
+    pub method: String,
+    /// POST request body bytes (sealed on disk; dropped once finished).
+    #[serde(default, with = "crate::secret::bytes_opt")]
+    pub body: Option<Vec<u8>>,
+    /// Content-Type for the POST body.
+    #[serde(default)]
+    pub content_type: Option<String>,
+    /// True when the browser confirmed `Content-Disposition: attachment`.
+    #[serde(default)]
+    pub is_attachment: bool,
     pub file_name: Option<String>,
     #[serde(default)]
     pub name_from_user: bool,
@@ -116,6 +134,12 @@ pub(crate) struct Record {
     /// A video stream (HLS): which pieces are in the file.
     #[serde(default)]
     pub stream: Option<crate::hls::StreamState>,
+    /// Dual-file direct download + join state (video + separate audio URL).
+    #[serde(default)]
+    pub mux: Option<crate::mux::MuxState>,
+    /// Media / stream / dual-file / page metadata.
+    #[serde(default)]
+    pub media: Option<crate::types::MediaSpec>,
     #[serde(default)]
     pub speed_limit: u64,
     pub added_at: i64,
@@ -123,6 +147,10 @@ pub(crate) struct Record {
 }
 
 impl Record {
+    pub fn is_post(&self) -> bool {
+        self.method.eq_ignore_ascii_case("POST")
+    }
+
     /// Copies the fields a running download owns.
     pub fn copy_job_fields(&mut self, o: &Record) {
         self.file_name = o.file_name.clone();
@@ -138,6 +166,7 @@ impl Record {
         self.final_url = o.final_url.clone();
         self.part_dir = o.part_dir.clone();
         self.stream = o.stream.clone();
+        self.mux = o.mux.clone();
     }
 
     /// Where the unfinished data is.
@@ -349,6 +378,8 @@ pub(crate) struct Job {
     pub sink: Arc<dyn Sink>,
     /// Where a part file may go when the target disk has no sparse files.
     pub staging_dir: Option<PathBuf>,
+    /// Data directory (`<data_dir>/tools`, `<data_dir>/tmp`).
+    pub data_dir: PathBuf,
     /// Smart route: the proxy client to switch to when the direct way is
     /// filtered (`client` is the direct one then).
     pub alt_client: Option<Client>,
@@ -437,6 +468,7 @@ fn reset_for_restart(job: &mut Job) {
     rec.part_dir = None;
     rec.final_url = None;
     rec.stream = None;
+    rec.mux = None;
     rec.total = None;
     rec.remaining.clear();
     rec.downloaded = 0;
@@ -454,27 +486,71 @@ async fn run_once(job: &mut Job) -> Result<(), Stop> {
     if job.rec.stream.is_some() {
         return run_stream(job, None).await;
     }
+    if job.rec.media.as_ref().is_some_and(|m| m.kind == crate::types::MediaKind::Page) {
+        let dd = job.data_dir.clone();
+        match crate::site::run_page(job, &dd).await {
+            Ok(true) => return finish(job).await,
+            Ok(false) => return Err(Stop::Cancelled),
+            Err(_) if job.cancel.is_cancelled() => return Err(Stop::Cancelled),
+            Err(f) if f.msg == "__RDM_DIRECT_READY__" => {
+                // `run_page` resolved a single direct HTTP URL + headers onto `job.rec`;
+                // fall through into our standard multi-connection segmented downloader!
+            }
+            Err(f) => return Err(Stop::Fatal(f)),
+        }
+    }
+    if job.rec.mux.is_some()
+        || job.rec.media.as_ref().is_some_and(|m| m.audio_url.is_some())
+    {
+        return match crate::mux::run(job).await {
+            Ok(true) => finish(job).await,
+            Ok(false) => Err(Stop::Cancelled),
+            Err(_) if job.cancel.is_cancelled() => Err(Stop::Cancelled),
+            Err(f) => Err(Stop::Fatal(f)),
+        };
+    }
     let mut first = None;
+    let mut prefetched: Option<Vec<u8>> = None;
     if !job.rec.started {
+        if let Some(inline) = job.rec.media.as_ref().and_then(|m| m.manifest.clone()) {
+            return run_stream(job, Some(inline)).await;
+        }
         let mut probe = probe(job).await?;
-        if crate::hls::is_playlist(&probe.final_url, probe.mime.as_deref()) {
-            // A video playlist: the pieces are fetched and joined.
+        let explicit_stream = job
+            .rec
+            .media
+            .as_ref()
+            .is_some_and(|m| matches!(m.kind, crate::types::MediaKind::Hls | crate::types::MediaKind::Dash));
+        if explicit_stream || crate::hls::is_playlist(&probe.final_url, probe.mime.as_deref()) {
             let text = match probe.response.take() {
-                Some(r) => read_text(r).await,
+                Some(r) => read_text(r, Vec::new()).await,
                 None => None,
             };
-            if probe.final_url != job.rec.url {
-                let mut f = probe.final_url.clone();
-                // Preserve local fragment (e.g. #rdm-video=<id>) across HTTP redirects.
-                if !f.contains('#')
-                    && let Some((_, frag)) = job.rec.url.split_once('#')
-                {
-                    f.push('#');
-                    f.push_str(frag);
-                }
-                job.rec.final_url = Some(f);
-            }
+            preserve_final_fragment(job, &probe.final_url);
             return run_stream(job, text).await;
+        }
+        // F-12: sniff extensionless manifests served with generic MIME types.
+        if should_sniff_manifest(&probe)
+            && let Some(mut resp) = probe.response.take()
+        {
+            match tokio::time::timeout(Duration::from_secs(job.settings.read_timeout_secs), resp.chunk()).await {
+                Ok(Ok(Some(first_chunk))) => {
+                    let head = String::from_utf8_lossy(&first_chunk[..first_chunk.len().min(4096)]);
+                    if crate::hls::is_manifest_text(&head) {
+                        let text = read_text(resp, first_chunk.to_vec()).await;
+                        preserve_final_fragment(job, &probe.final_url);
+                        return run_stream(job, text).await;
+                    }
+                    prefetched = Some(first_chunk.to_vec());
+                    probe.response = Some(resp);
+                }
+                Ok(Ok(None)) => {
+                    // Empty response body: keep probe as-is.
+                }
+                _ => {
+                    // Network error during sniff: let transfer() retry cleanly.
+                }
+            }
         }
         prepare_file(job, &probe)?;
         if job.rec.total == Some(0) {
@@ -489,9 +565,40 @@ async fn run_once(job: &mut Job) -> Result<(), Stop> {
         job.live.downloaded.store(total, Ordering::Relaxed);
         job.sink.save(&job.rec, true);
         return Ok(());
+    } else if job.rec.is_post() && !job.rec.resumable {
+        // Honest refusal: a non-resumable POST cannot be resumed or blindly repeated.
+        return Err(Stop::Fatal(Failure::new(
+            ErrorKind::LinkExpired,
+            "This POST download does not support resume and cannot be repeated automatically; start it again from the browser.",
+        )));
     }
-    transfer(job, first).await?;
+    transfer(job, first, prefetched).await?;
     finish(job).await
+}
+
+fn preserve_final_fragment(job: &mut Job, final_url: &str) {
+    if final_url != job.rec.url {
+        let mut f = final_url.to_string();
+        if !f.contains('#')
+            && let Some((_, frag)) = job.rec.url.split_once('#')
+        {
+            f.push('#');
+            f.push_str(frag);
+        }
+        job.rec.final_url = Some(f);
+    }
+}
+
+fn should_sniff_manifest(probe: &Probe) -> bool {
+    if probe.total.is_some_and(|t| t > 2 * 1024 * 1024) {
+        return false;
+    }
+    let m = probe.mime.as_deref().unwrap_or("").trim().to_ascii_lowercase();
+    m.is_empty()
+        || m.starts_with("text/")
+        || m.contains("xml")
+        || m.starts_with("application/octet-stream")
+        || m.starts_with("binary/octet-stream")
 }
 
 async fn run_stream(job: &mut Job, first_text: Option<String>) -> Result<(), Stop> {
@@ -504,8 +611,7 @@ async fn run_stream(job: &mut Job, first_text: Option<String>) -> Result<(), Sto
 }
 
 /// A small text body (a playlist), at most 8 MB.
-async fn read_text(mut r: Response) -> Option<String> {
-    let mut body = Vec::new();
+async fn read_text(mut r: Response, mut body: Vec<u8>) -> Option<String> {
     while let Ok(Ok(Some(c))) = tokio::time::timeout(Duration::from_secs(30), r.chunk()).await {
         body.extend_from_slice(&c);
         if body.len() > 8 * 1024 * 1024 {
@@ -553,6 +659,8 @@ struct Probe {
 /// A web page that comes back instead of the file is never saved as it.
 async fn probe(job: &mut Job) -> Result<Probe, Stop> {
     let mut attempt = 0;
+    let mut try_range = true;
+    let mut tried_first_fallback = false;
     loop {
         // A filtered site hangs: decide quickly while a proxy is waiting.
         let limit = if job.alt_client.is_some() {
@@ -560,13 +668,18 @@ async fn probe(job: &mut Job) -> Result<Probe, Stop> {
         } else {
             Duration::from_secs(job.settings.read_timeout_secs)
         };
-        let req = http::request(
+        let method = if job.rec.is_post() { "POST" } else { "GET" };
+        let req = http::request_full(
             &job.client,
+            method,
             &job.rec.url,
             &job.rec.headers,
             job.rec.referrer.as_deref(),
-            Some((0, None)),
+            try_range.then_some((0, None)),
             None,
+            Some(&job.rec.url),
+            job.rec.body.as_deref(),
+            job.rec.content_type.as_deref(),
         );
         let err = match send(req, limit, &job.cancel).await {
             Ok(None) => return Err(Stop::Cancelled),
@@ -604,6 +717,30 @@ async fn probe(job: &mut Job) -> Result<Probe, Stop> {
                         p.resumable = false;
                         return Ok(p);
                     }
+                }
+                if try_range && matches!(code, 400 | 405 | 416 | 501) {
+                    try_range = false;
+                    continue;
+                }
+                // If the browser's final_url expired, fall back once to first_url + first_headers.
+                if !tried_first_fallback
+                    && matches!(code, 401 | 403 | 404 | 410)
+                    && let Some(first_u) = job.rec.first_url.clone()
+                {
+                    tried_first_fallback = true;
+                    job.rec.url = first_u;
+                    if !job.rec.first_headers.is_empty() {
+                        job.rec.headers = job.rec.first_headers.clone();
+                    }
+                    continue;
+                }
+                if job.rec.is_post() && matches!(code, 400 | 403 | 404 | 405 | 409 | 410) {
+                    return Err(Stop::Fatal(Failure::new(
+                        ErrorKind::LinkExpired,
+                        format!(
+                            "HTTP {code}: this POST download could not be repeated by the server; start it again from the browser."
+                        ),
+                    )));
                 }
                 let f = Failure::status(code);
                 if !http::retryable_status(code) {
@@ -673,7 +810,7 @@ fn is_html(resp: &Response) -> bool {
 /// A login, error or expired-link page in place of the file. A real file
 /// that only has a wrong type (an attachment, or a big body) still passes.
 fn web_page_instead_of_file(resp: &Response, rec: &Record) -> Option<Failure> {
-    if !is_html(resp) || wants_html(rec) {
+    if !is_html(resp) || wants_html(rec) || rec.is_attachment {
         return None;
     }
     let attachment = resp
@@ -698,19 +835,16 @@ fn web_page_instead_of_file(resp: &Response, rec: &Record) -> Option<Failure> {
     ))
 }
 
-/// Looks at a link without downloading it: name, size, resume support.
-pub(crate) async fn inspect(
-    client: &Client,
-    settings: &Settings,
-    url: &str,
-    headers: &[(String, String)],
-    referrer: Option<&str>,
-    file_name: Option<&str>,
-) -> Result<crate::types::FileProbe, String> {
-    inspect_with_timeout(client, settings, url, headers, referrer, file_name, Duration::from_secs(20)).await
+/// Extended probe details for `rdm-control` (keeps [`crate::types::FileProbe`] stable).
+#[derive(Debug, Clone)]
+pub struct DetailedProbe {
+    pub probe: crate::types::FileProbe,
+    pub is_attachment: bool,
+    pub final_url: String,
+    pub etag: Option<String>,
 }
 
-pub(crate) async fn inspect_with_timeout(
+pub(crate) async fn inspect_detailed_with_timeout(
     client: &Client,
     settings: &Settings,
     url: &str,
@@ -718,8 +852,8 @@ pub(crate) async fn inspect_with_timeout(
     referrer: Option<&str>,
     file_name: Option<&str>,
     timeout: Duration,
-) -> Result<crate::types::FileProbe, String> {
-    let req = http::request(client, url, headers, referrer, Some((0, Some(0))), None);
+) -> Result<DetailedProbe, String> {
+    let req = http::request_with_origin(client, url, headers, referrer, Some((0, Some(0))), None, Some(url));
     let mut resp = tokio::time::timeout(timeout, req.send())
         .await
         .map_err(|_| "the server did not answer".to_string())?
@@ -741,7 +875,7 @@ pub(crate) async fn inspect_with_timeout(
     } else if matches!(code, 400 | 405 | 416 | 501) {
         // Some servers/CDNs reject Range: bytes=0-0 (e.g. playlists); retry without Range.
         drop(resp);
-        let req2 = http::request(client, url, headers, referrer, None, None);
+        let req2 = http::request_with_origin(client, url, headers, referrer, None, None, Some(url));
         resp = tokio::time::timeout(timeout, req2.send())
             .await
             .map_err(|_| "the server did not answer".to_string())?
@@ -757,6 +891,11 @@ pub(crate) async fn inspect_with_timeout(
     let final_url = resp.url().to_string();
     let h = resp.headers();
     let mime = h.get(CONTENT_TYPE).and_then(|v| v.to_str().ok()).map(str::to_string);
+    let etag = h.get(ETAG).and_then(|v| v.to_str().ok()).map(str::to_string);
+    let is_attachment = h
+        .get(CONTENT_DISPOSITION)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v.to_ascii_lowercase().contains("attachment"));
     let (size, resumable) = if zero_byte {
         (Some(0), false)
     } else if code == 206 {
@@ -784,13 +923,18 @@ pub(crate) async fn inspect_with_timeout(
         Some(c) if settings.sort_by_type => settings.download_dir.join(&c.folder),
         _ => settings.download_dir.clone(),
     };
-    Ok(crate::types::FileProbe {
-        file_name: name,
-        size,
-        resumable,
-        category: cat.map(|c| c.key.clone()).unwrap_or_else(|| OTHER.into()),
-        folder,
-        mime,
+    Ok(DetailedProbe {
+        probe: crate::types::FileProbe {
+            file_name: name,
+            size,
+            resumable,
+            category: cat.map(|c| c.key.clone()).unwrap_or_else(|| OTHER.into()),
+            folder,
+            mime,
+        },
+        is_attachment,
+        final_url,
+        etag,
     })
 }
 
@@ -951,7 +1095,7 @@ struct Synced {
 /// a plateau and drops to what works when the server refuses more. Near the
 /// end, when the line has gone quiet and nothing can be split any more, a
 /// second connection races the slowest tail (endgame).
-async fn transfer(job: &mut Job, mut first: Option<Response>) -> Result<(), Stop> {
+async fn transfer(job: &mut Job, mut first: Option<Response>, mut prefetched: Option<Vec<u8>>) -> Result<(), Stop> {
     let part = job.rec.part_file().expect("started download has a path");
     let file = match OpenOptions::new().write(true).open(&part) {
         Ok(f) => Arc::new(f),
@@ -983,10 +1127,13 @@ async fn transfer(job: &mut Job, mut first: Option<Response>) -> Result<(), Stop
         fell_back: AtomicBool::new(false),
         headers: job.rec.headers.clone(),
         referrer: job.rec.referrer.clone(),
+        is_post: job.rec.is_post(),
+        body: job.rec.body.clone(),
+        content_type: job.rec.content_type.clone(),
         if_range: http::if_range_value(job.rec.etag.as_deref(), job.rec.last_modified.as_deref()),
         etag: job.rec.etag.clone(),
         last_modified: job.rec.last_modified.clone(),
-        html_ok: wants_html(&job.rec),
+        html_ok: wants_html(&job.rec) || job.rec.is_attachment,
         total: job.rec.total,
         resumable,
         file: file.clone(),
@@ -1012,7 +1159,7 @@ async fn transfer(job: &mut Job, mut first: Option<Response>) -> Result<(), Stop
     if let Some(resp) = first.take()
         && let Some(i) = pending.iter().position(|s| s.written() == 0) {
             let seg = pending.remove(i).unwrap();
-            workers.spawn(&mut set, ctx.clone(), seg, Some(resp), &stop);
+            workers.spawn(&mut set, ctx.clone(), seg, Some((resp, prefetched.take())), &stop);
         }
 
     let checkpoint_every = Duration::from_secs(job.settings.checkpoint_secs);
@@ -1284,7 +1431,7 @@ impl Workers {
         set: &mut JoinSet<(Arc<Seg>, WorkerEnd)>,
         ctx: Arc<WorkerCtx>,
         seg: Arc<Seg>,
-        resp: Option<Response>,
+        resp: Option<(Response, Option<Vec<u8>>)>,
         stop: &CancellationToken,
     ) {
         let own = stop.child_token();
@@ -1437,6 +1584,9 @@ struct WorkerCtx {
     fell_back: AtomicBool,
     headers: Vec<(String, String)>,
     referrer: Option<String>,
+    is_post: bool,
+    body: Option<Vec<u8>>,
+    content_type: Option<String>,
     if_range: Option<String>,
     etag: Option<String>,
     last_modified: Option<String>,
@@ -1515,7 +1665,12 @@ impl Drop for ActiveGuard<'_> {
     }
 }
 
-async fn worker(ctx: Arc<WorkerCtx>, seg: &Seg, mut resp: Option<Response>, stop: CancellationToken) -> WorkerEnd {
+async fn worker(
+    ctx: Arc<WorkerCtx>,
+    seg: &Seg,
+    mut resp: Option<(Response, Option<Vec<u8>>)>,
+    stop: CancellationToken,
+) -> WorkerEnd {
     let _guard = ActiveGuard::new(seg, &ctx.live);
     let mut attempt: u32 = 0;
     loop {
@@ -1531,6 +1686,12 @@ async fn worker(ctx: Arc<WorkerCtx>, seg: &Seg, mut resp: Option<Response>, stop
             let _ = ctx.live.downloaded.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |v| Some(v.saturating_sub(dropped)));
         }
         if !ctx.resumable && resp.is_none() {
+            if ctx.is_post {
+                return WorkerEnd::Fatal(Failure::new(
+                    ErrorKind::LinkExpired,
+                    "This POST download was interrupted and does not support resume; start it again from the browser.",
+                ));
+            }
             // No ranges: every new connection starts at byte 0.
             let had = seg.rewind();
             if had > 0 {
@@ -1538,10 +1699,10 @@ async fn worker(ctx: Arc<WorkerCtx>, seg: &Seg, mut resp: Option<Response>, stop
             }
         }
 
-        let response = match resp.take() {
+        let (response, initial) = match resp.take() {
             Some(r) => r,
             None => match open_range(&ctx, seg, &stop).await {
-                Ok(Some(r)) => r,
+                Ok(Some(r)) => (r, None),
                 Ok(None) => return WorkerEnd::Cancelled,
                 Err(RangeErr::Retry(e)) => {
                     attempt += 1;
@@ -1559,7 +1720,7 @@ async fn worker(ctx: Arc<WorkerCtx>, seg: &Seg, mut resp: Option<Response>, stop
         };
 
         let before = seg.written();
-        let result = stream(&ctx, seg, response, &stop).await;
+        let result = stream(&ctx, seg, response, initial, &stop).await;
         if seg.written() > before {
             attempt = 0;
         }
@@ -1574,10 +1735,24 @@ async fn worker(ctx: Arc<WorkerCtx>, seg: &Seg, mut resp: Option<Response>, stop
                 if seg.is_done() {
                     return WorkerEnd::Done;
                 }
+                if !ctx.resumable && ctx.is_post {
+                    return WorkerEnd::Fatal(Failure::new(
+                        ErrorKind::LinkExpired,
+                        "This POST download was interrupted and does not support resume; start it again from the browser.",
+                    ));
+                }
                 Failure::net("the server closed the connection early")
             }
             Err(StreamErr::Disk(e)) => return WorkerEnd::Disk(e),
-            Err(StreamErr::Net(e)) => Failure::net(e),
+            Err(StreamErr::Net(e)) => {
+                if !ctx.resumable && ctx.is_post {
+                    return WorkerEnd::Fatal(Failure::new(
+                        ErrorKind::LinkExpired,
+                        format!("This POST download failed ({e}) and does not support resume; start it again from the browser."),
+                    ));
+                }
+                Failure::net(e)
+            }
         };
         attempt += 1;
         if attempt > ctx.max_retries {
@@ -1604,7 +1779,21 @@ async fn open_range(ctx: &WorkerCtx, seg: &Seg, stop: &CancellationToken) -> Res
     }
     let range = ctx.resumable.then(|| (pos, (end != u64::MAX).then(|| end - 1)));
     let (url, pinned) = ctx.current_url();
-    let req = http::request(&ctx.client, url, &ctx.headers, ctx.referrer.as_deref(), range, ctx.if_range.as_deref());
+    // If a POST redirected to another URL (e.g. 303 -> GET), fetch ranges with GET; otherwise replay POST with body.
+    let use_post = ctx.is_post && !pinned;
+    let method = if use_post { "POST" } else { "GET" };
+    let req = http::request_full(
+        &ctx.client,
+        method,
+        url,
+        &ctx.headers,
+        ctx.referrer.as_deref(),
+        range,
+        ctx.if_range.as_deref(),
+        Some(&ctx.url),
+        use_post.then_some(ctx.body.as_deref()).flatten(),
+        use_post.then_some(ctx.content_type.as_deref()).flatten(),
+    );
     let resp = match send(req, ctx.read_timeout, stop).await {
         Ok(None) => return Ok(None),
         Ok(Some(r)) => r,
@@ -1622,6 +1811,12 @@ async fn open_range(ctx: &WorkerCtx, seg: &Seg, stop: &CancellationToken) -> Res
     if pinned && matches!(code, 401 | 403 | 404 | 410) {
         ctx.fell_back.store(true, Ordering::Relaxed);
         return Err(RangeErr::Retry(Failure::status(code)));
+    }
+    if use_post && pos > 0 && matches!(code, 200 | 400 | 403 | 404 | 405 | 409 | 410 | 416) {
+        return Err(RangeErr::Fatal(Failure::new(
+            ErrorKind::LinkExpired,
+            "The server refused to resume this POST download; start it again from the browser.",
+        )));
     }
     match code {
         206 if ctx.resumable => {
@@ -1647,7 +1842,13 @@ async fn open_range(ctx: &WorkerCtx, seg: &Seg, stop: &CancellationToken) -> Res
 }
 
 /// Reads the body into the part, through the speed limits, in big writes.
-async fn stream(ctx: &WorkerCtx, seg: &Seg, mut resp: Response, stop: &CancellationToken) -> Result<StreamEnd, StreamErr> {
+async fn stream(
+    ctx: &WorkerCtx,
+    seg: &Seg,
+    mut resp: Response,
+    mut initial: Option<Vec<u8>>,
+    stop: &CancellationToken,
+) -> Result<StreamEnd, StreamErr> {
     let mut buf: Vec<u8> = Vec::with_capacity(WRITE_BUF);
     let mut off = seg.written();
     let limited = || ctx.dl_limiter.is_limited() || ctx.global_limiter.is_limited();
@@ -1666,16 +1867,25 @@ async fn stream(ctx: &WorkerCtx, seg: &Seg, mut resp: Response, stop: &Cancellat
                 }
             }
         }
-        let next = tokio::select! {
-            biased;
-            _ = stop.cancelled() => break Ok(StreamEnd::Cancelled),
-            r = tokio::time::timeout(ctx.read_timeout, resp.chunk()) => r,
-        };
-        let chunk = match next {
-            Err(_) => break Err(StreamErr::Net("no data from the server (timed out)".into())),
-            Ok(Err(e)) => break Err(StreamErr::Net(describe(&e))),
-            Ok(Ok(None)) => break Ok(StreamEnd::Eof),
-            Ok(Ok(Some(c))) => c,
+        let chunk_buf: Vec<u8>;
+        let chunk: &[u8] = if let Some(pre) = initial.take() {
+            chunk_buf = pre;
+            &chunk_buf
+        } else {
+            let next = tokio::select! {
+                biased;
+                _ = stop.cancelled() => break Ok(StreamEnd::Cancelled),
+                r = tokio::time::timeout(ctx.read_timeout, resp.chunk()) => r,
+            };
+            match next {
+                Err(_) => break Err(StreamErr::Net("no data from the server (timed out)".into())),
+                Ok(Err(e)) => break Err(StreamErr::Net(describe(&e))),
+                Ok(Ok(None)) => break Ok(StreamEnd::Eof),
+                Ok(Ok(Some(c))) => {
+                    chunk_buf = c.to_vec();
+                    &chunk_buf
+                }
+            }
         };
         if limited() {
             ctx.dl_limiter.charge(chunk.len());

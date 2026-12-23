@@ -10,3 +10,6 @@ rdm-core = { path = "../rdm-core" }
 rdm-ipc = { path = "../rdm-ipc", features = ["server"] }
 serde_json = "1"
 tokio = { version = "1.54", features = ["rt", "sync", "time", "macros"] }
+
+[dev-dependencies]
+tokio = { version = "1.54", features = ["rt-multi-thread", "macros", "time"] }
