@@ -14,5 +14,14 @@ Vazirmatn font (https://github.com/rastikerdar/vazirmatn)
 Rust crates: tokio, reqwest, rustls, serde, chrono and others,
   licensed under MIT and/or Apache-2.0.
 
+Optional on-demand site support tools (downloaded into %LOCALAPPDATA%\RDM\tools
+only when requested by the user; not bundled in the RDM installer):
+
+yt-dlp (https://github.com/yt-dlp/yt-dlp)
+  Released into the public domain under The Unlicense.
+
+QuickJS-ng (https://github.com/quickjs-ng/quickjs)
+  Licensed under the MIT License.
+
 Your downloads, history and settings are kept in %LOCALAPPDATA%\RDM.
 Uninstalling RDM does not delete them.

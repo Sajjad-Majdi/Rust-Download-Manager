@@ -55,6 +55,33 @@ pub enum LaterEndAction {
     Exit,
 }
 
+/// Browser download-catching settings synced with the browser extension.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct CatchSettings {
+    pub on: bool,
+    pub min_size_mb: f64,
+    pub types: String,
+    pub exclude_sites: String,
+    pub ask_each: bool,
+}
+
+impl Default for CatchSettings {
+    fn default() -> Self {
+        CatchSettings {
+            on: true,
+            min_size_mb: 1.0,
+            types: concat!(
+                "3gp 7z aac apk appimage arj avi bin bz2 cab deb dmg exe flac flv gz img iso jar lz lzh m4a m4v mkv mov ",
+                "mp3 mp4 mpeg mpg msi msix msu ogg ogv opus pdf pkg rar rpm tar tgz vob wav webm wma wmv xz zip zst"
+            )
+            .to_string(),
+            exclude_sites: String::new(),
+            ask_each: false,
+        }
+    }
+}
+
 /// Engine settings. Saved as `settings.json` in the data folder.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -102,6 +129,8 @@ pub struct Settings {
     /// With a proxy set: try each site directly first, and use the proxy
     /// only for sites that are filtered (remembered per site).
     pub smart_route: bool,
+    /// Browser download-catching settings (source of truth for the extension).
+    pub catch: CatchSettings,
 }
 
 impl Default for Settings {
@@ -136,6 +165,7 @@ impl Default for Settings {
             language: String::new(),
             checkpoint_secs: 15,
             smart_route: true,
+            catch: CatchSettings::default(),
         }
     }
 }
@@ -147,6 +177,11 @@ impl Settings {
         self.min_segment_size = self.min_segment_size.max(64 * 1024);
         self.read_timeout_secs = self.read_timeout_secs.clamp(5, 600);
         self.checkpoint_secs = self.checkpoint_secs.clamp(1, 300);
+        if !self.catch.min_size_mb.is_finite() || self.catch.min_size_mb < 0.0 {
+            self.catch.min_size_mb = 1.0;
+        } else if self.catch.min_size_mb > 100_000.0 {
+            self.catch.min_size_mb = 100_000.0;
+        }
         self
     }
 }

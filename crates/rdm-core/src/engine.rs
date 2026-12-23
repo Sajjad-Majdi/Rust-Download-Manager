@@ -434,6 +434,7 @@ impl Engine {
         let file_name = req
             .file_name
             .as_deref()
+            .or_else(|| req.media.as_ref().and_then(|m| m.title.as_deref()))
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(filename::sanitize_file_name);
@@ -448,7 +449,13 @@ impl Engine {
             url: url.to_string(),
             referrer: req.referrer.filter(|r| !r.is_empty()),
             headers: req.headers,
-            final_url: None,
+            final_url: req.final_url.filter(|u| !u.is_empty() && u != url.as_str()),
+            first_url: req.first_url.filter(|u| !u.is_empty() && u != url.as_str()),
+            first_headers: req.first_headers,
+            method: if req.method.trim().is_empty() { "GET".into() } else { req.method.trim().to_ascii_uppercase() },
+            body: req.body,
+            content_type: req.content_type,
+            is_attachment: req.is_attachment,
             name_from_user: file_name.is_some(),
             file_name,
             dir: req.dir,
@@ -474,6 +481,8 @@ impl Engine {
             auto_retries: 0,
             source: req.source,
             stream: None,
+            mux: None,
+            media: req.media,
             added_at: now_ts(),
             completed_at: None,
         };
@@ -669,23 +678,70 @@ impl Engine {
     }
 
     /// An unfinished download that a fresh link from the browser can
-    /// continue: same file name (and same size when both are known), and it
-    /// failed for want of a new link or is paused. The app asks this when the
-    /// browser hands over a file, before it adds a new download.
+    /// continue (strict check, F-23): requires matching file name AND known
+    /// equal positive size; never matches when either size is unknown.
     pub fn find_link_target(&self, file_name: &str, size: Option<u64>) -> Option<DownloadId> {
+        self.find_link_target_inner(None, file_name, size, None)
+    }
+
+    /// Stricter variant with URL and ETag: paused downloads also require the
+    /// same host (or matching strong ETag), and expired downloads require the
+    /// same host/site or matching ETag, so unrelated downloads are never hijacked.
+    pub fn find_link_target_for(
+        &self,
+        url: &str,
+        file_name: &str,
+        size: Option<u64>,
+        etag: Option<&str>,
+    ) -> Option<DownloadId> {
+        self.find_link_target_inner(Some(url), file_name, size, etag)
+    }
+
+    fn find_link_target_inner(
+        &self,
+        url: Option<&str>,
+        file_name: &str,
+        size: Option<u64>,
+        etag: Option<&str>,
+    ) -> Option<DownloadId> {
         let name = filename::sanitize_file_name(file_name.trim()).to_lowercase();
+        if name.is_empty() {
+            return None;
+        }
+        let strong_etag = etag.filter(|e| !e.is_empty() && !e.starts_with("W/"));
+        let new_host = url.and_then(host_of);
         let st = self.inner.state.lock().unwrap();
         st.order.iter().filter_map(|id| st.items.get(id)).find_map(|i| {
             let r = &i.rec;
-            let waiting = i.run.is_none()
-                && (r.status == Status::Paused
-                    || (r.status == Status::Failed && r.error_kind.is_some_and(|k| k.needs_new_link())));
+            if i.run.is_some() || !r.started || r.is_post() || r.stream.is_some() || r.mux.is_some() {
+                return None;
+            }
+            let needs_refresh = r.status == Status::Failed && r.error_kind.is_some_and(|k| k.needs_new_link());
+            let waiting = r.status == Status::Paused || needs_refresh;
+            if !waiting {
+                return None;
+            }
             let same_name = r.file_name.as_deref().map(str::to_lowercase).as_deref() == Some(name.as_str());
-            let same_size = match (size, r.total) {
-                (Some(a), Some(b)) => a == b,
-                _ => true,
-            };
-            (waiting && r.started && same_name && same_size).then_some(r.id)
+            if !same_name {
+                return None;
+            }
+            let same_etag = strong_etag.is_some() && r.etag.as_deref() == strong_etag;
+            let same_size = matches!((size, r.total), (Some(a), Some(b)) if a > 0 && a == b);
+            if !same_size && !same_etag {
+                return None;
+            }
+            if let Some(nh) = new_host.as_deref() {
+                let old_host = host_of(&r.url);
+                let same_host = old_host.as_deref() == Some(nh);
+                let same_site = old_host.as_deref().is_some_and(|oh| same_registrable_domain(oh, nh));
+                if r.status == Status::Paused && !same_host && !same_etag {
+                    return None;
+                }
+                if needs_refresh && !same_site && !same_etag {
+                    return None;
+                }
+            }
+            Some(r.id)
         })
     }
 
@@ -865,6 +921,11 @@ impl Engine {
     /// Asks the server about a link (name, size, resume support) without
     /// downloading it. For showing details before the user commits.
     pub async fn inspect(&self, req: &AddRequest) -> Result<crate::types::FileProbe> {
+        self.inspect_detailed(req).await.map(|d| d.probe)
+    }
+
+    /// Like [`Engine::inspect`], also returning attachment flag, final URL, and ETag.
+    pub async fn inspect_detailed(&self, req: &AddRequest) -> Result<crate::download::DetailedProbe> {
         let url = parse_link(&req.url)?;
         let (client, alt_client, settings) = {
             let mut st = self.inner.state.lock().unwrap();
@@ -888,16 +949,16 @@ impl Engine {
         let name = req.file_name.as_deref().map(str::trim).filter(|s| !s.is_empty());
         if let Some(proxy) = alt_client {
             let direct_timeout = Duration::from_secs(settings.read_timeout_secs.min(8));
-            match download::inspect_with_timeout(&client, &settings, url.as_str(), &req.headers, req.referrer.as_deref(), name, direct_timeout).await {
+            match download::inspect_detailed_with_timeout(&client, &settings, url.as_str(), &req.headers, req.referrer.as_deref(), name, direct_timeout).await {
                 Ok(p) => return Ok(p),
                 Err(_) => {
-                    return download::inspect(&proxy, &settings, url.as_str(), &req.headers, req.referrer.as_deref(), name)
+                    return download::inspect_detailed_with_timeout(&proxy, &settings, url.as_str(), &req.headers, req.referrer.as_deref(), name, Duration::from_secs(20))
                         .await
                         .map_err(Error::Http);
                 }
             }
         }
-        download::inspect(&client, &settings, url.as_str(), &req.headers, req.referrer.as_deref(), name)
+        download::inspect_detailed_with_timeout(&client, &settings, url.as_str(), &req.headers, req.referrer.as_deref(), name, Duration::from_secs(20))
             .await
             .map_err(Error::Http)
     }
@@ -948,6 +1009,48 @@ impl Engine {
         self.inner.store.path("engine.log")
     }
 
+    /// Data directory owned by this engine (`<data_dir>/tools`, settings, etc.).
+    pub fn data_dir(&self) -> PathBuf {
+        self.inner.store.dir().to_path_buf()
+    }
+
+    /// Status of the optional site extractor component (`yt-dlp` + `QuickJS-ng`).
+    pub fn component_status(&self) -> crate::site::ComponentStatus {
+        crate::site::status(self.inner.store.dir())
+    }
+
+    /// Starts downloading `yt-dlp` + `QuickJS-ng` into `<data_dir>/tools` in the background.
+    pub fn install_component(&self) -> crate::site::ComponentStatus {
+        let client = self.inner.state.lock().unwrap().client.clone();
+        crate::site::start_install(self.inner.store.dir().to_path_buf(), client)
+    }
+
+    /// Extracts clean downloadable video/audio quality rows for a watch page (YouTube, ...).
+    pub async fn formats(
+        &self,
+        req: &AddRequest,
+    ) -> std::result::Result<crate::site::FormatsOutput, crate::site::SiteError> {
+        let (settings, client) = {
+            let mut st = self.inner.state.lock().unwrap();
+            (st.settings.clone(), st.client_for(&req.route))
+        };
+        let route_proxy = match &req.route {
+            Route::Proxy { proxy } => Some(proxy),
+            _ => None,
+        };
+        let info = crate::site::probe_formats(
+            self.inner.store.dir(),
+            &settings,
+            &client,
+            &req.url,
+            &req.headers,
+            route_proxy,
+            false,
+        )
+        .await?;
+        Ok(info.output)
+    }
+
     /// Stops everything, saving progress so it continues on the next start.
     pub async fn shutdown(&self) {
         let handles: Vec<JoinHandle<()>> = {
@@ -994,6 +1097,26 @@ fn parse_link(raw: &str) -> Result<reqwest::Url> {
     Ok(url)
 }
 
+fn host_of(raw: &str) -> Option<String> {
+    reqwest::Url::parse(raw.trim())
+        .ok()
+        .and_then(|u| u.host_str().map(str::to_ascii_lowercase))
+}
+
+fn same_registrable_domain(a: &str, b: &str) -> bool {
+    if a == b {
+        return true;
+    }
+    let tail = |h: &str| -> Option<String> {
+        let parts: Vec<&str> = h.split('.').collect();
+        if parts.len() < 2 {
+            return None;
+        }
+        Some(format!("{}.{}", parts[parts.len() - 2], parts[parts.len() - 1]))
+    };
+    tail(a).is_some() && tail(a) == tail(b)
+}
+
 /// A link without its fragment, for comparing.
 fn link_key(u: &str) -> String {
     match reqwest::Url::parse(u.trim()) {
@@ -1009,7 +1132,9 @@ fn link_key(u: &str) -> String {
 /// the Recycle Bin.
 fn delete_files(rec: &Record, delete_file: bool) {
     if let Some(p) = rec.part_file() {
-        let _ = std::fs::remove_file(p);
+        let _ = std::fs::remove_file(&p);
+        let _ = std::fs::remove_file(crate::mux::video_part(&p));
+        let _ = std::fs::remove_file(crate::mux::audio_part(&p));
     }
     if delete_file
         && rec.status == Status::Completed
@@ -1218,6 +1343,7 @@ impl Inner {
             live: live.clone(),
             sink: self.clone(),
             staging_dir,
+            data_dir: self.store.dir().to_path_buf(),
             alt_client,
             host,
         };
@@ -1254,6 +1380,8 @@ impl Inner {
         let event = match outcome {
             Outcome::Completed if item.rec.checksum.is_some() => {
                 item.rec.headers.clear();
+                item.rec.first_headers.clear();
+                item.rec.body = None;
                 item.rec.auto_retries = 0;
                 self.log.write(format!("#{} downloaded, checking", id.0));
                 self.clone().verify_item(&mut st, id);
@@ -1262,8 +1390,10 @@ impl Inner {
             Outcome::Completed => {
                 item.rec.status = Status::Completed;
                 item.rec.completed_at = Some(now_ts());
-                // Login cookies are not kept once they are no longer needed.
+                // Login cookies and POST bodies are not kept once no longer needed.
                 item.rec.headers.clear();
+                item.rec.first_headers.clear();
+                item.rec.body = None;
                 item.rec.auto_retries = 0;
                 count.0 = 1;
                 self.log.write(format!("#{} finished", id.0));

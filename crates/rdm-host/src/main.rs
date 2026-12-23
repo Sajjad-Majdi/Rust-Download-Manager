@@ -12,11 +12,13 @@ use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use rdm_ipc::{Reply, Request, Source, reason};
+use rdm_ipc::{ComponentAction, Reply, Request, Source, reason};
 use serde_json::Value;
 
-/// Browsers refuse bigger messages from a host; we take no bigger ones either.
+/// Incoming messages from the browser can be up to 4 MB (e.g., 2 MB base64 POST body).
 const MAX_MESSAGE: usize = rdm_ipc::MAX_LINE;
+/// Browsers refuse bigger messages from a host (1 MB Chrome Native Messaging cap).
+const MAX_OUTGOING: usize = rdm_ipc::MAX_OUTGOING;
 /// Longer than this and the stream is broken: stop.
 const MAX_FRAME: usize = 64 * 1024 * 1024;
 /// How long a freshly started RDM may take to open its pipe.
@@ -43,6 +45,14 @@ fn main() {
             return;
         }
         _ => {}
+    }
+    // Self-repair host.json, chrome-host.json, and browser registry entries at start
+    // (never when running isolated tests with RDM_DATA / RDM_PIPE overrides).
+    if std::env::var_os("RDM_DATA").is_none()
+        && std::env::var_os("RDM_PIPE").is_none()
+        && let Ok(exe) = std::env::current_exe()
+    {
+        let _ = rdm_ipc::host::repair_registration(&rdm_ipc::host::data_dir(), &exe);
     }
     let mut stdin = std::io::stdin().lock();
     let mut stdout = std::io::stdout().lock();
@@ -77,7 +87,7 @@ fn read_message(r: &mut impl Read) -> Option<Result<Vec<u8>, Reply>> {
 
 fn write_message(w: &mut impl Write, value: &Value) -> std::io::Result<()> {
     let mut bytes = serde_json::to_vec(value).unwrap_or_else(|_| b"{}".to_vec());
-    if bytes.len() > MAX_MESSAGE {
+    if bytes.len() > MAX_OUTGOING {
         bytes = serde_json::to_vec(&Reply::failed(reason::ERROR, "reply too large"))
             .unwrap_or_default();
     }
@@ -95,10 +105,16 @@ fn handle(msg: &[u8], endpoint: &Path, may_start: bool) -> Value {
         Ok((_, req)) => req,
         Err(reply) => return reply_value(reply),
     };
-    // Only what the browser needs. Never quit: a page must not close RDM.
+    // Only what the browser needs. Never quit, list, control, or raw settings.
     if !matches!(
         req,
-        Request::Ping | Request::Show | Request::Add { .. } | Request::Offer { .. }
+        Request::Ping
+            | Request::Show
+            | Request::Add { .. }
+            | Request::Offer { .. }
+            | Request::Formats { .. }
+            | Request::Component { .. }
+            | Request::CatchSettings { .. }
     ) {
         return reply_value(Reply::failed(
             reason::INVALID,
@@ -130,34 +146,83 @@ fn handle(msg: &[u8], endpoint: &Path, may_start: bool) -> Value {
     }
     // Re-encoded from the typed request: unknown fields don't pass.
     let line = rdm_ipc::encode(&req);
-    // A ping only asks whether RDM is there; it doesn't start it.
-    let may_start = may_start && req != Request::Ping;
+    // Passive checks (ping, status, reading catch settings) never wake a closed RDM.
+    let may_start = may_start
+        && !matches!(
+            req,
+            Request::Ping
+                | Request::Component { action: ComponentAction::Status }
+                | Request::CatchSettings { set: None }
+        );
     forward(endpoint, &line, req.wait(), may_start)
 }
 
 fn forward(endpoint: &Path, line: &str, wait: Duration, may_start: bool) -> Value {
-    use std::io::ErrorKind::{NotFound, TimedOut};
+    forward_with_starter(endpoint, line, wait, may_start, start_app)
+}
+
+fn forward_with_starter(
+    endpoint: &Path,
+    line: &str,
+    wait: Duration,
+    may_start: bool,
+    starter: impl FnOnce() -> Result<(), (String, &'static str)>,
+) -> Value {
+    use std::io::ErrorKind::{NotFound, PermissionDenied, TimedOut};
     let send = || rdm_ipc::exchange_at(endpoint, line, wait);
     let raw = match send() {
         Ok(r) => r,
-        // Nothing listens: the request was not sent, so starting RDM and
-        // trying again can't add anything twice.
+        // Nothing listens: serialize startup across concurrent native ports (F-14)
+        // so RDM is started at most once, even when many ports wake together.
         Err(e) if e.kind() == NotFound && may_start => {
-            if let Err(e) = start_app() {
-                return reply_value(Reply::failed(reason::NOT_RUNNING, e));
+            let mut starter = Some(starter);
+            let started = rdm_ipc::with_start_lock(endpoint, || -> Result<bool, Reply> {
+                if rdm_ipc::is_listening(endpoint) {
+                    return Ok(false);
+                }
+                if let Err((msg, code)) = (starter.take().unwrap())() {
+                    return Err(Reply::failed(code, msg));
+                }
+                // Wait inside the lock until the pipe accepts connections so peer ports
+                // don't spawn a duplicate RDM instance.
+                let deadline = Instant::now() + START_WAIT;
+                while Instant::now() < deadline {
+                    std::thread::sleep(Duration::from_millis(120));
+                    if rdm_ipc::is_listening(endpoint) {
+                        return Ok(true);
+                    }
+                }
+                Err(Reply::failed(
+                    reason::STARTING,
+                    reason::message(reason::STARTING),
+                ))
+            });
+            match started {
+                Ok(_) => {}
+                Err(reply) => return reply_value(reply),
             }
             let deadline = Instant::now() + START_WAIT;
             loop {
-                std::thread::sleep(Duration::from_millis(150));
                 match send() {
                     Ok(r) => break r,
-                    Err(e) if e.kind() == NotFound && Instant::now() < deadline => {}
+                    Err(e) if e.kind() == NotFound && Instant::now() < deadline => {
+                        std::thread::sleep(Duration::from_millis(120));
+                    }
                     Err(e) => return reply_value(failure(e, true)),
                 }
             }
         }
         Err(e) if e.kind() == NotFound => {
-            return reply_value(Reply::failed(reason::NOT_RUNNING, "RDM is not running"));
+            return reply_value(Reply::failed(
+                reason::NOT_RUNNING,
+                reason::message(reason::NOT_RUNNING),
+            ));
+        }
+        Err(e) if e.kind() == PermissionDenied => {
+            return reply_value(Reply::failed(
+                reason::FORBIDDEN,
+                reason::message(reason::FORBIDDEN),
+            ));
         }
         Err(e) if e.kind() == TimedOut => return reply_value(failure(e, true)),
         Err(e) => return reply_value(failure(e, false)),
@@ -171,10 +236,13 @@ fn forward(endpoint: &Path, line: &str, wait: Duration, may_start: bool) -> Valu
 fn failure(e: std::io::Error, started: bool) -> Reply {
     match e.kind() {
         std::io::ErrorKind::TimedOut => {
-            Reply::declined(reason::TIMEOUT).with_error("RDM did not answer in time")
+            Reply::declined(reason::TIMEOUT).with_error(reason::message(reason::TIMEOUT))
+        }
+        std::io::ErrorKind::PermissionDenied => {
+            Reply::failed(reason::FORBIDDEN, reason::message(reason::FORBIDDEN))
         }
         std::io::ErrorKind::NotFound if started => {
-            Reply::failed(reason::NOT_RUNNING, "RDM did not start")
+            Reply::failed(reason::STARTING, reason::message(reason::STARTING))
         }
         _ => Reply::failed(reason::ERROR, e.to_string()),
     }
@@ -190,9 +258,14 @@ fn app_path() -> Option<PathBuf> {
     names.iter().map(|n| dir.join(n)).find(|p| p.exists())
 }
 
-fn start_app() -> Result<(), String> {
-    let path = app_path().ok_or("RDM is not installed next to the browser host")?;
-    rdm_ipc::start_hidden(&path).map_err(|e| format!("could not start RDM: {e}"))
+fn start_app() -> Result<(), (String, &'static str)> {
+    let path = app_path().ok_or_else(|| {
+        (
+            "RDM is not installed next to the browser host".to_string(),
+            reason::MISSING,
+        )
+    })?;
+    rdm_ipc::start_hidden(&path).map_err(|e| (format!("could not start RDM: {e}"), reason::NOT_RUNNING))
 }
 
 #[cfg(test)]
@@ -296,7 +369,7 @@ mod tests {
         let quit = handle(br#"{"type":"quit"}"#, &ep, false);
         assert_eq!(quit["reason"], reason::INVALID, "{quit}");
         let post = handle(
-            br#"{"v":1,"type":"offer","item":{"url":"https://a/b","method":"POST"}}"#,
+            br#"{"v":1,"type":"offer","item":{"url":"https://a/b","method":"POST","has_body":true}}"#,
             &ep,
             false,
         );
@@ -304,6 +377,25 @@ mod tests {
             (post["outcome"].as_str(), post["reason"].as_str()),
             (Some("declined"), Some(reason::UNSUPPORTED))
         );
+        let put = handle(
+            br#"{"v":1,"type":"offer","item":{"url":"https://a/b","method":"PUT"}}"#,
+            &ep,
+            false,
+        );
+        assert_eq!(
+            (put["outcome"].as_str(), put["reason"].as_str()),
+            (Some("declined"), Some(reason::UNSUPPORTED))
+        );
+        // Formats, component, catch_settings are allowed from browser (and return not_running when no server).
+        for msg in [
+            r#"{"v":1,"type":"formats","item":{"url":"https://www.youtube.com/watch?v=1"}}"#,
+            r#"{"v":1,"type":"component","action":"status"}"#,
+            r#"{"v":1,"type":"catch_settings"}"#,
+            r#"{"v":1,"type":"catch_settings","set":{"on":false,"min_size_mb":5}}"#,
+        ] {
+            let r = handle(msg.as_bytes(), &ep, false);
+            assert_eq!(r["reason"], reason::NOT_RUNNING, "{msg}: {r}");
+        }
         let missing = handle(br#"{"type":"ping"}"#, &ep, false);
         assert_eq!(missing["reason"], reason::NOT_RUNNING, "{missing}");
     }
@@ -397,5 +489,79 @@ mod tests {
             "{:?}",
             started.elapsed()
         );
+    }
+
+    #[test]
+    fn concurrent_ports_start_rdm_exactly_once() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::{Arc, Barrier};
+
+        let rt = Arc::new(
+            tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(2)
+                .enable_all()
+                .build()
+                .unwrap(),
+        );
+        let ep = Arc::new(endpoint("concurrent"));
+        let starts = Arc::new(AtomicUsize::new(0));
+        let barrier = Arc::new(Barrier::new(8));
+
+        let mut handles = Vec::new();
+        for _ in 0..8 {
+            let rt = rt.clone();
+            let ep = ep.clone();
+            let starts = starts.clone();
+            let barrier = barrier.clone();
+            handles.push(std::thread::spawn(move || {
+                barrier.wait();
+                forward_with_starter(
+                    &ep,
+                    r#"{"v":1,"type":"show"}"#,
+                    Duration::from_secs(5),
+                    true,
+                    || {
+                        starts.fetch_add(1, Ordering::SeqCst);
+                        let ep2 = ep.clone();
+                        let rt2 = rt.clone();
+                        std::thread::spawn(move || {
+                            std::thread::sleep(Duration::from_millis(200));
+                            let mut calls = rt2
+                                .block_on(async { serve(&ep2, Limits::default()) })
+                                .unwrap();
+                            rt2.spawn(async move {
+                                while let Some(c) = calls.recv().await {
+                                    c.answer(Reply::ok()).await;
+                                }
+                            });
+                        });
+                        Ok(())
+                    },
+                )
+            }));
+        }
+        for h in handles {
+            let v = h.join().unwrap();
+            assert_eq!(v["ok"], true, "{v}");
+        }
+        assert_eq!(starts.load(Ordering::SeqCst), 1, "RDM must be started exactly once");
+    }
+
+    #[test]
+    fn missing_and_old_reasons_are_clear() {
+        let ep = endpoint("missing-app");
+        let r = forward_with_starter(
+            &ep,
+            r#"{"v":1,"type":"show"}"#,
+            Duration::from_secs(3),
+            true,
+            || Err(("RDM is not installed".into(), reason::MISSING)),
+        );
+        assert_eq!(r["reason"], reason::MISSING, "{r}");
+        assert!(r["error"].as_str().unwrap_or("").contains("not installed"));
+
+        let proto = handle(br#"{"v":99,"type":"ping"}"#, &ep, false);
+        assert_eq!(proto["reason"], reason::PROTOCOL, "{proto}");
+        assert!(proto["error"].as_str().unwrap_or("").contains("update RDM"));
     }
 }

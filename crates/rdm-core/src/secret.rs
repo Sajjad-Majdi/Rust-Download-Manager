@@ -83,6 +83,29 @@ pub(crate) mod text {
     }
 }
 
+/// Serde helper: optional binary body (POST payload) saved DPAPI-sealed as hex.
+pub(crate) mod bytes_opt {
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+    pub fn serialize<S: Serializer>(v: &Option<Vec<u8>>, s: S) -> Result<S::Ok, S::Error> {
+        match v {
+            None => Option::<String>::None.serialize(s),
+            Some(b) => {
+                let hexed = super::hex(b);
+                Some(super::protect(&hexed)).serialize(s)
+            }
+        }
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Option<Vec<u8>>, D::Error> {
+        let Some(stored) = Option::<String>::deserialize(d)? else {
+            return Ok(None);
+        };
+        let plain = super::unprotect(&stored);
+        Ok(super::unhex(&plain))
+    }
+}
+
 #[cfg(windows)]
 mod sys {
     use windows_sys::Win32::Foundation::LocalFree;

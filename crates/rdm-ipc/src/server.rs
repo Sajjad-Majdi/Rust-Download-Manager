@@ -521,13 +521,13 @@ mod tests {
         assert_eq!(newer.reason.as_deref(), Some(reason::PROTOCOL));
         let junk = reply(raw(&ep, "not json".into(), t).await.unwrap());
         assert_eq!(junk.reason.as_deref(), Some(reason::INVALID));
-        let mut post = offer(60_000);
-        if let Request::Offer { item, .. } = &mut post {
-            item.method = "POST".into();
+        let mut put = offer(60_000);
+        if let Request::Offer { item, .. } = &mut put {
+            item.method = "PUT".into();
         }
-        let post = reply(raw(&ep, crate::encode(&post), t).await.unwrap());
+        let put = reply(raw(&ep, crate::encode(&put), t).await.unwrap());
         assert_eq!(
-            (post.outcome, post.reason.as_deref()),
+            (put.outcome, put.reason.as_deref()),
             (Some(Outcome::Declined), Some(reason::UNSUPPORTED))
         );
         assert!(calls.try_recv().is_err(), "none of these reach the app");

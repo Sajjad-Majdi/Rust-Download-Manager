@@ -199,6 +199,131 @@ async fn live_stream_is_refused_with_a_clear_error() {
     let e = engine(&root, |_| {});
     let id = e.add(AddRequest::new(format!("{base}/v/high/index.m3u8"))).unwrap();
     let info = wait_for(&e, id, 20, |i| i.status == Status::Failed).await;
-    assert!(info.error.unwrap_or_default().contains("live"));
+    assert!(info.error.unwrap_or_default().to_lowercase().contains("live"));
+    e.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn hls_separate_fmp4_audio_choice_inline_extensionless_and_dots() {
+    use rdm_core::testing::{mp4, mp4_describe};
+    use rdm_core::{MediaKind, MediaSpec};
+
+    let root = temp_dir("hls-sep-fmp4");
+    let mut files = HashMap::new();
+    let master = "\
+#EXTM3U
+#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"aud\",NAME=\"English\",LANGUAGE=\"en\",DEFAULT=YES,URI=\"audio_en.m3u8\"
+#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"aud\",NAME=\"Persian\",LANGUAGE=\"fa\",URI=\"audio_fa.m3u8\"
+#EXT-X-STREAM-INF:BANDWIDTH=800000,RESOLUTION=640x360,AUDIO=\"aud\"
+v360.m3u8
+#EXT-X-STREAM-INF:BANDWIDTH=3000000,RESOLUTION=1920x1080,AUDIO=\"aud\"
+v1080.m3u8
+";
+    let v360 = "#EXTM3U\n#EXT-X-VERSION:7\n#EXT-X-MAP:URI=\"v360_init.mp4\"\n#EXTINF:2,\nv360_0.m4s\n#EXTINF:2,\nv360_1.m4s\n#EXT-X-ENDLIST\n";
+    let v1080 = "#EXTM3U\n#EXT-X-VERSION:7\n#EXT-X-MAP:URI=\"v1080_init.mp4\"\n#EXTINF:2,\nv1080_0.m4s\n#EXTINF:2,\nv1080_1.m4s\n#EXT-X-ENDLIST\n";
+    let a_en = "#EXTM3U\n#EXT-X-VERSION:7\n#EXT-X-MAP:URI=\"aen_init.mp4\"\n#EXTINF:2,\naen_0.m4s\n#EXTINF:2,\naen_1.m4s\n#EXT-X-ENDLIST\n";
+    let a_fa = "#EXTM3U\n#EXT-X-VERSION:7\n#EXT-X-MAP:URI=\"afa_init.mp4\"\n#EXTINF:2,\nafa_0.m4s\n#EXTINF:2,\nafa_1.m4s\n#EXT-X-ENDLIST\n";
+
+    // Extensionless URL served with application/octet-stream!
+    files.insert("/stream".into(), master.as_bytes().to_vec());
+    files.insert("/v360.m3u8".into(), v360.as_bytes().to_vec());
+    files.insert("/v1080.m3u8".into(), v1080.as_bytes().to_vec());
+    files.insert("/audio_en.m3u8".into(), a_en.as_bytes().to_vec());
+    files.insert("/audio_fa.m3u8".into(), a_fa.as_bytes().to_vec());
+    files.insert("/v360_init.mp4".into(), mp4::init(1, 1000, b"vide", 0));
+    files.insert("/v1080_init.mp4".into(), mp4::init(1, 1000, b"vide", 0));
+    files.insert("/aen_init.mp4".into(), mp4::init(1, 48000, b"soun", 0));
+    files.insert("/afa_init.mp4".into(), mp4::init(1, 48000, b"soun", 0));
+    for i in 0..2 {
+        files.insert(format!("/v360_{i}.m4s"), mp4::fragment(1, i + 1, i as u64 * 2000, b"V360DATA", None));
+        files.insert(format!("/v1080_{i}.m4s"), mp4::fragment(1, i + 1, i as u64 * 2000, b"V1080DAT", None));
+        files.insert(format!("/aen_{i}.m4s"), mp4::fragment(1, i + 1, i as u64 * 96000, b"AEN_DATA", None));
+        files.insert(format!("/afa_{i}.m4s"), mp4::fragment(1, i + 1, i as u64 * 96000, b"AFA_DATA", None));
+    }
+
+    let site = Arc::new(Site { files: Mutex::new(files), delay_ms: 0, hits: Mutex::new(vec![]), served: AtomicUsize::new(0) });
+    let base = serve(site.clone());
+    let e = engine(&root, |s| s.connections = 4);
+
+    // 1) Extensionless manifest + default best (1080p + English audio) + title with dots!
+    let id = e.add(AddRequest {
+        file_name: Some("Episode 1.5".into()),
+        ..AddRequest::new(format!("{base}/stream?token=xyz"))
+    }).unwrap();
+    let info = wait_for(&e, id, 20, done).await;
+    assert_eq!(info.status, Status::Completed, "{:?}", info.error);
+    let path = info.path.unwrap();
+    assert_eq!(path.file_name().unwrap(), "Episode 1.5.mp4");
+    let out = std::fs::read(&path).unwrap();
+    assert_eq!(
+        mp4_describe(&out).unwrap(),
+        "ftyp moov[trak1][trak2][trex1][trex2] moof(1,t1) mdat moof(2,t2) mdat moof(3,t1) mdat moof(4,t2) mdat"
+    );
+    assert!(out.windows(8).any(|w| w == b"V1080DAT") && out.windows(8).any(|w| w == b"AEN_DATA"));
+
+    // 2) Inline manifest + explicit choice of 360p + Persian audio!
+    let hits_before = site.hits.lock().unwrap().len();
+    let id2 = e.add(AddRequest {
+        media: Some(MediaSpec {
+            kind: MediaKind::Hls,
+            video: Some(format!("{base}/v360.m3u8")),
+            audio: Some("Persian".into()),
+            title: Some("Release v2.0".into()),
+            manifest: Some(master.to_string()),
+            ..Default::default()
+        }),
+        ..AddRequest::new(format!("{base}/never-fetched"))
+    }).unwrap();
+    let info2 = wait_for(&e, id2, 20, done).await;
+    assert_eq!(info2.status, Status::Completed, "{:?}", info2.error);
+    let path2 = info2.path.unwrap();
+    assert_eq!(path2.file_name().unwrap(), "Release v2.0.mp4");
+    let out2 = std::fs::read(&path2).unwrap();
+    assert!(out2.windows(8).any(|w| w == b"V360DATA") && out2.windows(8).any(|w| w == b"AFA_DATA"));
+    let hits_after = site.hits.lock().unwrap()[hits_before..].to_vec();
+    assert!(!hits_after.iter().any(|h| h.contains("never-fetched")), "{hits_after:?}");
+
+    // 3) Audio-only selection -> .m4a
+    let id3 = e.add(AddRequest {
+        media: Some(MediaSpec {
+            kind: MediaKind::Hls,
+            audio: Some("fa".into()),
+            audio_only: true,
+            title: Some("Only Sound 3.1".into()),
+            manifest: Some(master.to_string()),
+            ..Default::default()
+        }),
+        ..AddRequest::new(format!("{base}/master"))
+    }).unwrap();
+    let info3 = wait_for(&e, id3, 20, done).await;
+    assert_eq!(info3.status, Status::Completed, "{:?}", info3.error);
+    assert_eq!(info3.path.unwrap().file_name().unwrap(), "Only Sound 3.1.m4a");
+
+    // 4) DRM via SESSION-KEY refused in plain words
+    let drm_master = "#EXTM3U\n#EXT-X-SESSION-KEY:METHOD=SAMPLE-AES,URI=\"k\"\n#EXT-X-STREAM-INF:BANDWIDTH=1000\nv360.m3u8\n";
+    let id4 = e.add(AddRequest {
+        media: Some(MediaSpec { kind: MediaKind::Hls, manifest: Some(drm_master.into()), ..Default::default() }),
+        ..AddRequest::new(format!("{base}/drm"))
+    }).unwrap();
+    let info4 = wait_for(&e, id4, 20, |i| i.status == Status::Failed).await;
+    let err4 = info4.error.unwrap_or_default().to_lowercase();
+    assert!(err4.contains("drm") || err4.contains("protected"), "{err4}");
+
+    e.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn small_plain_file_is_not_corrupted_by_manifest_sniffer() {
+    let root = temp_dir("hls-plain-small");
+    let mut files = HashMap::new();
+    let plain = b"Hello world, this is a plain file with no extension and not a playlist.\n".repeat(20);
+    files.insert("/download".into(), plain.clone());
+    let site = Arc::new(Site { files: Mutex::new(files), delay_ms: 0, hits: Mutex::new(vec![]), served: AtomicUsize::new(0) });
+    let base = serve(site);
+    let e = engine(&root, |_| {});
+    let id = e.add(AddRequest::new(format!("{base}/download"))).unwrap();
+    let info = wait_for(&e, id, 20, done).await;
+    assert_eq!(info.status, Status::Completed, "{:?}", info.error);
+    assert_eq!(std::fs::read(info.path.unwrap()).unwrap(), plain);
     e.shutdown().await;
 }

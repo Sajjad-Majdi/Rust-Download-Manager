@@ -108,12 +108,74 @@ fn source_of(src: rdm_ipc::Source, by: Option<String>) -> Source {
     Source { kind, by }
 }
 
-fn request_of(item: &Item) -> AddRequest {
+fn media_of(m: &rdm_ipc::MediaSpec) -> rdm_core::MediaSpec {
+    rdm_core::MediaSpec {
+        kind: match m.kind {
+            rdm_ipc::MediaKind::Direct => rdm_core::MediaKind::Direct,
+            rdm_ipc::MediaKind::Hls => rdm_core::MediaKind::Hls,
+            rdm_ipc::MediaKind::Dash => rdm_core::MediaKind::Dash,
+            rdm_ipc::MediaKind::Page => rdm_core::MediaKind::Page,
+        },
+        video: m.video.clone(),
+        audio: m.audio.clone(),
+        audio_only: m.audio_only,
+        height: m.height,
+        format: m.format.clone(),
+        title: m.title.clone(),
+        manifest: m.manifest.clone(),
+        audio_url: m.audio_url.clone(),
+        audio_headers: m.audio_headers.clone(),
+    }
+}
+
+fn route_from_item(item: &Item, settings: &rdm_core::Settings) -> rdm_core::Route {
+    // RDM's own explicit proxy wins when the user set one.
+    if matches!(settings.proxy, rdm_core::ProxyConfig::Http { .. } | rdm_core::ProxyConfig::Socks5 { .. }) {
+        return rdm_core::Route::Default;
+    }
+    let Some(p) = &item.proxy else {
+        return rdm_core::Route::Default;
+    };
+    match p.mode {
+        rdm_ipc::ProxyMode::Direct => rdm_core::Route::Direct,
+        rdm_ipc::ProxyMode::System | rdm_ipc::ProxyMode::Pac => rdm_core::Route::Default,
+        rdm_ipc::ProxyMode::Http if !p.host.is_empty() && p.port > 0 => rdm_core::Route::Proxy {
+            proxy: rdm_core::ProxyConfig::Http { url: format!("http://{}:{}", p.host, p.port) },
+        },
+        rdm_ipc::ProxyMode::Socks5 if !p.host.is_empty() && p.port > 0 => rdm_core::Route::Proxy {
+            proxy: rdm_core::ProxyConfig::Socks5 { url: format!("socks5h://{}:{}", p.host, p.port) },
+        },
+        _ => rdm_core::Route::Default,
+    }
+}
+
+fn request_of_with_settings(item: &Item, settings: &rdm_core::Settings) -> AddRequest {
+    let url = item.final_url.as_deref().unwrap_or(&item.url).to_string();
+    let first_url = item
+        .first_url
+        .clone()
+        .or_else(|| item.final_url.as_ref().filter(|f| f.as_str() != item.url.as_str()).map(|_| item.url.clone()));
+    let (body, content_type) = match &item.body {
+        Some(b) => match b.to_bytes(item.content_type.as_deref()) {
+            Ok((bytes, ct)) => (Some(bytes), Some(ct)),
+            Err(_) => (None, item.content_type.clone()),
+        },
+        None => (None, item.content_type.clone()),
+    };
     AddRequest {
-        file_name: item.file_name.clone(),
+        file_name: item.file_name.clone().or_else(|| item.media.as_ref().and_then(|m| m.title.clone())),
         referrer: item.referrer.clone(),
         headers: item.headers.clone(),
-        ..AddRequest::new(item.url.clone())
+        final_url: item.final_url.clone(),
+        first_url,
+        first_headers: item.first_headers.clone(),
+        method: item.method.clone(),
+        body,
+        content_type,
+        is_attachment: item.disposition,
+        media: item.media.as_ref().map(media_of),
+        route: route_from_item(item, settings),
+        ..AddRequest::new(url)
     }
 }
 
@@ -145,7 +207,15 @@ fn matches(i: &DownloadInfo, f: &ListFilter) -> bool {
 /// task, so the loop never blocks.
 pub async fn answer(engine: &Engine, host: &std::sync::Arc<dyn Host>, call: Call) {
     let reply = match &call.request {
-        Request::Ping => Reply { data: Some(json!({ "app": host.is_app() })), ..Reply::ok() },
+        Request::Ping => Reply {
+            data: Some(json!({
+                "app": host.is_app(),
+                "version": env!("CARGO_PKG_VERSION"),
+                "protocol": rdm_ipc::PROTOCOL,
+                "features": rdm_ipc::FEATURES,
+            })),
+            ..Reply::ok()
+        },
         Request::Show => {
             host.show();
             Reply::ok()
@@ -198,6 +268,7 @@ pub async fn answer(engine: &Engine, host: &std::sync::Arc<dyn Host>, call: Call
             return;
         }
         Request::Add { items, ask: false, options, source, by } => {
+            let settings = engine.settings();
             let mut ids = vec![];
             let mut errors = vec![];
             for item in items {
@@ -218,7 +289,7 @@ pub async fn answer(engine: &Engine, host: &std::sync::Arc<dyn Host>, call: Call
                         StartMode::Now
                     },
                     source: source_of(*source, by.clone()),
-                    ..request_of(item)
+                    ..request_of_with_settings(item, &settings)
                 };
                 match engine.add(req) {
                     Ok(id) => ids.push(id.0),
@@ -235,7 +306,7 @@ pub async fn answer(engine: &Engine, host: &std::sync::Arc<dyn Host>, call: Call
                 r
             }
         }
-        Request::Probe { item } => match engine.inspect(&request_of(item)).await {
+        Request::Probe { item } => match engine.inspect(&request_of_with_settings(item, &engine.settings())).await {
             Ok(p) => Reply::data(serde_json::to_value(&p).unwrap_or(Value::Null)),
             Err(e) => Reply::failed(reason::PROBE_FAILED, e.to_string()),
         },
@@ -359,6 +430,73 @@ pub async fn answer(engine: &Engine, host: &std::sync::Arc<dyn Host>, call: Call
             });
             return;
         }
+        Request::CatchSettings { set } => {
+            let mut s = engine.settings();
+            if let Some(patch) = set {
+                if let Some(v) = patch.on {
+                    s.catch.on = v;
+                }
+                if let Some(v) = patch.min_size_mb {
+                    s.catch.min_size_mb = v;
+                }
+                if let Some(v) = &patch.types {
+                    s.catch.types = v.clone();
+                }
+                if let Some(v) = &patch.exclude_sites {
+                    s.catch.exclude_sites = v.clone();
+                }
+                if let Some(v) = patch.ask_each {
+                    s.catch.ask_each = v;
+                }
+                if let Err(e) = engine.update_settings(s.clone()) {
+                    call.answer(engine_error(e)).await;
+                    return;
+                }
+            }
+            let c = engine.settings().catch;
+            Reply::data(json!({
+                "on": c.on,
+                "min_size_mb": c.min_size_mb,
+                "types": c.types,
+                "exclude_sites": c.exclude_sites,
+                "ask_each": c.ask_each || host.confirm_offers(),
+            }))
+        }
+        Request::Formats { item } => {
+            let engine = engine.clone();
+            let item = item.clone();
+            tokio::spawn(async move {
+                let req = request_of_with_settings(&item, &engine.settings());
+                let r = match engine.formats(&req).await {
+                    Ok(out) => Reply::data(serde_json::to_value(&out).unwrap_or(Value::Null)),
+                    Err(rdm_core::site::SiteError::NeedsComponent { size }) => {
+                        let mut rep = Reply::failed(reason::NEEDS_COMPONENT, reason::message(reason::NEEDS_COMPONENT));
+                        rep.data = Some(json!({ "component": "yt-dlp", "size": size }));
+                        rep
+                    }
+                    Err(rdm_core::site::SiteError::ComponentLoading { percent }) => {
+                        let mut rep = Reply::failed(reason::COMPONENT_LOADING, reason::message(reason::COMPONENT_LOADING));
+                        rep.data = Some(json!({ "percent": percent }));
+                        rep
+                    }
+                    Err(rdm_core::site::SiteError::Login(msg)) => Reply::failed(reason::LOGIN, msg),
+                    Err(rdm_core::site::SiteError::Blocked(msg)) => Reply::failed(reason::BLOCKED, msg),
+                    Err(rdm_core::site::SiteError::Unsupported(msg)) => Reply::failed(reason::UNSUPPORTED, msg),
+                    Err(rdm_core::site::SiteError::NotFound(msg)) => Reply::failed(reason::NOT_FOUND, msg),
+                    Err(rdm_core::site::SiteError::Timeout(msg)) => Reply::failed(reason::TIMEOUT, msg),
+                    Err(rdm_core::site::SiteError::Other(msg)) => Reply::failed(reason::ERROR, msg),
+                };
+                call.answer(r).await;
+            });
+            return;
+        }
+        Request::Component { action } => {
+            let st = match action {
+                rdm_ipc::ComponentAction::Status => engine.component_status(),
+                rdm_ipc::ComponentAction::Install => engine.install_component(),
+            };
+            Reply::data(serde_json::to_value(&st).unwrap_or(Value::Null))
+        }
     };
     call.answer(reply).await;
 }
@@ -453,6 +591,30 @@ async fn watch(engine: &Engine, call: Call, ids: Vec<u64>) {
     }
 }
 
+/// Builds a synthetic `FileProbe` from what the browser already observed (avoids
+/// double-hitting single-use links, POST endpoints, inline manifests, or page downloads).
+fn probe_from_browser(item: &Item, size: Option<u64>, settings: &rdm_core::Settings) -> rdm_core::FileProbe {
+    let raw = item
+        .file_name
+        .clone()
+        .or_else(|| item.media.as_ref().and_then(|m| m.title.clone()))
+        .unwrap_or_else(|| "download".into());
+    let name = rdm_core::sanitize_file_name(&raw);
+    let cat = rdm_core::category_for(&settings.categories, &name);
+    let folder = match cat {
+        Some(c) if settings.sort_by_type => settings.download_dir.join(&c.folder),
+        _ => settings.download_dir.clone(),
+    };
+    rdm_core::FileProbe {
+        file_name: name,
+        size: size.or(item.size),
+        resumable: !item.method.eq_ignore_ascii_case("POST"),
+        category: cat.map(|c| c.key.clone()).unwrap_or_else(|| "other".into()),
+        folder,
+        mime: item.mime.clone(),
+    }
+}
+
 /// A browser download: take it only when RDM really gets the same file.
 /// Returns the reply and the id of a download it added (not of one it
 /// continued with the fresh link).
@@ -465,34 +627,103 @@ async fn offer(
     ask: bool,
     source: rdm_ipc::Source,
 ) -> (Reply, Option<DownloadId>) {
+    let settings = engine.settings();
+    if source == rdm_ipc::Source::Download && !settings.catch.on {
+        return (Reply::declined(reason::DISABLED).with_error(reason::message(reason::DISABLED)), None);
+    }
     if let Some(why) = item.stays_in_browser() {
         return (Reply::declined(reason::UNSUPPORTED).with_error(why), None);
     }
-    let probe = match engine.inspect(&request_of(item)).await {
-        Ok(p) => p,
-        Err(e) => return (Reply::failed(reason::PROBE_FAILED, e.to_string()), None),
+    let browser_size = size.or(item.size);
+    let must_ask = ask || host.confirm_offers() || settings.catch.ask_each;
+    let req_base = request_of_with_settings(item, &settings);
+
+    // Avoid needless extra HTTP requests (F-11, F-29):
+    // - Never probe POST (would execute a form submission twice).
+    // - Never HTTP-probe inline manifests, dual-file media, or watch pages (`kind: "page"`).
+    // - For browser-caught downloads where the browser already validated the response
+    //   (`disposition`, `size`, `file_name`, or `final_url` present), skip the duplicate probe
+    //   so single-use signed download URLs are not consumed before the real download starts.
+    let skip_probe = item.method.eq_ignore_ascii_case("POST")
+        || item.media.as_ref().is_some_and(|m| {
+            m.manifest.is_some()
+                || m.audio_url.is_some()
+                || matches!(m.kind, rdm_ipc::MediaKind::Page | rdm_ipc::MediaKind::Hls | rdm_ipc::MediaKind::Dash)
+        })
+        || (source == rdm_ipc::Source::Download
+            && (item.disposition || browser_size.is_some() || item.file_name.is_some() || item.final_url.is_some()));
+
+    let (probe, etag, target_url) = if skip_probe {
+        let html_file = item.mime.as_deref().is_some_and(|m| m.starts_with("text/html"));
+        let wants_htm = item.disposition
+            || item.file_name.as_deref().is_some_and(|n| {
+                let l = n.to_ascii_lowercase();
+                l.ends_with(".htm") || l.ends_with(".html")
+            })
+            || item.url.to_ascii_lowercase().contains(".htm");
+        if html_file && !wants_htm && item.media.is_none() {
+            return (Reply::failed(reason::NOT_A_FILE, "the link gives a web page here"), None);
+        }
+        (probe_from_browser(item, browser_size, &settings), None, req_base.url.clone())
+    } else {
+        // Probe final_url first; if distinct and probe fails, try first_url/url once.
+        let detailed = match engine.inspect_detailed(&req_base).await {
+            Ok(d) => d,
+            Err(e) => {
+                if let Some(fb_url) = req_base.first_url.as_deref().filter(|u| *u != req_base.url.as_str()) {
+                    let fb_req = AddRequest {
+                        headers: if req_base.first_headers.is_empty() {
+                            req_base.headers.clone()
+                        } else {
+                            req_base.first_headers.clone()
+                        },
+                        ..AddRequest { url: fb_url.to_string(), ..req_base.clone() }
+                    };
+                    match engine.inspect_detailed(&fb_req).await {
+                        Ok(d) => d,
+                        Err(_) => return (Reply::failed(reason::PROBE_FAILED, e.to_string()), None),
+                    }
+                } else {
+                    return (Reply::failed(reason::PROBE_FAILED, e.to_string()), None);
+                }
+            }
+        };
+        // F-11: Compressed responses (gzip/br/zstd) have smaller browser size than identity probe size.
+        if !item.compressed
+            && let (Some(a), Some(b)) = (browser_size, detailed.probe.size)
+            && b < a
+        {
+            return (
+                Reply::failed(reason::MISMATCH, format!("the browser got {a} bytes, RDM would get {b}")),
+                None,
+            );
+        }
+        // F-29: Allow text/html when it is a real Content-Disposition attachment or .html file.
+        let probe_html = detailed.probe.mime.as_deref().is_some_and(|m| m.starts_with("text/html"));
+        let name_is_html = {
+            let l = detailed.probe.file_name.to_ascii_lowercase();
+            l.ends_with(".html") || l.ends_with(".htm")
+        };
+        if probe_html && !item.disposition && !detailed.is_attachment && !name_is_html && !item.url.to_ascii_lowercase().contains(".htm") {
+            return (Reply::failed(reason::NOT_A_FILE, "the link gives a web page here"), None);
+        }
+        (detailed.probe, detailed.etag, detailed.final_url)
     };
-    if let (Some(a), Some(b)) = (size, probe.size)
-        && a != b
+
+    // F-23: A fresh link continues an existing waiting download ONLY when name + positive size
+    // (or strong ETag) AND host/site match. Never hijacks unrelated paused files or POSTs.
+    if !item.method.eq_ignore_ascii_case("POST")
+        && item.media.is_none()
+        && let Some(id) = engine.find_link_target_for(&target_url, &probe.file_name, probe.size, etag.as_deref())
     {
-        return (Reply::failed(reason::MISMATCH, format!("the browser got {a} bytes, RDM would get {b}")), None);
-    }
-    if probe.mime.as_deref().is_some_and(|m| m.starts_with("text/html")) && !item.url.to_lowercase().contains(".htm") {
-        return (Reply::failed(reason::NOT_A_FILE, "the link gives a web page here"), None);
-    }
-    // A fresh link for a download that waits for one continues it (only for auto-caught downloads,
-    // or when both sizes match, so picking a video from a page doesn't hijack an unrelated paused file).
-    if (source == rdm_ipc::Source::Download || probe.size.is_some())
-        && let Some(id) = engine.find_link_target(&probe.file_name, probe.size)
-        && (source == rdm_ipc::Source::Download || engine.get(id).and_then(|i| i.total) == probe.size)
-    {
-        return match engine.refresh_link(id, request_of(item)) {
+        return match engine.refresh_link(id, req_base) {
             Ok(()) => (Reply::taken(vec![id.0]), None),
             Err(e) => (engine_error(e), None),
         };
     }
-    let base = AddRequest { source: source_of(source, None), ..request_of(item) };
-    let req = if ask || host.confirm_offers() {
+
+    let base = AddRequest { source: source_of(source, None), ..req_base };
+    let req = if must_ask {
         let q = Ask {
             items: vec![item.clone()],
             source,

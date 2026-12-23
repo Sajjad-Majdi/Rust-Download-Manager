@@ -1,7 +1,7 @@
 use std::time::Duration;
 
-use reqwest::header::{ACCEPT_ENCODING, HeaderMap, HeaderName, HeaderValue, IF_RANGE, RANGE, REFERER};
-use reqwest::{Client, Proxy, RequestBuilder};
+use reqwest::header::{ACCEPT_ENCODING, CONTENT_TYPE, HeaderMap, HeaderName, HeaderValue, IF_RANGE, RANGE, REFERER};
+use reqwest::{Client, Method, Proxy, RequestBuilder, Url};
 
 use crate::config::{ProxyConfig, Settings};
 
@@ -11,6 +11,17 @@ pub(crate) fn build_client(s: &Settings) -> Result<Client, String> {
         .connect_timeout(Duration::from_secs(20))
         .pool_idle_timeout(Duration::from_secs(30))
         .tcp_nodelay(true);
+    // Honor SSL_CERT_FILE (e.g. corporate / local proxy CA bundle) with native-tls.
+    if let Ok(ca_path) = std::env::var("SSL_CERT_FILE")
+        && !ca_path.trim().is_empty()
+        && let Ok(pem) = std::fs::read(&ca_path)
+    {
+        for cert in parse_pem_certs(&pem) {
+            if let Ok(c) = reqwest::Certificate::from_pem(&cert) {
+                b = b.add_root_certificate(c);
+            }
+        }
+    }
     b = match &s.proxy {
         ProxyConfig::System => b,
         ProxyConfig::None => b.no_proxy(),
@@ -21,25 +32,100 @@ pub(crate) fn build_client(s: &Settings) -> Result<Client, String> {
     b.build().map_err(|e| e.to_string())
 }
 
-/// Headers from the browser that are safe and useful to forward.
-fn forwardable(name: &str) -> bool {
-    matches!(
-        name.to_ascii_lowercase().as_str(),
-        "cookie" | "user-agent" | "authorization" | "origin" | "accept-language" | "accept"
-    )
+fn parse_pem_certs(pem: &[u8]) -> Vec<Vec<u8>> {
+    const BEGIN: &[u8] = b"-----BEGIN CERTIFICATE-----";
+    const END: &[u8] = b"-----END CERTIFICATE-----";
+    let mut out = Vec::new();
+    let mut rest = pem;
+    while let Some(s) = rest.windows(BEGIN.len()).position(|w| w == BEGIN) {
+        rest = &rest[s..];
+        let Some(e) = rest.windows(END.len()).position(|w| w == END) else { break };
+        let block_end = e + END.len();
+        out.push(rest[..block_end].to_vec());
+        rest = &rest[block_end..];
+    }
+    out
 }
 
-pub(crate) fn request(
+/// True when `a` and `b` share scheme, host, and effective port.
+pub(crate) fn same_origin(a: &str, b: &str) -> bool {
+    match (Url::parse(a), Url::parse(b)) {
+        (Ok(a), Ok(b)) => {
+            a.scheme().eq_ignore_ascii_case(b.scheme())
+                && a.host_str().map(str::to_ascii_lowercase) == b.host_str().map(str::to_ascii_lowercase)
+                && a.port_or_known_default() == b.port_or_known_default()
+        }
+        _ => false,
+    }
+}
+
+/// Headers from the browser that are safe and useful to forward (F-10).
+/// Forwards custom headers (`X-*`, `Client-ID`, `Sec-Fetch-*`, ...) while
+/// blocking hop-by-hop/client-owned headers and stripping credentials
+/// (`Cookie`, `Authorization`) on cross-origin requests.
+pub(crate) fn forwardable(name: &str, cross_origin: bool) -> bool {
+    let n = name.to_ascii_lowercase();
+    if cross_origin && matches!(n.as_str(), "cookie" | "authorization" | "proxy-authorization") {
+        return false;
+    }
+    !(matches!(
+        n.as_str(),
+        "host"
+            | "connection"
+            | "keep-alive"
+            | "content-length"
+            | "content-type"
+            | "transfer-encoding"
+            | "te"
+            | "trailer"
+            | "upgrade"
+            | "expect"
+            | "range"
+            | "if-range"
+            | "if-match"
+            | "if-none-match"
+            | "if-modified-since"
+            | "if-unmodified-since"
+            | "accept-encoding"
+            | "priority"
+            | "proxy-authorization"
+            | "proxy-connection"
+            | "cache-control"
+            | "pragma"
+            | "referer"
+    ) || n.starts_with(':')
+        || n.starts_with("proxy-"))
+}
+
+pub(crate) fn request_with_origin(
     client: &Client,
     url: &str,
     headers: &[(String, String)],
     referrer: Option<&str>,
     range: Option<(u64, Option<u64>)>,
     if_range: Option<&str>,
+    origin_url: Option<&str>,
 ) -> RequestBuilder {
+    request_full(client, "GET", url, headers, referrer, range, if_range, origin_url, None, None)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn request_full(
+    client: &Client,
+    method: &str,
+    url: &str,
+    headers: &[(String, String)],
+    referrer: Option<&str>,
+    range: Option<(u64, Option<u64>)>,
+    if_range: Option<&str>,
+    origin_url: Option<&str>,
+    body: Option<&[u8]>,
+    content_type: Option<&str>,
+) -> RequestBuilder {
+    let cross_origin = origin_url.is_some_and(|o| !same_origin(o, url));
     let mut map = HeaderMap::new();
     for (k, v) in headers {
-        if !forwardable(k) {
+        if !forwardable(k, cross_origin) {
             continue;
         }
         if let (Ok(k), Ok(v)) = (HeaderName::from_bytes(k.as_bytes()), HeaderValue::from_str(v)) {
@@ -61,7 +147,18 @@ pub(crate) fn request(
             map.insert(IF_RANGE, ir);
         }
     }
-    client.get(url).headers(map)
+    let is_post = method.eq_ignore_ascii_case("POST");
+    if is_post
+        && let Some(ct) = content_type.and_then(|c| HeaderValue::from_str(c).ok())
+    {
+        map.insert(CONTENT_TYPE, ct);
+    }
+    let m = if is_post { Method::POST } else { Method::GET };
+    let mut rb = client.request(m, url).headers(map);
+    if is_post {
+        rb = rb.body(body.unwrap_or_default().to_vec());
+    }
+    rb
 }
 
 /// `Content-Range: bytes 0-99/1000` -> `(0, 99, Some(1000))`.

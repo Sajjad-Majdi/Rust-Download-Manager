@@ -278,8 +278,86 @@ async fn live_and_drm_lists_are_refused() {
     let drm = e.add(AddRequest::new(format!("{base}/x/drm.mpd"))).unwrap();
     let a = wait_for(&e, live, 20, |i| i.status == Status::Failed).await;
     let b = wait_for(&e, drm, 20, |i| i.status == Status::Failed).await;
-    assert!(a.error.unwrap_or_default().contains("live"));
-    assert!(b.error.unwrap_or_default().contains("protected"));
+    assert!(a.error.unwrap_or_default().to_lowercase().contains("live"));
+    assert!(b.error.unwrap_or_default().to_lowercase().contains("protected"));
+    e.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn multi_period_dash_joins_all_periods() {
+    let root = temp_dir("dash-multiperiod");
+    let mut f = HashMap::new();
+    let mpd = r#"<?xml version="1.0"?>
+<MPD type="static" mediaPresentationDuration="PT8S">
+  <Period start="PT0S" duration="PT4S">
+    <AdaptationSet mimeType="video/mp4">
+      <SegmentTemplate timescale="1000" duration="2000" startNumber="1" initialization="p1/vinit.mp4" media="p1/v$Number$.m4s"/>
+      <Representation id="v" bandwidth="2000000" height="720"/>
+    </AdaptationSet>
+    <AdaptationSet mimeType="audio/mp4">
+      <SegmentTemplate timescale="48000" duration="96000" startNumber="1" initialization="p1/ainit.mp4" media="p1/a$Number$.m4s"/>
+      <Representation id="a" bandwidth="128000"/>
+    </AdaptationSet>
+  </Period>
+  <Period start="PT4S" duration="PT4S">
+    <AdaptationSet mimeType="video/mp4">
+      <SegmentTemplate timescale="1000" duration="2000" startNumber="1" initialization="p2/vinit.mp4" media="p2/v$Number$.m4s"/>
+      <Representation id="v" bandwidth="2000000" height="720"/>
+    </AdaptationSet>
+    <AdaptationSet mimeType="audio/mp4">
+      <SegmentTemplate timescale="48000" duration="96000" startNumber="1" initialization="p2/ainit.mp4" media="p2/a$Number$.m4s"/>
+      <Representation id="a" bandwidth="128000"/>
+    </AdaptationSet>
+  </Period>
+</MPD>"#;
+    f.insert("/m/multi.mpd".into(), mpd.as_bytes().to_vec());
+    f.insert("/m/p1/vinit.mp4".into(), mp4::init(1, 1000, b"vide", 0));
+    f.insert("/m/p1/ainit.mp4".into(), mp4::init(1, 48000, b"soun", 0));
+    for i in 1..=2 {
+        f.insert(format!("/m/p1/v{i}.m4s"), mp4::fragment(1, i, (i - 1) as u64 * 2000, &payload("P", i as usize, 1000), None));
+        f.insert(format!("/m/p1/a{i}.m4s"), mp4::fragment(1, i, (i - 1) as u64 * 96000, &payload("Q", i as usize, 1000), None));
+        f.insert(format!("/m/p2/v{i}.m4s"), mp4::fragment(1, i, (i - 1) as u64 * 2000, &payload("R", i as usize, 1000), None));
+        f.insert(format!("/m/p2/a{i}.m4s"), mp4::fragment(1, i, (i - 1) as u64 * 96000, &payload("S", i as usize, 1000), None));
+    }
+    let base = serve(site(f, 0));
+    let e = engine(&root, |_| {});
+    let id = e.add(AddRequest { file_name: Some("Show 2.5".into()), ..AddRequest::new(format!("{base}/m/multi.mpd")) }).unwrap();
+    let info = wait_for(&e, id, 20, done).await;
+    assert_eq!(info.status, Status::Completed, "{:?}", info.error);
+    let path = info.path.unwrap();
+    assert_eq!(path.file_name().unwrap(), "Show 2.5.mp4");
+    let out = std::fs::read(&path).unwrap();
+    let desc = mp4_describe(&out).unwrap();
+    assert_eq!(desc.matches("moof").count(), 8, "{desc}");
+    assert_eq!(tags(&out).len(), 8);
+    assert!(tags(&out).iter().any(|t| t.starts_with('R')) && tags(&out).iter().any(|t| t.starts_with('S')));
+    e.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn mismatched_dash_containers_refused_before_downloading_segments() {
+    let root = temp_dir("dash-mismatch");
+    let mut f = HashMap::new();
+    let mpd = r#"<MPD type="static" mediaPresentationDuration="PT4S"><Period>
+      <AdaptationSet mimeType="video/webm">
+        <SegmentTemplate timescale="1000" duration="2000" startNumber="1" initialization="vi.webm" media="v$Number$.webm"/>
+        <Representation id="vw" bandwidth="1000000" height="720"/>
+      </AdaptationSet>
+      <AdaptationSet mimeType="audio/mp4">
+        <SegmentTemplate timescale="48000" duration="96000" startNumber="1" initialization="ai.mp4" media="a$Number$.m4s"/>
+        <Representation id="am" bandwidth="128000"/>
+      </AdaptationSet>
+    </Period></MPD>"#;
+    f.insert("/x/mix.mpd".into(), mpd.as_bytes().to_vec());
+    let s = site(f, 0);
+    let base = serve(s.clone());
+    let e = engine(&root, |_| {});
+    let id = e.add(AddRequest::new(format!("{base}/x/mix.mpd"))).unwrap();
+    let info = wait_for(&e, id, 20, |i| i.status == Status::Failed).await;
+    assert!(info.error.unwrap_or_default().to_lowercase().contains("format"));
+    // Refused BEFORE fetching any video/audio init or segment!
+    let hits = s.hits.lock().unwrap().clone();
+    assert_eq!(hits, vec!["/x/mix.mpd".to_string()]);
     e.shutdown().await;
 }
 
