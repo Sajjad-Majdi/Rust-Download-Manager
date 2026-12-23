@@ -1,6 +1,10 @@
 {
-  "downloadLinks": { "message": "Download links" },
-  "readingQualities": { "message": "Reading the qualities…" },
+  "downloadLinks": {
+    "message": "Download links"
+  },
+  "readingQualities": {
+    "message": "Reading the qualities…"
+  },
   "extName": {
     "message": "RDM – download manager"
   },
@@ -65,7 +69,7 @@
     "message": "RDM didn't answer"
   },
   "filtersTitle": {
-    "message": "Filters"
+    "message": "Download settings"
   },
   "minSize": {
     "message": "Smallest file to catch"
@@ -148,8 +152,12 @@
   "checkingMore": {
     "message": "Checking more qualities…"
   },
-  "onlyInBrowser": { "message": "This address works only inside the page" },
-  "bestQuality": { "message": "Best quality" },
+  "onlyInBrowser": {
+    "message": "This address works only inside the page"
+  },
+  "bestQuality": {
+    "message": "Best quality"
+  },
   "probeFailed": {
     "message": "Couldn't read the video link"
   },
@@ -227,18 +235,6 @@
   },
   "catchIncognitoHint": {
     "message": "Uses the Incognito window's own cookies only."
-  },
-  "pauseTab": {
-    "message": "Pause on this tab"
-  },
-  "resumeTab": {
-    "message": "Resume on this tab"
-  },
-  "excludeThisSite": {
-    "message": "Exclude this site"
-  },
-  "siteExcluded": {
-    "message": "Site excluded"
   },
   "fixConnection": {
     "message": "How to fix"

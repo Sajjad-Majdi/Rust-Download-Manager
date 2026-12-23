@@ -74,6 +74,9 @@
 
   // ───── 1. YouTube (uses engine `formats` request with kind:"page") ─────
 
+  const CARD_LINKS = 'a[href*="/watch?v="], a[href*="/shorts/"]';
+  const PREVIEW = "ytd-video-preview, #inline-preview-player, #video-preview";
+
   const youtube = {
     name: "youtube",
     matches(url) {
@@ -101,18 +104,46 @@
       }
       return best;
     },
+    // The card under the mouse: its thumbnail link. It is there before any hover preview, and under one that plays.
+    cardAt(doc, x, y) {
+      if (!doc || typeof doc.elementsFromPoint !== "function") return null;
+      let preview = null;
+      for (const el of doc.elementsFromPoint(x, y)) {
+        if (!el.closest) continue;
+        const pv = el.closest(PREVIEW);
+        if (pv) {
+          preview = preview || pv;
+          continue;
+        }
+        if (el.closest("#movie_player, #shorts-player")) return null; // the page's own player: as on any site
+        const a = el.closest(CARD_LINKS);
+        if (!a || !a.querySelector("img, yt-image, yt-thumbnail-view-model, ytd-thumbnail")) continue;
+        const r = a.getBoundingClientRect();
+        if (r.width < 160 || r.height < 90 || x < r.left || x > r.right || y < r.top || y > r.bottom) continue;
+        const w = this.linkVideo(a);
+        if (w) return { el: a, videoId: w.videoId };
+      }
+      // the preview hides its card from the hit test: it names its own video
+      const w = preview && this.linkVideo(preview.querySelector(CARD_LINKS));
+      return w ? { el: preview, videoId: w.videoId } : null;
+    },
+    linkVideo(a) {
+      try {
+        return a ? this.watchUrl(new URL(a.getAttribute("href"), "https://www.youtube.com/").href) : null;
+      } catch {
+        return null;
+      }
+    },
     // The video of the card or hover preview `el` plays in. The main player has none: there the page's address counts.
     cardUrl(el) {
       if (!el || typeof el.closest !== "function") return null;
-      const LINKS = 'a[href*="/watch?v="], a[href*="/shorts/"]';
-      const read = (a) => {
-        try {
-          return this.watchUrl(new URL(a.getAttribute("href"), "https://www.youtube.com/").href);
-        } catch {
-          return null;
-        }
-      };
-      if (el.closest("#movie_player, #shorts-player") && !el.closest("ytd-video-preview, #inline-preview-player, #video-preview")) return null;
+      const LINKS = CARD_LINKS;
+      const read = (a) => this.linkVideo(a);
+      if (el.matches && el.matches(PREVIEW)) {
+        const inside = read(el.querySelector(LINKS));
+        if (inside) return inside;
+      }
+      if (el.closest("#movie_player, #shorts-player") && !el.closest(PREVIEW)) return null;
       const own = el.closest("a[href]");
       if (own && read(own)) return read(own);
       let p = el.parentElement;

@@ -22,22 +22,10 @@
     <p id="media-empty" class="muted fade" data-i18n="mediaEmpty"></p>
   </section>
 
-  <label class="row" data-i18n-title="catchHint">
-    <span>
-      <span data-i18n="catchDownloads"></span>
-    </span>
-    <input type="checkbox" id="catch" role="switch">
-  </label>
-
   <label class="row" id="button-row" hidden>
     <span data-i18n="buttonHere"></span>
     <input type="checkbox" id="button-site" role="switch">
   </label>
-
-  <div id="tab-actions" class="tab-actions" hidden>
-    <button type="button" id="pause-tab" class="ghost sm"><span class="txt" data-i18n="pauseTab"></span></button>
-    <button type="button" id="exclude-site" class="ghost sm"><span class="txt" data-i18n="excludeThisSite"></span></button>
-  </div>
 
   <section id="filters" class="filters">
     <button type="button" id="filters-toggle" class="disclosure" aria-expanded="false" aria-controls="filters-body">
@@ -47,6 +35,14 @@
     </button>
     <div id="filters-body" class="collapse">
       <div class="collapse-inner">
+        <label class="sub-toggle first" data-i18n-title="catchHint">
+          <span>
+            <span data-i18n="catchDownloads"></span>
+          </span>
+          <input type="checkbox" id="catch" role="switch">
+        </label>
+
+        <div id="catch-rules">
         <div class="field" id="f-min">
           <label for="min-size" data-i18n="minSize"></label>
           <div class="box">
@@ -83,6 +79,7 @@
           </span>
           <input type="checkbox" id="catch-incognito" role="switch">
         </label>
+        </div>
 
         <label class="sub-toggle">
           <span>

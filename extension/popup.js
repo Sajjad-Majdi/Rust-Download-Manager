@@ -98,53 +98,19 @@ $("status-help").addEventListener("click", () => {
   chrome.tabs.create({ url });
 });
 
-// ───── Per-tab pause & per-site exclude ─────
+// ───── The video button on this site: one switch, kept for the site and not for the tab ─────
 
-let activeTab = null;
-
-async function initTabActions(tab) {
-  activeTab = tab;
-  const bar = $("tab-actions");
-  if (!tab || tab.id == null || !/^https?:/i.test(tab.url || "")) {
-    bar.hidden = true;
-    return;
-  }
-  const st = (await safeSend({ type: "tab-state", tabId: tab.id, url: tab.url })) || {};
-  if (!st.host) {
-    bar.hidden = true;
-    return;
-  }
-  bar.hidden = false;
-  const btnBox = $("button-site");
-  const bs = (await safeSend({ type: "button-site", host: st.host })) || {};
-  btnBox.checked = !bs.off;
+async function initSiteSwitch(tab) {
+  let host = "";
+  try {
+    if (/^https?:/i.test((tab && tab.url) || "")) host = new URL(tab.url).hostname.toLowerCase();
+  } catch {}
+  if (!host) return;
+  const sw = $("button-site");
+  const state = (await safeSend({ type: "button-site", host })) || {};
+  sw.checked = !state.off;
   $("button-row").hidden = false;
-  btnBox.onchange = () => safeSend({ type: "button-site", host: st.host, off: !btnBox.checked });
-  const pauseBtn = $("pause-tab");
-  const exBtn = $("exclude-site");
-  const renderPause = (paused) => {
-    pauseBtn.classList.toggle("active", !!paused);
-    swapText(pauseBtn.querySelector(".txt"), t(paused ? "resumeTab" : "pauseTab"));
-  };
-  const renderEx = (excluded) => {
-    exBtn.disabled = !!excluded;
-    swapText(exBtn.querySelector(".txt"), t(excluded ? "siteExcluded" : "excludeThisSite"));
-  };
-  renderPause(st.paused);
-  renderEx(st.excluded);
-
-  pauseBtn.onclick = async () => {
-    const next = !pauseBtn.classList.contains("active");
-    const r = await safeSend({ type: "tab-pause", tabId: tab.id, url: tab.url, paused: next });
-    renderPause(r && r.paused);
-  };
-  exBtn.onclick = async () => {
-    const r = await safeSend({ type: "exclude-site", host: st.host });
-    if (r && r.ok) {
-      renderEx(true);
-      await loadSettings();
-    }
-  };
+  sw.onchange = () => safeSend({ type: "button-site", host, off: !sw.checked });
 }
 
 // ───── Media on this page (including YouTube page formats + honest unsupported rows + inline errors) ─────
@@ -337,7 +303,7 @@ function buildQualityButtons(qs, tab, li, baseTitle) {
 
 async function media() {
   const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
-  initTabActions(tab);
+  initSiteSwitch(tab);
   const list = $("media");
   list.replaceChildren();
 
@@ -354,10 +320,13 @@ async function media() {
   const unsupportedOnly = !playable.length && rawMedia.some((m) => m.unsupported);
 
   if (unsupportedOnly) {
+    const u = rawMedia.find((m) => m.unsupported).unsupported;
+    // The previews of a YouTube feed: their videos come from the button on them, there is nothing to say here.
+    $("media-section").hidden = u === "ump";
+    if (u === "ump") return;
     $("media-empty").hidden = true;
     const li = document.createElement("li");
     li.className = "info-row";
-    const u = rawMedia[0].unsupported;
     li.textContent = u === "telegram_mtproto" ? t("telegramUnsupported") : t("unsupportedStream");
     list.append(li);
     return;
@@ -459,7 +428,6 @@ async function qualityButtons(m, tab, li, single, small, cleanName) {
 // ───── Catch switch and filters ─────
 
 const box = $("catch");
-const filters = $("filters");
 const minSize = $("min-size");
 const fileTypes = $("file-types");
 const sites = $("exclude-sites");
@@ -476,7 +444,7 @@ function markText(el) {
 }
 
 function setEnabled(on) {
-  filters.classList.toggle("dim", !on);
+  $("catch-rules").classList.toggle("dim", !on);
   for (const el of fields) el.disabled = !on;
   $("reset-types").disabled = !on;
   catchIncognito.disabled = !on;

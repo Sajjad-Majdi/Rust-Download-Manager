@@ -1,6 +1,10 @@
 {
-  "downloadLinks": { "message": "دانلود لینک‌ها" },
-  "readingQualities": { "message": "در حال خواندن کیفیت‌ها…" },
+  "downloadLinks": {
+    "message": "دانلود لینک‌ها"
+  },
+  "readingQualities": {
+    "message": "در حال خواندن کیفیت‌ها…"
+  },
   "extName": {
     "message": "RDM – دانلود منیجر"
   },
@@ -65,7 +69,7 @@
     "message": "RDM جواب نداد"
   },
   "filtersTitle": {
-    "message": "فیلترها"
+    "message": "تنظیمات دانلود"
   },
   "minSize": {
     "message": "کوچک‌ترین فایلی که گرفته شود"
@@ -148,8 +152,12 @@
   "checkingMore": {
     "message": "در حال بررسی کیفیت‌های بیشتر…"
   },
-  "onlyInBrowser": { "message": "این نشانی فقط داخل خود صفحه کار می‌کند" },
-  "bestQuality": { "message": "بهترین کیفیت" },
+  "onlyInBrowser": {
+    "message": "این نشانی فقط داخل خود صفحه کار می‌کند"
+  },
+  "bestQuality": {
+    "message": "بهترین کیفیت"
+  },
   "probeFailed": {
     "message": "خواندن لینک ویدیو نشد"
   },
@@ -227,18 +235,6 @@
   },
   "catchIncognitoHint": {
     "message": "فقط از کوکی‌های همان پنجره ناشناس استفاده می‌کند."
-  },
-  "pauseTab": {
-    "message": "توقف در این تب"
-  },
-  "resumeTab": {
-    "message": "ادامه در این تب"
-  },
-  "excludeThisSite": {
-    "message": "استثنا کردن این سایت"
-  },
-  "siteExcluded": {
-    "message": "این سایت استثنا شد"
   },
   "fixConnection": {
     "message": "راهنمای رفع مشکل"

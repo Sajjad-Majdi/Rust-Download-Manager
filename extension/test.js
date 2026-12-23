@@ -85,6 +85,24 @@ test("YouTube: a card's or preview's own video counts, not the page's", () => {
   assert.equal(RDMSites.resolve(main, "https://www.youtube.com/watch?v=BBBBBBBBBBB", "x").videoId, "BBBBBBBBBBB");
 });
 
+test("YouTube: the card under the mouse is found by its picture, before and under a preview", () => {
+  const box = { left: 0, top: 0, right: 300, bottom: 170, width: 300, height: 170 };
+  const thumb = { getAttribute: () => "/watch?v=AAAAAAAAAAA", querySelector: () => ({}), getBoundingClientRect: () => box };
+  const img = { closest: (s) => (s.includes("/watch?v=") ? thumb : null) };
+  const titleLink = { getAttribute: () => "/watch?v=AAAAAAAAAAA", querySelector: () => null };
+  const text = { closest: (s) => (s.includes("/watch?v=") ? titleLink : null) };
+  const preview = { querySelector: () => ({ getAttribute: () => "/watch?v=CCCCCCCCCCC" }) };
+  const layer = { closest: (s) => (s.includes("ytd-video-preview") ? preview : null) };
+  const player = { closest: (s) => (s.includes("#movie_player") && !s.includes("preview") ? {} : null) };
+  const yt = RDMSites.match("https://www.youtube.com/");
+  const at = (...els) => yt.cardAt({ elementsFromPoint: () => els }, 50, 50);
+  assert.deepEqual(at(img), { el: thumb, videoId: "AAAAAAAAAAA" });
+  assert.equal(at(layer, img).el, thumb);
+  assert.deepEqual(at(layer), { el: preview, videoId: "CCCCCCCCCCC" });
+  assert.equal(at(text), null);
+  assert.equal(at(player, img), null);
+});
+
 test("YouTube: the page's own list gives one row per height, H.264 first, with the sound counted in", () => {
   const f = (h, mime, len, more = {}) => ({ w: (h * 16) / 9, h, fps: 30, mime, len, rate: len, ...more });
   const info = {

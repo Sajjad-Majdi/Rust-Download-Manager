@@ -319,6 +319,8 @@
   // ───── Hidden by the user: for one player, or for the whole site ─────
 
   const dismissed = new WeakSet();
+  const dismissedIds = new Set(); // the cards of a feed share one preview player: there the video's id counts
+  const cardIds = new WeakMap(); // card element -> the video it showed when the mouse came onto it
   let siteOff = false;
   // the site in the address bar counts, also for a player in an iframe
   const siteHost = (() => {
@@ -342,6 +344,7 @@
   function openHideMenu() {
     closePanel();
     open = true;
+    pinHere();
     const row = (icon, text, run) => {
       const b = document.createElement("button");
       b.type = "button";
@@ -360,7 +363,9 @@
     };
     panel.replaceChildren(
       row(ICONS.hide(), t("hideThisVideo"), () => {
-        if (target) dismissed.add(target);
+        const id = target && cardIds.get(target);
+        if (id) dismissedIds.add(id);
+        else if (target) dismissed.add(target);
         hide(true);
       }),
       row(ICONS.off(), chrome.i18n.getMessage("neverOnSite", [siteHost]) || siteHost, async () => {
@@ -554,6 +559,7 @@
 
   function show(el) {
     if (!el || siteOff || dismissed.has(el)) return;
+    if (dismissedIds.has(cardIds.get(el))) return target ? hide(false) : undefined;
     clearTimeout(hideTimer);
     if (!mountHost()) return;
     if (target !== el) {
@@ -598,7 +604,11 @@
     }
   }
 
-  addEventListener("scroll", place, { passive: true, capture: true, signal: ac.signal });
+  const onScroll = () => {
+    place();
+    relook();
+  };
+  addEventListener("scroll", onScroll, { passive: true, capture: true, signal: ac.signal });
   addEventListener("resize", place, { passive: true, signal: ac.signal });
 
   const onFsChange = () => {
@@ -798,6 +808,55 @@
     return best;
   }
 
+  // On a feed the button belongs to the card, which is there at once, and not to the preview that starts later.
+  function targetAt(x, y) {
+    const site = S && typeof S.match === "function" ? S.match(location.href) : null;
+    if (site && typeof site.cardAt === "function" && !getFullscreenElement()) {
+      let card = null;
+      try {
+        card = site.cardAt(document, x, y);
+      } catch {}
+      if (card) {
+        // the preview has come over the card: still the same place and video
+        if (target && target.isConnected && target !== card.el && cardIds.get(target) === card.videoId) {
+          const r = target.getBoundingClientRect();
+          if (x >= r.left && x <= r.right && y >= r.top && y <= r.bottom) return target;
+        }
+        cardIds.set(card.el, card.videoId);
+        return card.el;
+      }
+    }
+    return playerAt(x, y);
+  }
+
+  function look(x, y) {
+    const el = targetAt(x, y);
+    mouse = { x, y };
+    const onUi = host.matches(":hover");
+    if (leftFrom && !onUi) tellLeft(document.elementFromPoint(x, y));
+    if (onUi || nearButton(x, y)) {
+      clearTimeout(hideTimer);
+      pill.classList.add("on");
+      if (!onUi) armFsIdle();
+      return;
+    }
+    // an open list stays until it is closed, and no other video gets a button meanwhile
+    if (open || busy) return;
+    if (el) show(el);
+    else if (target) hide(false);
+  }
+
+  // The page changed under a resting mouse (a video started, the page scrolled): look again.
+  let relookQueued = false;
+  function relook() {
+    if (relookQueued || pending || mouse.x < 0 || getFullscreenElement()) return;
+    relookQueued = true;
+    requestAnimationFrame(() => {
+      relookQueued = false;
+      if (!pending && mouse.x >= 0) look(mouse.x, mouse.y);
+    });
+  }
+
   // Reactive discovery of dynamic and shadow-DOM players via media lifecycle events.
   for (const ev of ["loadedmetadata", "play", "playing", "emptied", "durationchange"]) {
     document.addEventListener(
@@ -808,6 +867,7 @@
         if (isPlayer(el)) {
           trackedPlayers.add(el);
           reportEl(el);
+          if (ev === "loadedmetadata" || ev === "playing") relook();
         }
       },
       { capture: true, passive: true, signal: ac.signal }
@@ -841,24 +901,13 @@
         if (!pending) return;
         const { x, y } = pending;
         pending = null;
-        const el = playerAt(x, y);
-        mouse = { x, y };
-        const onUi = host.matches(":hover");
-        if (leftFrom && !onUi) tellLeft(document.elementFromPoint(x, y));
-        if (onUi || nearButton(x, y)) {
-          clearTimeout(hideTimer);
-          pill.classList.add("on");
-          if (!onUi) armFsIdle();
-          return;
-        }
-        // an open list stays until it is closed, and no other video gets a button meanwhile
-        if (open || busy) return;
-        if (el) show(el);
-        else if (target) hide(false);
+        look(x, y);
       });
     },
     { passive: true, capture: true, signal: ac.signal }
   );
+
+  document.addEventListener("mouseleave", () => (mouse = { x: -1, y: -1 }), { signal: ac.signal });
 
   // Touch tap support (F-36).
   document.addEventListener(
@@ -866,7 +915,7 @@
     (e) => {
       if (open && !e.composedPath().includes(host)) closeAll();
       if (e.pointerType === "touch" && !e.composedPath().includes(host)) {
-        const el = playerAt(e.clientX, e.clientY);
+        const el = targetAt(e.clientX, e.clientY);
         if (el) show(el);
       }
     },
@@ -893,6 +942,7 @@
   );
 
   function sourcesOf(el) {
+    if (!isPlayer(el)) return []; // the card of a feed
     const list = [
       el.currentSrc,
       el.src,
