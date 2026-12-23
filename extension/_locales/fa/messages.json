@@ -117,7 +117,7 @@
     "message": "ویدیو"
   },
   "downloadAll": {
-    "message": "دانلود همه لینک‌های این صفحه"
+    "message": "دانلود همه‌ی لینک‌ها"
   },
   "noLinks": {
     "message": "این صفحه لینکی ندارد"
@@ -157,5 +157,116 @@
   },
   "unsupported": {
     "message": "این لینک پشتیبانی نمی‌شود"
+  },
+  "telegramUnsupported": {
+    "message": "تلگرام وب ویدیو را در مرورگر رمزگشایی می‌کند؛ از دکمه ذخیره خود تلگرام استفاده کنید"
+  },
+  "manifestUnreadable": {
+    "message": "خواندن کیفیت‌ها نشد؛ برای تلاش با RDM بزنید"
+  },
+  "installComponent": {
+    "message": "نصب بخش ویدیو"
+  },
+  "installingComponent": {
+    "message": "در حال نصب…"
+  },
+  "needsComponentHint": {
+    "message": "برای خواندن کیفیت‌های این سایت نیاز به نصب یک بخش کمکی است."
+  },
+  "reasonForbidden": {
+    "message": "سایت اجازه دسترسی نداد"
+  },
+  "reasonStarting": {
+    "message": "برنامه RDM در حال اجرا شدن است…"
+  },
+  "reasonLogin": {
+    "message": "برای دانلود باید در این سایت وارد شوید"
+  },
+  "reasonBlocked": {
+    "message": "دسترسی در این شبکه مسدود است"
+  },
+  "reasonNeedsComponent": {
+    "message": "بخش کمکی ویدیو نصب نیست"
+  },
+  "reasonComponentLoading": {
+    "message": "در حال نصب بخش ویدیو…"
+  },
+  "reasonDisabled": {
+    "message": "گرفتن دانلودها در برنامه RDM خاموش است"
+  },
+  "reasonInvalid": {
+    "message": "ارسال درخواست ممکن نشد"
+  },
+  "reasonNotFound": {
+    "message": "ویدیو پیدا نشد"
+  },
+  "menuDownloadSelected": {
+    "message": "دانلود لینک‌های انتخاب‌شده با RDM"
+  },
+  "menuTransferDownload": {
+    "message": "انتقال دانلود به RDM"
+  },
+  "selectionChip": {
+    "message": "نمایش دکمه روی لینک‌های انتخاب‌شده"
+  },
+  "selectionChipHint": {
+    "message": "وقتی دو یا چند لینک را انتخاب می‌کنید، دکمه کوچکی نشان می‌دهد."
+  },
+  "selectionChipLabel": {
+    "message": "دانلود $1 لینک"
+  },
+  "catchIncognito": {
+    "message": "گرفتن دانلودها در حالت ناشناس"
+  },
+  "catchIncognitoHint": {
+    "message": "فقط از کوکی‌های همان پنجره ناشناس استفاده می‌کند."
+  },
+  "pauseTab": {
+    "message": "توقف در این تب"
+  },
+  "resumeTab": {
+    "message": "ادامه در این تب"
+  },
+  "excludeThisSite": {
+    "message": "استثنا کردن این سایت"
+  },
+  "siteExcluded": {
+    "message": "این سایت استثنا شد"
+  },
+  "fixConnection": {
+    "message": "راهنمای رفع مشکل"
+  },
+  "statusFixMissing": {
+    "message": "برنامه RDM را نصب کنید یا یک بار باز کنید تا پل مرورگر ثبت شود."
+  },
+  "statusFixNotRunning": {
+    "message": "برای اتصال، برنامه RDM را باز کنید."
+  },
+  "statusFixUpdate": {
+    "message": "نسخه جدیدتر برنامه RDM را نصب کنید."
+  },
+  "statusFixForbidden": {
+    "message": "پل مرورگر شناسه این افزونه را مسدود کرده است."
+  },
+  "welcomeTitle": {
+    "message": "تکمیل راه‌اندازی RDM"
+  },
+  "welcomeCheckAgain": {
+    "message": "بررسی دوباره"
+  },
+  "welcomeDontShow": {
+    "message": "دیگر نشان نده"
+  },
+  "welcomeConnected": {
+    "message": "برنامه RDM متصل و آماده است."
+  },
+  "welcomeMissingBody": {
+    "message": "برنامه RDM یا پل مرورگر آن پیدا نشد. برنامه را نصب یا یک بار اجرا کنید تا پل مرورگر ثبت شود، سپس دوباره بررسی کنید."
+  },
+  "welcomeOldBody": {
+    "message": "نسخه نصب‌شده RDM قدیمی‌تر از این افزونه است. برای کارکرد کامل، برنامه را به‌روز کنید."
+  },
+  "welcomeIncognitoHint": {
+    "message": "برای استفاده در پنجره ناشناس، گزینه اجازه در حالت ناشناس را در تنظیمات افزونه‌های مرورگر روشن کنید."
   }
 }

@@ -76,16 +76,28 @@
     return "";
   };
 
+  // Effective p-rating height: for portrait videos (e.g. 1080x1920), use the smaller dimension (1080p).
+  RDMMedia.effectiveHeight = function (width, height) {
+    const w = parseInt(width, 10) || 0;
+    const h = parseInt(height, 10) || 0;
+    if (w > 0 && h > 0) return Math.min(w, h);
+    return h || 0;
+  };
+
   // Extracts a resolution height hint (e.g. 1080) from a URL/filename when metadata is missing.
   RDMMedia.heightFromUrl = function (url) {
     const s = safePathname(url);
     const dim = /(?:^|[^0-9])(\d{3,4})[xX×](\d{3,4})(?:$|[^0-9])/.exec(s);
     if (dim) {
+      const w = parseInt(dim[1], 10);
       const h = parseInt(dim[2], 10);
-      if (h >= 144 && h <= 4320) return h;
+      const eff = RDMMedia.effectiveHeight(w, h);
+      if (eff >= 144 && eff <= 4320) return eff;
     }
     const p = /(?:^|[^0-9])(4320|2160|1440|1080|720|576|540|480|360|240|144)[pP](?:$|[^a-zA-Z0-9])/.exec(s);
     if (p) return parseInt(p[1], 10);
+    const bare = /[_-](4320|2160|1440|1080|720|576|540|480|360|240|144)\.(?:mp4|webm|m4v|mkv|mov)$/i.exec(s);
+    if (bare) return parseInt(bare[1], 10);
     if (/(?:^|[^a-zA-Z0-9])(4[kK]|2160)(?:$|[^a-zA-Z0-9])/.test(s)) return 2160;
     return 0;
   };
@@ -229,10 +241,12 @@
       if (line.startsWith("#EXT-X-STREAM-INF:")) {
         const a = hlsAttrs(line.slice(18));
         const res = /^(\d+)x(\d+)$/.exec(a.RESOLUTION || "");
+        const w = res ? parseInt(res[1], 10) : 0;
+        const h = res ? parseInt(res[2], 10) : 0;
         pending = {
           bandwidth: parseInt(a["AVERAGE-BANDWIDTH"] || a.BANDWIDTH || "0", 10) || 0,
-          width: res ? parseInt(res[1], 10) : 0,
-          height: res ? parseInt(res[2], 10) : 0,
+          width: w,
+          height: RDMMedia.effectiveHeight(w, h),
           codecs: a.CODECS || "",
           fps: parseFloat(a["FRAME-RATE"] || "0") || 0,
           audioGroup: a.AUDIO || "",
@@ -247,6 +261,7 @@
             group: a["GROUP-ID"] || "",
             channels: a.CHANNELS || "",
             isDefault: a.DEFAULT === "YES",
+            autoselect: a.AUTOSELECT === "YES",
             audioOnly: true,
           });
         }
@@ -281,7 +296,7 @@
   };
 
   // A DASH manifest: its length, video and sound tracks. Read with a small tag scanner (service workers have no
-  // DOMParser). Properly scopes ContentProtection to AdaptationSet vs individual Representation.
+  // DOMParser). Retroactively marks all Representations in an AdaptationSet if ContentProtection appears anywhere inside it.
   RDMMedia.parseMpd = function (text) {
     const t = String(text || "");
     const tags = t.matchAll(/<(\/?)([A-Za-z][\w:.-]*)((?:[^>"']|"[^"]*"|'[^']*')*?)(\/?)>/g);
@@ -311,25 +326,39 @@
       if (name === "MPD") mpd = a;
       else if (name === "Period") periods++;
       else if (name === "AdaptationSet") {
-        if (!self) sets.push({ attrs: a, protected: false });
+        if (!self) sets.push({ attrs: a, protected: false, reps: [] });
       } else if (name === "ContentProtection") {
-        if (currentRep) currentRep.protected = true;
-        else if (sets.length) sets[sets.length - 1].protected = true;
+        // Only treat real DRM ContentProtection tags as protected (ignore explicit value="none" / "clear").
+        const isClear = a.value && /^(none|clear)$/i.test(String(a.value).trim());
+        if (!isClear) {
+          if (currentRep) {
+            currentRep.protected = true;
+          } else if (sets.length) {
+            const curSet = sets[sets.length - 1];
+            curSet.protected = true;
+            // Retroactively mark Representations already parsed in this AdaptationSet (F-36).
+            for (const prevRep of curSet.reps) prevRep.protected = true;
+          }
+        }
       } else if (name === "Representation") {
-        const setEntry = sets[sets.length - 1] || { attrs: {}, protected: false };
+        const setEntry = sets[sets.length - 1] || { attrs: {}, protected: false, reps: [] };
         const set = setEntry.attrs;
         const mime = a.mimeType || set.mimeType || "";
         const kind = set.contentType || mime.split("/")[0] || "";
+        const w = parseInt(a.width || set.width || set.maxWidth || "0", 10) || 0;
+        const h = parseInt(a.height || set.height || set.maxHeight || "0", 10) || 0;
         const r = {
           id: a.id || "",
           bandwidth: parseInt(a.bandwidth || "0", 10) || 0,
-          width: parseInt(a.width || set.width || set.maxWidth || "0", 10) || 0,
-          height: parseInt(a.height || set.height || set.maxHeight || "0", 10) || 0,
+          width: w,
+          height: RDMMedia.effectiveHeight(w, h),
           mime,
           codecs: a.codecs || set.codecs || "",
           lang: set.lang || "",
+          period: Math.max(0, periods - 1),
           protected: setEntry.protected,
         };
+        setEntry.reps.push(r);
         if (kind === "video") videos.push(r);
         else if (kind === "audio") audios.push(r);
         if (!self) currentRep = r;
@@ -395,34 +424,48 @@
     }
   }
 
-  // Full inspection of one media entry: { qualities, drm, live, unsupported, error, fromMaster }.
+  // Full inspection of one media entry: { qualities, drm, live, unsupported, error, fallback, fromMaster }.
   RDMMedia.inspectEntry = async function (entry, fetchText, opts = {}) {
     if (!entry || !entry.url) return { qualities: [], drm: false, live: false, unsupported: "" };
     if (entry.unsupported) return { qualities: [], drm: false, live: false, unsupported: entry.unsupported };
     if (entry.drm) return { qualities: [], drm: true, live: false, unsupported: "" };
 
-    const isDash = isDashEntry(entry);
-    const isHls = !isDash && isHlsEntry(entry);
+    const hasInlineManifest = typeof entry.manifest === "string" && entry.manifest.trim().length > 0;
+    const isDash = isDashEntry(entry) || (hasInlineManifest && /<(?:\w+:)?MPD\b/.test(entry.manifest.slice(0, 2048)));
+    const isHls = !isDash && (isHlsEntry(entry) || (hasInlineManifest && /^#EXTM3U/.test(entry.manifest.replace(/^\uFEFF/, "").trimStart())));
     if (!isDash && !isHls) {
       const isAudio = entry.audioOnly || (entry.type && entry.type.startsWith("audio")) || /\.(mp3|m4a|aac|oga|opus|flac|wav)(?:[?#]|$)/i.test(entry.url);
       const kind = isAudio ? "audio" : "video";
       const height = isAudio ? 0 : entry.height || RDMMedia.heightFromUrl(entry.url);
       const format = entry.format || RDMMedia.formatFromMimeOrUrl(entry.type, entry.url) || (isAudio ? "AUDIO" : "VIDEO");
       const label = isAudio ? "" : RDMMedia.qualityName(height) || "";
+      const hasPairedAudio = !isAudio && !!entry.audioUrl;
       return {
         qualities: [
           {
             label,
             url: entry.url,
-            sourceUrl: entry.url,
+            sourceUrl: entry.sourceUrl || entry.url,
             size: entry.size || 0,
             bitrate: entry.bitrate || 0,
-            approx: false,
+            approx: !!entry.approx,
             kind,
             format,
             height,
-            videoOnly: !!entry.videoOnly,
+            videoOnly: !!entry.videoOnly && !hasPairedAudio,
             audioOnly: isAudio,
+            audioUrl: entry.audioUrl || null,
+            audioHeaders: entry.audioHeaders || null,
+            media: {
+              kind: "direct",
+              video: null,
+              audio: null,
+              audio_only: isAudio,
+              height,
+              format,
+              title: entry.title || entry.name || "",
+              ...(hasPairedAudio ? { audio_url: entry.audioUrl, audio_headers: entry.audioHeaders || [] } : {}),
+            },
             fileHint: shortNameFromUrl(entry.url),
           },
         ],
@@ -433,7 +476,47 @@
       };
     }
 
-    const text = await fetchText(entry.url, { timeoutMs: opts.timeoutMs || 5000 });
+    let text = hasInlineManifest ? entry.manifest : "";
+    if (!text) {
+      try {
+        text = await fetchText(entry.url, { timeoutMs: opts.timeoutMs || 5000 });
+      } catch (err) {
+        // Honest fallback row: manifest could not be read from the browser, let RDM try with full captured headers.
+        const fmt = isDash ? "DASH" : "HLS";
+        const kind = isDash ? "dash" : "hls";
+        return {
+          qualities: [],
+          drm: false,
+          live: false,
+          unsupported: "",
+          error: String((err && err.message) || err),
+          fallback: {
+            label: RDMMedia.qualityName(entry.height) || "",
+            url: entry.url,
+            sourceUrl: entry.url,
+            size: 0,
+            bitrate: entry.bitrate || 0,
+            approx: true,
+            kind,
+            format: fmt,
+            height: entry.height || 0,
+            videoOnly: false,
+            audioOnly: false,
+            unreadable: true,
+            media: {
+              kind,
+              video: null,
+              audio: null,
+              audio_only: false,
+              height: entry.height || 0,
+              format: fmt,
+              title: entry.title || entry.name || "",
+            },
+          },
+        };
+      }
+    }
+    const inlineForItem = hasInlineManifest ? text.slice(0, 512 * 1024) : null;
     const trimmed = String(text || "").replace(/^\uFEFF/, "").trimStart();
     const looksMpd = isDash || (trimmed.startsWith("<") && (trimmed.includes("<MPD") || trimmed.includes(":MPD")));
 
@@ -447,10 +530,10 @@
       const hasAudio = m.audios.length > 0;
       const mp4Audio = m.audios.find((a) => !a.mime.toLowerCase().includes("webm"));
       const bestAudio = mp4Audio || m.audios[0];
-      // RDM can mux separate video + audio only for MP4; when MP4 exists, show MP4 tracks (else all tracks).
       const usableVideos = hasAudio && mp4Videos.length ? mp4Videos : m.videos;
       const seenV = new Set();
       const qs = [];
+      const baseMaster = RDMMedia.stripFragment(entry.url);
       for (const v of usableVideos) {
         const fmt = RDMMedia.formatFromMimeOrUrl(v.mime, entry.url) || "MP4";
         const key = `${v.height || v.bandwidth}|${fmt}`;
@@ -459,8 +542,8 @@
         const muxAudio = hasAudio && fmt === "MP4" ? mp4Audio || null : null;
         qs.push({
           label: RDMMedia.qualityName(v.height) || RDMMedia.bitrate(v.bandwidth) || "",
-          url: RDMMedia.stripFragment(entry.url) + "#rdm-video=" + encodeURIComponent(v.id),
-          sourceUrl: RDMMedia.stripFragment(entry.url),
+          url: baseMaster + "#rdm-video=" + encodeURIComponent(v.id),
+          sourceUrl: baseMaster,
           size: RDMMedia.estimate(v.bandwidth + (muxAudio ? muxAudio.bandwidth : 0), duration),
           bitrate: v.bandwidth,
           approx: true,
@@ -470,14 +553,24 @@
           videoOnly: hasAudio && fmt !== "MP4",
           audioOnly: false,
           fromMaster: true,
+          media: {
+            kind: "dash",
+            video: v.id || null,
+            audio: muxAudio ? muxAudio.id || null : null,
+            audio_only: false,
+            height: v.height,
+            format: fmt,
+            title: entry.title || entry.name || "",
+            ...(inlineForItem ? { manifest: inlineForItem } : {}),
+          },
         });
       }
       if (bestAudio) {
         const fmt = RDMMedia.formatFromMimeOrUrl(bestAudio.mime, entry.url) || "M4A";
         qs.push({
           label: "",
-          url: RDMMedia.stripFragment(entry.url) + "#rdm-audio=" + encodeURIComponent(bestAudio.id),
-          sourceUrl: RDMMedia.stripFragment(entry.url),
+          url: baseMaster + "#rdm-audio=" + encodeURIComponent(bestAudio.id),
+          sourceUrl: baseMaster,
           size: RDMMedia.estimate(bestAudio.bandwidth, duration),
           bitrate: bestAudio.bandwidth,
           approx: true,
@@ -487,6 +580,16 @@
           videoOnly: false,
           audioOnly: true,
           fromMaster: true,
+          media: {
+            kind: "dash",
+            video: null,
+            audio: bestAudio.id || null,
+            audio_only: true,
+            height: 0,
+            format: fmt,
+            title: entry.title || entry.name || "",
+            ...(inlineForItem ? { manifest: inlineForItem } : {}),
+          },
         });
       }
       return { qualities: qs, drm: false, live: false, unsupported: "", fromMaster: true };
@@ -507,6 +610,7 @@
       }
       const isFmp4 = /#EXT-X-MAP:/i.test(text);
       const height = entry.height || RDMMedia.heightFromUrl(entry.url);
+      const fmt = isFmp4 ? "MP4" : "HLS";
       return {
         qualities: [
           {
@@ -517,12 +621,22 @@
             bitrate: entry.bitrate || 0,
             approx: false,
             kind: "hls",
-            format: isFmp4 ? "MP4" : "HLS",
+            format: fmt,
             height,
             seconds: d,
             videoOnly: false,
             audioOnly: false,
             fromMaster: false,
+            media: {
+              kind: "hls",
+              video: null,
+              audio: null,
+              audio_only: false,
+              height,
+              format: fmt,
+              title: entry.title || entry.name || "",
+              ...(inlineForItem ? { manifest: inlineForItem } : {}),
+            },
           },
         ],
         drm: false,
@@ -532,51 +646,94 @@
       };
     }
 
-    // Use the player's known duration to avoid a slow second fetch when available.
+    // Always inspect one variant playlist (when allowed) for DRM/live/fMP4 even if entry.duration > 0 (F-22).
     let seconds = entry.duration && Number.isFinite(entry.duration) && entry.duration > 0 ? entry.duration : 0;
     let isLive = false;
     let isDrm = false;
-    if (!seconds && opts.fetchDuration !== false) {
+    let isFmp4 = false;
+    if (opts.fetchDuration !== false && typeof fetchText === "function") {
       try {
         const sub = await fetchText(variants[variants.length - 1].url, { timeoutMs: 2500 });
         if (RDMMedia.isHlsDrm(sub)) isDrm = true;
         else if (!/#EXT-X-ENDLIST/.test(sub)) isLive = true;
-        else seconds = RDMMedia.hlsDuration(sub);
+        else {
+          if (/#EXT-X-MAP:/i.test(sub)) isFmp4 = true;
+          if (!seconds) seconds = RDMMedia.hlsDuration(sub);
+        }
       } catch {}
     }
     if (isDrm) return { qualities: [], drm: true, live: false, unsupported: "" };
     if (isLive) return { qualities: [], drm: false, live: true, unsupported: "" };
 
-    const qs = variants.map((v) => ({
-      label: RDMMedia.qualityName(v.height) || RDMMedia.bitrate(v.bandwidth) || "",
-      url: v.url,
-      sourceUrl: entry.url,
-      size: RDMMedia.estimate(v.bandwidth, seconds),
-      bitrate: v.bandwidth,
-      approx: true,
-      kind: "hls",
-      format: "HLS",
-      height: v.height,
-      videoOnly: false,
-      audioOnly: false,
-      fromMaster: true,
-    }));
     const audios = variants.audios || [];
+    const audioFor = (v) => {
+      if (!audios.length) return null;
+      if (v.audioGroup) {
+        const grp = audios.filter((a) => a.group === v.audioGroup);
+        if (grp.length) return grp.find((a) => a.isDefault) || grp.find((a) => a.autoselect) || grp[0];
+      }
+      return null;
+    };
+    const masterBase = RDMMedia.stripFragment(entry.url);
+    const fmt = isFmp4 ? "MP4" : "HLS";
+    const qs = variants.map((v) => {
+      const a = audioFor(v);
+      // Keep master URL per CONTRACT.md when separate audio belongs to the picture (or always pass master + media.video/audio).
+      const targetUrl = a
+        ? `${masterBase}#rdm-hls-video=${encodeURIComponent(v.url)}&rdm-hls-audio=${encodeURIComponent(a.url)}`
+        : masterBase;
+      return {
+        label: RDMMedia.qualityName(v.height) || RDMMedia.bitrate(v.bandwidth) || "",
+        url: a ? targetUrl : v.url,
+        masterUrl: masterBase,
+        sourceUrl: masterBase,
+        size: RDMMedia.estimate(v.bandwidth, seconds),
+        bitrate: v.bandwidth,
+        approx: true,
+        kind: "hls",
+        format: fmt,
+        height: v.height,
+        videoOnly: false,
+        audioOnly: false,
+        fromMaster: true,
+        media: {
+          kind: "hls",
+          video: v.url,
+          audio: a ? a.url : null,
+          audio_only: false,
+          height: v.height,
+          format: fmt,
+          title: entry.title || entry.name || "",
+          ...(inlineForItem ? { manifest: inlineForItem } : {}),
+        },
+      };
+    });
     if (audios.length) {
       const def = audios.find((a) => a.isDefault) || audios[0];
       qs.push({
         label: def.name && def.name.length <= 14 ? def.name : "",
         url: def.url,
-        sourceUrl: entry.url,
+        masterUrl: masterBase,
+        sourceUrl: masterBase,
         size: 0,
         bitrate: 0,
         approx: true,
         kind: "audio",
-        format: "HLS",
+        format: isFmp4 ? "M4A" : "HLS",
         height: 0,
         videoOnly: false,
         audioOnly: true,
         fromMaster: true,
+        media: {
+          kind: "hls",
+          video: null,
+          audio: def.url,
+          audio_only: true,
+          height: 0,
+          format: isFmp4 ? "M4A" : "HLS",
+          title: entry.title || entry.name || "",
+          ...(inlineForItem ? { manifest: inlineForItem } : {}),
+        },
       });
     }
     return { qualities: qs, drm: false, live: false, unsupported: "", fromMaster: true };
@@ -611,10 +768,11 @@
         byUrl.set(urlKey, q);
       }
     }
-    // Also drop visually identical rows (same audioOnly/videoOnly, label, format, size, bitrate).
+    // Drop visually identical rows ONLY within the same sourceUrl / manifest so distinct videos in a feed never erase each other (F-20).
     const bySig = new Map();
     for (const q of byUrl.values()) {
-      const sig = `${q.audioOnly ? "a" : q.videoOnly ? "vo" : "v"}|${q.label || ""}|${q.format || ""}|${q.size || 0}|${q.bitrate || 0}|${q.height || 0}`;
+      const srcKey = RDMMedia.stripFragment(q.sourceUrl || q.masterUrl || q.url);
+      const sig = `${srcKey}|${q.audioOnly ? "a" : q.videoOnly ? "vo" : "v"}|${q.label || ""}|${q.format || ""}|${q.size || 0}|${q.bitrate || 0}|${q.height || 0}`;
       const prev = bySig.get(sig);
       if (!prev || (q.fromMaster && !prev.fromMaster) || (q.size || 0) > (prev.size || 0)) {
         bySig.set(sig, q);
@@ -637,13 +795,20 @@
     return (q.fromMaster ? 1000 : 0) + (q.height ? 100 : 0) + (q.size ? 50 : 0) + (q.bitrate ? 20 : 0) + (q.format ? 10 : 0);
   }
 
-  // Where the RDM button sits on a player: its top-right corner (top-left in a right-to-left page), inside the
-  // video and the window. Null when the player is too small or off screen.
-  RDMMedia.buttonPlace = function (r, vw, vh, rtl, bw) {
-    if (!r || r.width < 160 || r.height < 90 || r.bottom < 0 || r.top > vh || r.right < 0 || r.left > vw) return null;
+  // Where the RDM button sits on a player: just above its top-right corner (top-left in RTL) when there is room
+  // so it doesn't cover top player controls, falling back inside the corner (and always inside in fullscreen).
+  // Null when the player is too small or off screen.
+  RDMMedia.buttonPlace = function (r, vw, vh, rtl, bw, opts = {}) {
+    const minW = opts.audio ? 120 : 160;
+    const minH = opts.audio ? 28 : 90;
+    if (!r || r.width < minW || r.height < minH || r.bottom < 0 || r.top > vh || r.right < 0 || r.left > vw) return null;
     const w = bw || 84;
-    const x = rtl ? Math.max(6, r.left + 10) : Math.min(vw - w - 6, r.right - w - 10);
-    const y = Math.max(6, Math.min(vh - 40, r.top + 10));
+    const x = rtl
+      ? Math.max(6, Math.min(vw - w - 6, r.left + 10))
+      : Math.max(6, Math.min(vw - w - 6, r.right - w - 10));
+    const y = !opts.fullscreen && r.top >= 40
+      ? Math.max(6, Math.min(vh - 40, r.top - 34))
+      : Math.max(6, Math.min(vh - 40, r.top + 10));
     return { x: Math.round(x), y: Math.round(y) };
   };
 
@@ -672,6 +837,51 @@
       if (out.length >= 200) break;
     }
     return out;
+  };
+
+  // Clean video/page titles: strip notification counters "(3) ", play icons "▶ ", and common site suffixes.
+  RDMMedia.cleanTitle = function (raw) {
+    let s = String(raw || "").trim();
+    if (!s) return "";
+    s = s.replace(/^\(\d+\+?\)\s*/, "");
+    s = s.replace(/^[▶►▷●•·\s]+/, "");
+    s = s.replace(
+      /\s*(?:[-–—|•·/]\s*)(?:YouTube(?:\s+Music)?|Vimeo|Aparat|آپارات|X|Twitter|Instagram|Facebook|TikTok|Reddit|Twitch|Dailymotion|Telegram(?:\s+Web)?)\s*$/i,
+      ""
+    );
+    return s.replace(/\s+/g, " ").trim().slice(0, 140);
+  };
+
+  // Shared error-reason-to-i18n-key mapper covering every CONTRACT.md reason.
+  RDMMedia.errorKey = function (reply) {
+    if (!reply) return "failed";
+    if (reply.__extErr) return /invalidated/i.test(reply.__extErr) ? "reloadPage" : "failed";
+    if (reply.missing || reply.reason === "rdm_missing" || reply.reason === "missing") return "notInstalled";
+    const map = {
+      forbidden: "reasonForbidden",
+      not_running: "notRunning",
+      starting: "reasonStarting",
+      protocol: "updateRdm",
+      old_version: "updateRdm",
+      login: "reasonLogin",
+      blocked: "reasonBlocked",
+      needs_component: "reasonNeedsComponent",
+      component_loading: "reasonComponentLoading",
+      not_media: "notMedia",
+      timeout: "noAnswer",
+      probe_failed: "probeFailed",
+      not_a_file: "notAFile",
+      mismatch: "mismatch",
+      busy: "busy",
+      unsupported: "unsupported",
+      closing: "notRunning",
+      disabled: "reasonDisabled",
+      invalid: "reasonInvalid",
+      no_page: "reloadPage",
+      no_links: "noLinks",
+      not_found: "reasonNotFound",
+    };
+    return map[reply.reason] || "failed";
   };
 
   // Sizes for the quality list: "1.2 GB", Persian digits when `fa`.

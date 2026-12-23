@@ -1,6 +1,7 @@
 const t = (key, sub) => chrome.i18n.getMessage(key, sub) || key;
 const $ = (id) => document.getElementById(id);
-const safeSend = (msg) => chrome.runtime.sendMessage(msg).catch((e) => ({ ok: false, outcome: "failed", reason: "error", error: String((e && e.message) || e) }));
+const safeSend = (msg) =>
+  chrome.runtime.sendMessage(msg).catch((e) => ({ ok: false, outcome: "failed", reason: "error", error: String((e && e.message) || e) }));
 
 document.documentElement.dir = t("@@bidi_dir") === "rtl" ? "rtl" : "ltr";
 document.documentElement.lang = chrome.i18n.getUILanguage();
@@ -19,7 +20,6 @@ function size(bytes) {
   return `${persian ? n.replace(/\d/g, (d) => "۰۱۲۳۴۵۶۷۸۹"[d]).replace(".", "٫") : n} ${units[u]}`;
 }
 
-// Fades a text out, swaps it, fades it back in.
 function swapText(el, text) {
   if (el.textContent === text) return;
   if (!el.textContent) {
@@ -33,89 +33,218 @@ function swapText(el, text) {
   }, 130);
 }
 
+function replyErrText(r) {
+  const key = RDMMedia.errorKey ? RDMMedia.errorKey(r) : "failed";
+  return t(key);
+}
+
+// ───── True connection state with exact reason and way to fix it ─────
+
+let helpReason = "";
+
 async function status() {
   const el = $("status");
+  const banner = $("status-banner");
+  const fixEl = $("status-fix");
+  const helpBtn = $("status-help");
   const r = (await safeSend({ type: "status" })) || {};
-  el.className = "status " + (r.ok ? "ok" : "bad");
-  const key = r.ok ? "connected" : r.missing ? "notInstalled" : r.reason === "protocol" ? "updateRdm" : "notRunning";
-  swapText($("status-text"), t(key));
+
+  if (r.ok) {
+    el.className = "status ok";
+    swapText($("status-text"), t("connected"));
+    banner.hidden = true;
+    helpBtn.hidden = true;
+    return;
+  }
+
+  el.className = "status bad";
+  let statusKey = "notRunning";
+  let fixKey = "statusFixNotRunning";
+  let showHelp = false;
+  helpReason = "";
+
+  if (r.missing || r.reason === "rdm_missing" || r.reason === "missing") {
+    statusKey = "notInstalled";
+    fixKey = "statusFixMissing";
+    showHelp = true;
+    helpReason = "missing";
+  } else if (r.reason === "protocol" || r.reason === "old_version") {
+    statusKey = "updateRdm";
+    fixKey = "statusFixUpdate";
+    showHelp = true;
+    helpReason = "old_version";
+  } else if (r.reason === "forbidden") {
+    statusKey = "reasonForbidden";
+    fixKey = "statusFixForbidden";
+    showHelp = true;
+    helpReason = "forbidden";
+  } else if (r.reason === "starting") {
+    statusKey = "reasonStarting";
+    fixKey = "reasonStarting";
+    setTimeout(status, 1200);
+  } else {
+    statusKey = RDMMedia.errorKey ? RDMMedia.errorKey(r) : "notRunning";
+    fixKey = r.reason === "not_running" || r.reason === "closing" ? "statusFixNotRunning" : "";
+  }
+
+  swapText($("status-text"), t(statusKey));
+  fixEl.textContent = fixKey ? t(fixKey) : (r.error || t(statusKey));
+  helpBtn.hidden = !showHelp;
+  banner.hidden = false;
 }
 
-// ───── Media on this page ─────
+$("status-help").addEventListener("click", () => {
+  const url = chrome.runtime.getURL("welcome.html" + (helpReason ? `?reason=${encodeURIComponent(helpReason)}` : ""));
+  chrome.tabs.create({ url });
+});
 
-async function media() {
-  const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
-  const { media: rawMedia = [] } = (await safeSend({ type: "media", tabId: tab && tab.id })) || {};
-  const media = rawMedia.filter((m) => !m.unsupported);
-  const list = $("media");
-  $("media-empty").hidden = media.length > 0;
-  list.replaceChildren(
-    ...media.map((m, i) => {
-      const li = document.createElement("li");
-      li.style.animationDelay = `${Math.min(i, 8) * 30}ms`;
-      const name = document.createElement("span");
-      name.className = "name";
-      const b = document.createElement("b");
-      b.textContent = m.name;
-      b.title = m.url;
-      const small = document.createElement("small");
-      const meta = [
-        m.height ? RDMMedia.qualityName(m.height) : m.audioOnly ? t("audioOnly") : "",
-        m.format || m.type.replace(/\/$/, ""),
-        m.videoOnly ? t("videoOnly") : "",
-        size(m.size) || (m.bitrate ? RDMMedia.bitrate(m.bitrate, persian) : ""),
-      ].filter(Boolean);
-      small.textContent = meta.join(sep);
-      name.append(b, small);
-      const go = document.createElement("button");
+// ───── Per-tab pause & per-site exclude ─────
+
+let activeTab = null;
+
+async function initTabActions(tab) {
+  activeTab = tab;
+  const bar = $("tab-actions");
+  if (!tab || tab.id == null || !/^https?:/i.test(tab.url || "")) {
+    bar.hidden = true;
+    return;
+  }
+  const st = (await safeSend({ type: "tab-state", tabId: tab.id, url: tab.url })) || {};
+  if (!st.host) {
+    bar.hidden = true;
+    return;
+  }
+  bar.hidden = false;
+  const pauseBtn = $("pause-tab");
+  const exBtn = $("exclude-site");
+  const renderPause = (paused) => {
+    pauseBtn.classList.toggle("active", !!paused);
+    swapText(pauseBtn.querySelector(".txt"), t(paused ? "resumeTab" : "pauseTab"));
+  };
+  const renderEx = (excluded) => {
+    exBtn.disabled = !!excluded;
+    swapText(exBtn.querySelector(".txt"), t(excluded ? "siteExcluded" : "excludeThisSite"));
+  };
+  renderPause(st.paused);
+  renderEx(st.excluded);
+
+  pauseBtn.onclick = async () => {
+    const next = !pauseBtn.classList.contains("active");
+    const r = await safeSend({ type: "tab-pause", tabId: tab.id, url: tab.url, paused: next });
+    renderPause(r && r.paused);
+  };
+  exBtn.onclick = async () => {
+    const r = await safeSend({ type: "exclude-site", host: st.host });
+    if (r && r.ok) {
+      renderEx(true);
+      await loadSettings();
+    }
+  };
+}
+
+// ───── Media on this page (including YouTube page formats + honest unsupported rows + inline errors) ─────
+
+function setRowError(li, text) {
+  let errEl = li.querySelector(".row-err");
+  if (!text) {
+    if (errEl) errEl.remove();
+    return;
+  }
+  if (!errEl) {
+    errEl = document.createElement("small");
+    errEl.className = "row-err";
+    const nameWrap = li.querySelector(".name");
+    if (nameWrap) nameWrap.append(errEl);
+  }
+  errEl.textContent = text;
+}
+
+function selectPopupQualities(qs) {
+  // Always keep best Audio alongside top 5 video qualities so Audio is never cut off (F-32).
+  const audio = qs.find((q) => q.audioOnly);
+  const videos = qs.filter((q) => !q.audioOnly).slice(0, audio ? 5 : 6);
+  return audio ? videos.concat([audio]) : videos;
+}
+
+async function renderPageFormatsRow(tab, siteRes, list) {
+  const li = document.createElement("li");
+  const name = document.createElement("span");
+  name.className = "name";
+  const b = document.createElement("b");
+  b.textContent = siteRes.title || RDMMedia.cleanTitle(tab.title || "") || siteRes.pageUrl;
+  const small = document.createElement("small");
+  small.textContent = t("checkingMore");
+  name.append(b, small);
+  li.append(name);
+  list.append(li);
+
+  const load = async () => {
+    const r = await safeSend({ type: "formats", url: siteRes.pageUrl, pageUrl: tab.url, title: siteRes.title, tabId: tab.id, incognito: !!tab.incognito });
+    if (r && r.ok && r.data && Array.isArray(r.data.rows) && r.data.rows.length) {
+      const cleanT = RDMMedia.cleanTitle(r.data.title || siteRes.title || tab.title || "");
+      b.textContent = cleanT || b.textContent;
+      small.textContent = t("qualities");
+      const rows = r.data.rows.map((row) => ({
+        label: row.audio_only ? "" : RDMMedia.qualityName(row.height) || "",
+        url: siteRes.pageUrl,
+        sourceUrl: siteRes.pageUrl,
+        size: row.size || 0,
+        approx: !!row.approx,
+        format: row.format || (row.audio_only ? "M4A" : "MP4"),
+        height: row.height || 0,
+        audioOnly: !!row.audio_only,
+        media: {
+          kind: "page",
+          video: row.id || null,
+          audio: null,
+          audio_only: !!row.audio_only,
+          height: row.height || 0,
+          format: row.format || (row.audio_only ? "M4A" : "MP4"),
+          title: cleanT,
+        },
+      }));
+      const box = buildQualityButtons(selectPopupQualities(rows), tab, li, cleanT);
+      li.querySelector(".qs, button")?.remove();
+      li.append(box);
+      return;
+    }
+    if (r && r.reason === "needs_component") {
+      small.textContent = t("needsComponentHint");
+      const btn = document.createElement("button");
+      btn.type = "button";
       const txt = document.createElement("span");
       txt.className = "txt";
-      txt.textContent = t("download");
-      go.append(txt);
-      go.addEventListener("click", async () => {
-        if (go.classList.contains("wait")) return;
-        go.className = "wait";
-        swapText(txt, t("waiting"));
-        const r = await safeSend({
-          type: "offer-media",
-          url: m.url,
-          tabId: tab && tab.id,
-          pageUrl: tab && tab.url,
-          quality: true,
-          name: m.name,
-          size: m.size || 0,
-        });
-        const cancelled = r && r.outcome === "declined" && r.reason === "user";
-        go.className = r && r.taken ? "sent" : cancelled ? "ghost" : "fail";
-        const key = r && r.taken ? "sent" : cancelled ? "cancelled" : r && r.missing ? "notInstalled" : r && r.reason === "not_running" ? "notRunning" : "failed";
-        swapText(txt, t(key));
-        if (!r || !r.taken) go.title = (r && r.error) || t(key);
+      txt.textContent = t("installComponent");
+      btn.append(txt);
+      btn.addEventListener("click", async () => {
+        if (btn.classList.contains("wait")) return;
+        btn.className = "wait";
+        swapText(txt, t("installingComponent"));
+        const inst = await safeSend({ type: "component", action: "install" });
+        if (inst && inst.ok) {
+          btn.remove();
+          await load();
+        } else {
+          btn.className = "fail";
+          swapText(txt, t("installComponent"));
+          setRowError(li, replyErrText(inst));
+        }
       });
-      li.append(name, go);
-      if (m.type === "video/hls" || m.type === "video/dash") qualityButtons(m, tab, go, small);
-      return li;
-    })
-  );
+      li.querySelector("button")?.remove();
+      li.append(btn);
+      return;
+    }
+    small.textContent = replyErrText(r);
+  };
+  await load();
 }
 
-async function qualityButtons(m, tab, single, small) {
-  const r = await safeSend({ type: "qualities", entry: m });
-  if (r && r.drm) {
-    small.textContent = t("drmProtected");
-    single.disabled = true;
-    return;
-  }
-  if (r && r.live) {
-    small.textContent = t("liveNotSupported");
-    single.disabled = true;
-    return;
-  }
-  const qs = RDMMedia.dedupeQualities((r && r.qualities) || []);
-  if (qs.length < 2) return;
+function buildQualityButtons(qs, tab, li, baseTitle) {
   const box = document.createElement("span");
   box.className = "qs";
-  qs.slice(0, 6).forEach((q, i) => {
+  qs.forEach((q, i) => {
     const b = document.createElement("button");
+    b.type = "button";
     b.style.animationDelay = `${i * 30}ms`;
     const txt = document.createElement("span");
     txt.className = "txt";
@@ -131,26 +260,139 @@ async function qualityButtons(m, tab, single, small) {
     b.addEventListener("click", async () => {
       if (b.classList.contains("wait")) return;
       b.className = "wait";
-      const base = ((tab && tab.title) || m.name || "").trim().slice(0, 120);
-      const name = (base + (q.label ? " " + q.label : "") + (q.audioOnly ? " audio" : "")).trim();
+      setRowError(li, "");
+      const name = (baseTitle + (q.label ? " " + q.label : "") + (q.audioOnly ? " audio" : "")).trim();
       const res = await safeSend({
         type: "offer-media",
         url: q.url,
-        sourceUrl: q.sourceUrl || m.url,
+        sourceUrl: q.sourceUrl || q.url,
+        masterUrl: q.masterUrl || null,
         tabId: tab && tab.id,
         pageUrl: tab && tab.url,
+        incognito: !!(tab && tab.incognito),
         quality: true,
         name,
         size: q.approx ? 0 : q.size || 0,
         approx: !!q.approx,
+        media: q.media || null,
       });
       const cancelled = res && res.outcome === "declined" && res.reason === "user";
       b.className = res && res.taken ? "sent" : cancelled ? "ghost" : "fail";
-      const key = res && res.taken ? "sent" : cancelled ? "cancelled" : res && res.missing ? "notInstalled" : "failed";
-      b.title = (res && res.error) || t(key);
+      if (!res || (!res.taken && !cancelled)) {
+        const msg = replyErrText(res);
+        b.title = (res && res.error) || msg;
+        setRowError(li, msg);
+      }
     });
     box.append(b);
   });
+  return box;
+}
+
+async function media() {
+  const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
+  initTabActions(tab);
+  const list = $("media");
+  list.replaceChildren();
+
+  // Check if current page is a site like YouTube handled via engine `formats` (kind:"page").
+  const siteRes = tab && tab.url && globalThis.RDMSites ? RDMSites.resolve(null, tab.url, tab.title || "") : null;
+  if (siteRes && siteRes.mode === "page_formats") {
+    $("media-empty").hidden = true;
+    await renderPageFormatsRow(tab, siteRes, list);
+    return;
+  }
+
+  const { media: rawMedia = [] } = (await safeSend({ type: "media", tabId: tab && tab.id })) || {};
+  const playable = rawMedia.filter((m) => !m.unsupported);
+  const unsupportedOnly = !playable.length && rawMedia.some((m) => m.unsupported);
+
+  if (unsupportedOnly) {
+    $("media-empty").hidden = true;
+    const li = document.createElement("li");
+    li.className = "info-row";
+    const u = rawMedia[0].unsupported;
+    li.textContent = u === "telegram_mtproto" ? t("telegramUnsupported") : t("unsupportedStream");
+    list.append(li);
+    return;
+  }
+
+  $("media-empty").hidden = playable.length > 0;
+  list.replaceChildren(
+    ...playable.map((m, i) => {
+      const li = document.createElement("li");
+      li.style.animationDelay = `${Math.min(i, 8) * 30}ms`;
+      const name = document.createElement("span");
+      name.className = "name";
+      const b = document.createElement("b");
+      const cleanName = RDMMedia.cleanTitle(m.name || "") || m.name || m.url;
+      b.textContent = cleanName;
+      b.title = m.url;
+      const small = document.createElement("small");
+      const meta = [
+        m.height ? RDMMedia.qualityName(m.height) : m.audioOnly ? t("audioOnly") : "",
+        m.format || (m.type || "").replace(/\/$/, ""),
+        m.videoOnly ? t("videoOnly") : "",
+        size(m.size) || (m.bitrate ? RDMMedia.bitrate(m.bitrate, persian) : ""),
+      ].filter(Boolean);
+      small.textContent = meta.join(sep);
+      name.append(b, small);
+      const go = document.createElement("button");
+      go.type = "button";
+      const txt = document.createElement("span");
+      txt.className = "txt";
+      txt.textContent = t("download");
+      go.append(txt);
+      go.addEventListener("click", async () => {
+        if (go.classList.contains("wait")) return;
+        go.className = "wait";
+        setRowError(li, "");
+        swapText(txt, t("waiting"));
+        const r = await safeSend({
+          type: "offer-media",
+          url: m.url,
+          tabId: tab && tab.id,
+          pageUrl: tab && tab.url,
+          incognito: !!(tab && tab.incognito),
+          quality: true,
+          name: cleanName,
+          size: m.size || 0,
+        });
+        const cancelled = r && r.outcome === "declined" && r.reason === "user";
+        go.className = r && r.taken ? "sent" : cancelled ? "ghost" : "fail";
+        const msg = r && r.taken ? t("sent") : cancelled ? t("cancelled") : replyErrText(r);
+        swapText(txt, r && r.taken ? t("sent") : cancelled ? t("cancelled") : t("failed"));
+        if (!r || (!r.taken && !cancelled)) {
+          go.title = (r && r.error) || msg;
+          setRowError(li, msg);
+        }
+      });
+      li.append(name, go);
+      if (m.type === "video/hls" || m.type === "video/dash" || m.manifest) qualityButtons(m, tab, li, go, small, cleanName);
+      return li;
+    })
+  );
+}
+
+async function qualityButtons(m, tab, li, single, small, cleanName) {
+  const r = await safeSend({ type: "qualities", entry: m, tabId: tab && tab.id });
+  if (r && r.drm) {
+    small.textContent = t("drmProtected");
+    single.disabled = true;
+    return;
+  }
+  if (r && r.live) {
+    small.textContent = t("liveNotSupported");
+    single.disabled = true;
+    return;
+  }
+  const qs = RDMMedia.dedupeQualities((r && r.qualities) || []);
+  if (qs.length < 2) {
+    if (r && r.fallback) small.textContent = t("manifestUnreadable");
+    return;
+  }
+  const base = (RDMMedia.cleanTitle((tab && tab.title) || cleanName || "") || cleanName || "").slice(0, 120);
+  const box = buildQualityButtons(selectPopupQualities(qs), tab, li, base);
   single.replaceWith(box);
 }
 
@@ -161,6 +403,8 @@ const filters = $("filters");
 const minSize = $("min-size");
 const fileTypes = $("file-types");
 const sites = $("exclude-sites");
+const catchIncognito = $("catch-incognito");
+const selectionChip = $("selection-chip");
 const fields = [minSize, fileTypes, sites];
 
 function localDigits(text) {
@@ -175,6 +419,7 @@ function setEnabled(on) {
   filters.classList.toggle("dim", !on);
   for (const el of fields) el.disabled = !on;
   $("reset-types").disabled = !on;
+  catchIncognito.disabled = !on;
 }
 
 let savedTimer = 0;
@@ -202,7 +447,6 @@ function saveSoon(key, read) {
 function readMinSize() {
   const n = RDM.parseSize(minSize.value);
   const field = $("f-min");
-  // Restart the shake when it was already invalid.
   field.classList.remove("invalid");
   if (n === null) {
     void field.offsetWidth;
@@ -212,7 +456,6 @@ function readMinSize() {
   return n;
 }
 
-// Replaces a field's text the way typing would, so Ctrl+Z can undo it.
 function replaceText(el, text) {
   el.focus();
   el.select();
@@ -229,6 +472,8 @@ async function loadSettings() {
   minSize.value = localDigits(s.minSizeMB);
   fileTypes.value = s.fileTypes;
   sites.value = s.excludeSites;
+  catchIncognito.checked = !!s.catchIncognito;
+  selectionChip.checked = !!s.selectionChip;
   fields.forEach(markText);
   setEnabled(s.catchDownloads);
 }
@@ -236,6 +481,14 @@ async function loadSettings() {
 box.addEventListener("change", () => {
   chrome.storage.local.set({ catchDownloads: box.checked });
   setEnabled(box.checked);
+});
+catchIncognito.addEventListener("change", async () => {
+  await chrome.storage.local.set({ catchIncognito: catchIncognito.checked });
+  flashSaved();
+});
+selectionChip.addEventListener("change", async () => {
+  await chrome.storage.local.set({ selectionChip: selectionChip.checked });
+  flashSaved();
 });
 
 minSize.addEventListener("input", () => {
@@ -255,7 +508,7 @@ sites.addEventListener("input", () => {
   saveSoon("excludeSites", () => sites.value);
 });
 for (const btn of document.querySelectorAll(".clear")) {
-  btn.addEventListener("mousedown", (e) => e.preventDefault()); // keep the caret in the field
+  btn.addEventListener("mousedown", (e) => e.preventDefault());
   btn.addEventListener("click", () => replaceText($(btn.dataset.for), ""));
 }
 $("reset-types").addEventListener("click", () => replaceText(fileTypes, RDM.DEFAULTS.fileTypes));
@@ -285,14 +538,16 @@ $("all-links").addEventListener("click", async () => {
     swapText(txt, t("sent"));
     setTimeout(() => window.close(), 600);
   } else {
-    b.className = r && r.outcome === "declined" ? "ghost" : "fail";
-    swapText(txt, t(r && r.reason === "no_links" ? "noLinks" : r && r.outcome === "declined" ? "cancelled" : r && r.missing ? "notInstalled" : "failed"));
+    const cancelled = r && r.outcome === "declined" && r.reason === "user";
+    b.className = cancelled ? "ghost" : "fail";
+    swapText(txt, cancelled ? t("cancelled") : replyErrText(r));
   }
 });
 
 $("open").addEventListener("click", async () => {
-  await safeSend({ type: "show" });
-  window.close();
+  const r = await safeSend({ type: "show" });
+  if (r && r.ok) window.close();
+  else status();
 });
 
 loadSettings();

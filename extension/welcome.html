@@ -1,0 +1,28 @@
+<!doctype html>
+<html>
+<head>
+  <meta charset="utf-8">
+  <title>RDM</title>
+  <link rel="stylesheet" href="welcome.css">
+</head>
+<body>
+  <main class="card">
+    <header>
+      <img src="icons/icon-48.png" alt="" width="32" height="32">
+      <div>
+        <h1 data-i18n="welcomeTitle"></h1>
+        <span id="state" class="badge"><i></i><span id="state-text"></span></span>
+      </div>
+    </header>
+
+    <p id="body-text" class="body"></p>
+    <p id="incognito-note" class="note" hidden data-i18n="welcomeIncognitoHint"></p>
+
+    <div class="actions">
+      <button id="check" type="button" data-i18n="welcomeCheckAgain"></button>
+      <button id="dont-show" type="button" class="ghost" data-i18n="welcomeDontShow"></button>
+    </div>
+  </main>
+  <script src="welcome.js"></script>
+</body>
+</html>

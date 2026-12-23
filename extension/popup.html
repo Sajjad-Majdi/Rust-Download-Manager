@@ -11,19 +11,28 @@
     <span id="status" class="status"><i></i><span id="status-text"></span></span>
   </header>
 
+  <div id="status-banner" class="banner" hidden>
+    <span id="status-fix" class="banner-txt"></span>
+    <button type="button" id="status-help" class="link" data-i18n="fixConnection" hidden></button>
+  </div>
+
   <section id="media-section">
     <h2 data-i18n="mediaTitle"></h2>
     <ul id="media"></ul>
     <p id="media-empty" class="muted fade" data-i18n="mediaEmpty"></p>
   </section>
 
-  <label class="row">
+  <label class="row" data-i18n-title="catchHint">
     <span>
       <span data-i18n="catchDownloads"></span>
-      <small class="muted" data-i18n="catchHint"></small>
     </span>
     <input type="checkbox" id="catch" role="switch">
   </label>
+
+  <div id="tab-actions" class="tab-actions" hidden>
+    <button type="button" id="pause-tab" class="ghost sm"><span class="txt" data-i18n="pauseTab"></span></button>
+    <button type="button" id="exclude-site" class="ghost sm"><span class="txt" data-i18n="excludeThisSite"></span></button>
+  </div>
 
   <section id="filters" class="filters">
     <button type="button" id="filters-toggle" class="disclosure" aria-expanded="false" aria-controls="filters-body">
@@ -40,7 +49,6 @@
             <span class="unit" data-i18n="minSizeUnit"></span>
             <button type="button" class="clear" data-for="min-size" tabindex="-1" data-i18n-title="clear">×</button>
           </div>
-          <small class="hint muted" data-i18n="minSizeHint"></small>
           <small class="error" data-i18n="minSizeError" role="alert"></small>
         </div>
 
@@ -62,8 +70,21 @@
             <textarea id="exclude-sites" rows="2" dir="ltr" maxlength="4000" spellcheck="false" autocomplete="off" data-i18n-placeholder="excludePlaceholder"></textarea>
             <button type="button" class="clear" data-for="exclude-sites" tabindex="-1" data-i18n-title="clear">×</button>
           </div>
-          <small class="hint muted" data-i18n="excludeSitesHint"></small>
         </div>
+
+        <label class="sub-toggle">
+          <span>
+            <span data-i18n="catchIncognito"></span>
+          </span>
+          <input type="checkbox" id="catch-incognito" role="switch">
+        </label>
+
+        <label class="sub-toggle">
+          <span>
+            <span data-i18n="selectionChip"></span>
+          </span>
+          <input type="checkbox" id="selection-chip" role="switch">
+        </label>
       </div>
     </div>
   </section>
@@ -74,6 +95,7 @@
   </footer>
   <script src="settings.js"></script>
   <script src="media.js"></script>
+  <script src="sites.js"></script>
   <script src="popup.js"></script>
 </body>
 </html>

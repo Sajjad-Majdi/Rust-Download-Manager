@@ -117,7 +117,7 @@
     "message": "Video"
   },
   "downloadAll": {
-    "message": "Download all links on this page"
+    "message": "Download all links"
   },
   "noLinks": {
     "message": "No links on this page"
@@ -157,5 +157,116 @@
   },
   "unsupported": {
     "message": "This link isn't supported"
+  },
+  "telegramUnsupported": {
+    "message": "Telegram Web decrypts videos in the browser — use Telegram's own Save button"
+  },
+  "manifestUnreadable": {
+    "message": "Couldn't read qualities — click to let RDM try"
+  },
+  "installComponent": {
+    "message": "Install video support"
+  },
+  "installingComponent": {
+    "message": "Installing…"
+  },
+  "needsComponentHint": {
+    "message": "RDM needs an extra component to read qualities on this site."
+  },
+  "reasonForbidden": {
+    "message": "Access was denied by the site"
+  },
+  "reasonStarting": {
+    "message": "RDM is starting…"
+  },
+  "reasonLogin": {
+    "message": "Sign in on this site to download"
+  },
+  "reasonBlocked": {
+    "message": "Blocked on this network"
+  },
+  "reasonNeedsComponent": {
+    "message": "Extra video component needed"
+  },
+  "reasonComponentLoading": {
+    "message": "Installing video component…"
+  },
+  "reasonDisabled": {
+    "message": "Browser catching is turned off in RDM"
+  },
+  "reasonInvalid": {
+    "message": "Request could not be sent"
+  },
+  "reasonNotFound": {
+    "message": "Video not found"
+  },
+  "menuDownloadSelected": {
+    "message": "Download selected links with RDM"
+  },
+  "menuTransferDownload": {
+    "message": "Transfer download to RDM"
+  },
+  "selectionChip": {
+    "message": "Show button on selected links"
+  },
+  "selectionChipHint": {
+    "message": "Shows a small RDM button when you highlight two or more links."
+  },
+  "selectionChipLabel": {
+    "message": "Download $1 links"
+  },
+  "catchIncognito": {
+    "message": "Catch downloads in Incognito"
+  },
+  "catchIncognitoHint": {
+    "message": "Uses the Incognito window's own cookies only."
+  },
+  "pauseTab": {
+    "message": "Pause on this tab"
+  },
+  "resumeTab": {
+    "message": "Resume on this tab"
+  },
+  "excludeThisSite": {
+    "message": "Exclude this site"
+  },
+  "siteExcluded": {
+    "message": "Site excluded"
+  },
+  "fixConnection": {
+    "message": "How to fix"
+  },
+  "statusFixMissing": {
+    "message": "Install RDM or re-register its browser bridge."
+  },
+  "statusFixNotRunning": {
+    "message": "Open RDM to connect."
+  },
+  "statusFixUpdate": {
+    "message": "Install a newer version of RDM."
+  },
+  "statusFixForbidden": {
+    "message": "Browser bridge blocked this extension ID."
+  },
+  "welcomeTitle": {
+    "message": "Finish setting up RDM"
+  },
+  "welcomeCheckAgain": {
+    "message": "Check again"
+  },
+  "welcomeDontShow": {
+    "message": "Don't show again"
+  },
+  "welcomeConnected": {
+    "message": "RDM is connected and ready."
+  },
+  "welcomeMissingBody": {
+    "message": "The RDM desktop app or its browser bridge wasn't found. Install RDM or run RDM once to register the browser bridge, then check again."
+  },
+  "welcomeOldBody": {
+    "message": "Your installed RDM is older than this extension. Update RDM so all features work."
+  },
+  "welcomeIncognitoHint": {
+    "message": "To use RDM in Incognito windows, enable \"Allow in Incognito\" in your browser's extension settings."
   }
 }
