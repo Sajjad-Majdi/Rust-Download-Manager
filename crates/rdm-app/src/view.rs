@@ -1079,8 +1079,6 @@ fn tabs(ui: &mut Ui, app: &mut App, body: R, h: f32) {
             let shape = tab_shape(R::new(mx, r.y, mw, r.h + hair));
             ui.cv.fill_poly(&shape, page);
             ui.cv.polyline(&shape, 1.0, th.line, hair);
-            // the light on its shoulder
-            ui.cv.fill_round(R::new(mx + 12.0, r.y, mw - 24.0, 2.0), 1.0, th.accent);
         }
         x += widths[k].2;
     }
