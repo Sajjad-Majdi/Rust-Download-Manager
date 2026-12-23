@@ -43,7 +43,7 @@ impl Log {
 }
 
 /// A link without its query string and login, safe for the log.
-pub(crate) fn short_url(u: &str) -> String {
+pub fn short_url(u: &str) -> String {
     match reqwest::Url::parse(u) {
         Ok(p) => format!("{}://{}{}", p.scheme(), p.host_str().unwrap_or(""), p.path()),
         Err(_) => "(bad link)".into(),

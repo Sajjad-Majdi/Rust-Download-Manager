@@ -231,6 +231,8 @@ strings! {
     step1: "Copy the address and open it in the browser", "نشانی را کپی و در مرورگر باز کنید";
     step2: "Switch on Developer mode", "Developer mode را روشن کنید";
     step3: "Drag this folder onto the page", "این پوشه را روی صفحه بکشید";
+    agents: "Agents", "ایجنت‌ها";
+    agent_give: "Give this text to your AI agent, then it can download with RDM", "این متن را به ایجنت خود بدهید تا بتواند با RDM دانلود کند";
     copy: "Copy", "کپی";
     open_folder: "Open folder", "باز کردن پوشه";
     ext_missing: "The extension folder is missing. Install RDM again.", "پوشه افزونه پیدا نشد. RDM را دوباره نصب کنید.";

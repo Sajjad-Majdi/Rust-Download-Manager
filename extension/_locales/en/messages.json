@@ -148,6 +148,8 @@
   "checkingMore": {
     "message": "Checking more qualities…"
   },
+  "onlyInBrowser": { "message": "This address works only inside the page" },
+  "bestQuality": { "message": "Best quality" },
   "probeFailed": {
     "message": "Couldn't read the video link"
   },

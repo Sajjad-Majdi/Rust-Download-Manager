@@ -85,6 +85,24 @@ test("YouTube: a card's or preview's own video counts, not the page's", () => {
   assert.equal(RDMSites.resolve(main, "https://www.youtube.com/watch?v=BBBBBBBBBBB", "x").videoId, "BBBBBBBBBBB");
 });
 
+test("YouTube: the page's own list gives one row per height, H.264 first, with the sound counted in", () => {
+  const f = (h, mime, len, more = {}) => ({ w: (h * 16) / 9, h, fps: 30, mime, len, rate: len, ...more });
+  const info = {
+    title: "A film - YouTube",
+    formats: [
+      f(1080, 'video/webm; codecs="vp9"', 90), f(1080, 'video/mp4; codecs="avc1.6"', 100), f(1080, 'video/mp4; codecs="av01.0"', 50),
+      f(2160, 'video/webm; codecs="vp9"', 900, { fps: 60 }), { ...f(720, 'video/mp4; codecs="avc1"', 40), w: 720, h: 1280 },
+      f(0, 'audio/mp4; codecs="mp4a"', 7), f(0, 'audio/webm; codecs="opus"', 8), f(0, 'audio/mp4; codecs="mp4a"', 99, { dub: true }),
+    ],
+  };
+  const rows = RDMMedia.youtubeRows(info, "https://www.youtube.com/watch?v=x");
+  assert.deepEqual(rows.map((r) => [r.height, r.format, r.size, r.audioOnly]), [[2160, "WEBM", 908, false], [1080, "MP4", 107, false], [720, "MP4", 47, false], [0, "M4A", 7, true]]);
+  assert.deepEqual(rows[1].media, { kind: "page", video: null, audio: null, audio_only: false, height: 1080, format: "MP4", title: "A film" });
+  assert.deepEqual(RDMMedia.youtubeRows(null, "x"), []);
+  assert.equal(RDMMedia.isAdMedia("https://r1.gvt1.com/videoplayback/id/1/x.mp4"), true);
+  assert.equal(RDMMedia.isAdMedia("https://cdn.site.test/film.mp4"), false);
+});
+
 test("parseYouTubeUrl normalizes progressive, adaptive, audio and flags UMP", () => {
   const prog = RDMMedia.parseYouTubeUrl(
     "https://rr1---sn.googlevideo.com/videoplayback?expire=1&itag=22&range=0-999&rn=1&rbuf=0&clen=50000000&mime=video/mp4"

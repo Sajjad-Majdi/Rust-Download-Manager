@@ -38,8 +38,56 @@
     return "";
   }
 
+  // YouTube's player answers hold every quality of a video: kept per video, so the list is there at the click.
+  const ytSeen = new Map(); // video id -> compactYt()
+
+  function compactYt(pr) {
+    const vd = pr && pr.videoDetails;
+    const af = pr && pr.streamingData && pr.streamingData.adaptiveFormats;
+    if (!vd || !vd.videoId || vd.isLive || !Array.isArray(af) || !af.length) return null;
+    return {
+      videoId: String(vd.videoId),
+      title: String(vd.title || ""),
+      seconds: Number(vd.lengthSeconds) || 0,
+      formats: af.map((f) => ({
+        w: f.width || 0,
+        h: f.height || 0,
+        fps: f.fps || 0,
+        mime: String(f.mimeType || ""),
+        len: Number(f.contentLength) || 0,
+        rate: f.averageBitrate || f.bitrate || 0,
+        drc: !!f.isDrc,
+        dub: !!(f.audioTrack && f.audioTrack.audioIsDefault === false),
+      })),
+    };
+  }
+
+  function rememberYt(pr) {
+    const c = compactYt(pr);
+    if (!c) return;
+    ytSeen.delete(c.videoId);
+    ytSeen.set(c.videoId, c);
+    if (ytSeen.size > 60) ytSeen.delete(ytSeen.keys().next().value);
+  }
+
+  function ytFormats(videoId) {
+    if (window.ytInitialPlayerResponse) rememberYt(window.ytInitialPlayerResponse);
+    for (const p of document.querySelectorAll(".html5-video-player")) {
+      try {
+        if (typeof p.getPlayerResponse === "function") rememberYt(p.getPlayerResponse());
+      } catch {}
+    }
+    return ytSeen.get(videoId) || null;
+  }
+
   function inspectText(url, ct, text, extra) {
     if (typeof text !== "string" || !text) return;
+    if (/\/youtubei\/v1\/player\b/.test(url)) {
+      try {
+        rememberYt(JSON.parse(text));
+      } catch {}
+      return;
+    }
     const clipped = text.length > MAX_TEXT ? text.slice(0, MAX_TEXT) : text;
     const fmt = classifyManifest(clipped, url, ct);
     if (fmt) {
@@ -294,12 +342,14 @@
 
   window.addEventListener("message", (e) => {
     if (e.source !== window || !e.data || e.data.__rdmQuery !== 1) return;
-    const { id, kind, tag } = e.data;
+    const { id, kind, tag, arg } = e.data;
     let data = null;
     try {
       if (kind === "video-meta" && tag) {
         const el = document.querySelector(`[data-rdm-q="${CSS.escape(tag)}"]`);
         if (el) data = { videoId: findReactVideoId(el) };
+      } else if (kind === "yt-formats") {
+        data = ytFormats(String(arg || ""));
       } else if (kind === "page-state") {
         const out = {};
         if (window.ytInitialPlayerResponse) {

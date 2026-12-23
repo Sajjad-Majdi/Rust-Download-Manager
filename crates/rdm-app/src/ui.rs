@@ -164,6 +164,7 @@ pub enum Set {
     AskEach,
     Browser(u8),
     CopyAddress,
+    CopyPrompt,
     OpenExt,
     Proxy(u8),
     ProxyTest,

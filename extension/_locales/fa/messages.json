@@ -148,6 +148,8 @@
   "checkingMore": {
     "message": "در حال بررسی کیفیت‌های بیشتر…"
   },
+  "onlyInBrowser": { "message": "این نشانی فقط داخل خود صفحه کار می‌کند" },
+  "bestQuality": { "message": "بهترین کیفیت" },
   "probeFailed": {
     "message": "خواندن لینک ویدیو نشد"
   },

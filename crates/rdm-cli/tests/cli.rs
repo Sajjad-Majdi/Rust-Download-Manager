@@ -245,4 +245,14 @@ fn queues_cli_and_move_and_schedule_work() {
     assert_eq!(code, 0, "{v}");
     assert_eq!(v["data"][0]["state"], "done");
     assert_eq!(v["data"][0]["queue"], 1);
+
+    // The main queue goes by the name the app shows; no second one is made.
+    let (code, v) = rdm.run(&["add", &format!("{base}/n3.bin"), "--queue", "main queue", "--wait", "--timeout", "20"]);
+    assert_eq!(code, 0, "{v}");
+    let id3 = v["ids"][0].as_u64().expect("the new id, also with --wait");
+    assert_eq!((v["data"][0]["queue"].as_u64(), v["data"][0]["queue_name"].as_str()), (Some(1), Some("Main queue")));
+    assert_eq!(rdm.run(&["queue", "add", "Main queue"]).0, 6);
+    let (_, v) = rdm.run(&["list", "--queue", "Main queue"]);
+    assert_eq!(v["data"].as_array().unwrap().iter().map(|d| d["id"].as_u64().unwrap()).collect::<Vec<_>>(), [id2, id3]);
+    assert_eq!(rdm.run(&["list", "--queue", "nosuch"]).0, 3);
 }

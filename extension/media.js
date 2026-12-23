@@ -927,6 +927,62 @@
     return all.slice(0, 2).join(" · ") + (all.length > 2 ? ` +${all.length - 2}` : "");
   };
 
+  // YouTube's own list (page-hook.js compactYt) as rows, one per height, chosen the way the engine chooses.
+  RDMMedia.youtubeRows = function (info, pageUrl) {
+    if (!info || !Array.isArray(info.formats)) return [];
+    const family = (f) => (/webm/i.test(f.mime) ? "webm" : "mp4");
+    const codec = (f) => (/avc1|h264/i.test(f.mime) ? 5 : /vp0?9/i.test(f.mime) ? 3 : /av01/i.test(f.mime) ? 1 : 0);
+    const names = { 5: "H.264", 3: "VP9", 1: "AV1", 0: "" };
+    const audio = info.formats.filter((f) => /^audio\//i.test(f.mime) && !f.dub && !f.drc);
+    const bestAudio = (fam) => audio.filter((f) => family(f) === fam).sort((a, b) => b.rate - a.rate)[0];
+    const sound = { mp4: bestAudio("mp4"), webm: bestAudio("webm") };
+    const byHeight = new Map();
+    for (const f of info.formats) {
+      const h = RDMMedia.effectiveHeight(f.w, f.h);
+      if (!/^video\//i.test(f.mime) || !h) continue;
+      const cur = byHeight.get(h);
+      const better = !cur || codec(f) - codec(cur) || f.fps - cur.fps || f.rate - cur.rate;
+      if (better === true || better > 0) byHeight.set(h, f);
+    }
+    const title = RDMMedia.cleanTitle(info.title || "");
+    const row = (h, f, size, audioOnly) => {
+      const format = audioOnly ? (family(f) === "mp4" ? "M4A" : "OPUS") : family(f) === "mp4" ? "MP4" : "WEBM";
+      return {
+        label: audioOnly ? "" : RDMMedia.qualityName(h) || "",
+        url: pageUrl,
+        sourceUrl: pageUrl,
+        size,
+        approx: true,
+        fps: audioOnly ? 0 : f.fps,
+        kind: "page",
+        format,
+        height: h,
+        audioOnly,
+        videoOnly: false,
+        note: audioOnly ? "" : names[codec(f)],
+        media: { kind: "page", video: null, audio: null, audio_only: audioOnly, height: h, format, title },
+      };
+    };
+    const rows = [...byHeight.entries()]
+      .sort((a, b) => b[0] - a[0])
+      .map(([h, f]) => row(h, f, f.len ? f.len + ((sound[family(f)] || {}).len || 0) : 0, false));
+    const a = sound.mp4 || sound.webm;
+    if (rows.length && a) rows.push(row(0, a, a.len, true));
+    return rows;
+  };
+
+  // The player of an advert, not the video of the page.
+  const AD_HOST =
+    /(^|\.)(2mdn\.net|doubleclick\.net|gvt1\.com|googlesyndication\.com|imasdk\.googleapis\.com|fwmrm\.net|freewheel\.tv|innovid\.com|springserve\.com|teads\.tv|smartadserver\.com|adnxs\.com|spotx\.tv|spotxchange\.com)$/i;
+  RDMMedia.isAdMedia = function (url) {
+    try {
+      const u = new URL(url);
+      return AD_HOST.test(u.hostname) || /[?&]source=gfp_video_ads\b/.test(u.search) || /\/videoplayback\/id\//.test(u.pathname);
+    } catch {
+      return false;
+    }
+  };
+
   if (typeof module !== "undefined" && module.exports) module.exports = RDMMedia;
   root.RDMMedia = RDMMedia;
 })(typeof globalThis !== "undefined" ? globalThis : this);

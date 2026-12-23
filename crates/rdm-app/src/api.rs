@@ -58,5 +58,7 @@ pub trait Sys {
     fn bridge_state(&self) -> [bool; 2];
     fn register_bridge(&self) -> bool;
     fn extension_dir(&self) -> Option<PathBuf>;
+    /// The command line tool that was installed with the app.
+    fn cli_path(&self) -> Option<PathBuf>;
     fn system_dark(&self) -> bool;
 }

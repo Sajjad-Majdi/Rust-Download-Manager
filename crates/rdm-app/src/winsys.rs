@@ -82,6 +82,11 @@ impl Sys for WinSys {
         let d = exe.parent()?.join("extension");
         d.exists().then_some(d)
     }
+    fn cli_path(&self) -> Option<PathBuf> {
+        let exe = std::env::current_exe().ok()?;
+        let d = exe.parent()?.join("cli").join("rdm.exe");
+        d.exists().then_some(d)
+    }
     fn system_dark(&self) -> bool {
         os::system_dark()
     }

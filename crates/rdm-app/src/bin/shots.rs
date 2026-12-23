@@ -186,12 +186,20 @@ fn main() {
         });
         go(&format!("5-finished-{th}"), dark, false, fake::sample(), big, 1.0, &|s| s.app.go(Page::Finished));
         go(&format!("6-settings-{th}"), dark, false, fake::sample(), big, 1.0, &|s| s.app.go(Page::Settings));
-        for (k, n) in [(1u8, "downloads"), (2, "browser"), (3, "network"), (4, "advanced")] {
+        for (k, n) in [(1u8, "downloads"), (2, "browser"), (3, "agents"), (4, "network"), (5, "advanced")] {
             go(&format!("a-set-{n}-{th}"), dark, false, fake::sample(), big, 1.0, &|s| {
                 s.app.go(Page::Settings);
                 s.app.section = k;
             });
         }
+        go(&format!("a-set-agents-long-{th}"), dark, false, fake::sample(), (1040.0, 1240.0), 1.0, &|s| {
+            s.app.go(Page::Settings);
+            s.app.section = 3;
+        });
+        go(&format!("a-set-agents-fa-{th}"), dark, true, fake::sample(), (820.0, 900.0), 1.0, &|s| {
+            s.app.go(Page::Settings);
+            s.app.section = 3;
+        });
         go(&format!("b-ask-one-{th}"), dark, false, fake::sample(), (560.0, 420.0), 1.0, &|s| ask(s, &[link]));
         go(&format!("b-ask-many-{th}"), dark, false, fake::sample(), (560.0, 560.0), 1.0, &|s| ask(s, &[link, "https://example.org/a/very-long-file-name-that-does-not-fit-in-one-line-of-the-form-2026-12-23.tar.zst", "https://example.org/clip.mp4"]));
         go(&format!("b-ask-queue-{th}"), dark, false, fake::sample(), (560.0, 560.0), 1.0, &|s| {

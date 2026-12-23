@@ -24,12 +24,13 @@ hidden when needed. Add --json to any command for one JSON reply on stdout.
       -k, --checksum SUM            check the file, e.g. sha256:9f86d0...
       -H, --header 'Name: value'    request header (cookie, authorization, ...)
       -r, --referrer URL            page the link came from
-          --later | --paused        put on the default queue / add paused
-          --queue NAME              put into queue NAME (creates it when missing)
+          --later | --paused        waits for the start of its queue / add paused
+          --queue NAME              put into queue NAME (creates it when missing);
+                                    'Main queue' is the one links go to anyway
           --by NAME                 who adds it (an agent name); shown in RDM
           --wait [--timeout SECS]   wait until done or failed
   rdm probe <url>                 name, size and resume support, no download
-  rdm list [--state S]... [--search TEXT] [--by NAME]
+  rdm list [--state S]... [--search TEXT] [--by NAME] [--queue NAME]
                                   states: queued later downloading retrying
                                   paused verifying done failed
   rdm info <id>                   one download
@@ -42,11 +43,11 @@ hidden when needed. Add --json to any command for one JSON reply on stdout.
   rdm queue set NAME JSON         update a queue (name, schedule, end_action, max_active, speed_limit)
   rdm set-url <id> <url>          new link for an expired one (keeps the data)
   rdm limit <SPEED|0> [--id ID]   speed limit for all (or one) downloads
-  rdm schedule [--set JSON]       read or change the default queue schedule
+  rdm schedule [--set JSON]       read or change the main queue's schedule
   rdm settings [--set JSON]       read or change settings (only the given keys)
   rdm wait [<id>...] [--timeout SECS]  block until done or failed
   rdm watch [<id>...]             one JSON event per line until Ctrl+C
-  rdm ping | rdm quit
+  rdm ping | rdm quit | rdm version
 
 exit codes: 0 ok, 1 a download failed or an error, 2 bad command line,
 3 no such download, 4 timed out, 5 RDM unreachable, 6 refused (declined or
@@ -117,6 +118,15 @@ fn run(args: Vec<String>) -> i32 {
         return EXIT_USAGE;
     }
     let cmd = args.remove(0);
+    if matches!(cmd.as_str(), "version" | "--version" | "-V") {
+        let v = env!("CARGO_PKG_VERSION");
+        if json {
+            println!("{}", serde_json::json!({ "ok": true, "version": v }));
+        } else {
+            println!("rdm {v}");
+        }
+        return 0;
+    }
     let parsed = match parse(&cmd, &args) {
         Ok(p) => p,
         Err(Some(msg)) => return out.fail(EXIT_USAGE, reason::INVALID, &format!("{msg}\n\n{USAGE}")),
@@ -141,7 +151,11 @@ fn run(args: Vec<String>) -> i32 {
                 }
                 let w = Request::Wait { ids: reply.ids.clone(), timeout_ms: timeout };
                 return match call(&w, false) {
-                    Ok(r) => out.reply(&r, print_records),
+                    Ok(mut r) => {
+                        // the new ids too, as without --wait
+                        r.ids = reply.ids;
+                        out.reply(&r, print_records)
+                    }
                     Err(e) => unreachable(&out, &e),
                 };
             }
@@ -249,7 +263,7 @@ fn parse(cmd: &str, args: &[String]) -> Result<Cmd, Option<String>> {
             [url] => call(Request::Probe { item: Item { url: url.clone(), ..item } }),
             _ => Err(Some("usage: rdm probe <url>".into())),
         },
-        "list" | "ls" | "status" => call(Request::List { filter: ListFilter { states, ids: ids(&pos)?, search, source: None, by } }),
+        "list" | "ls" | "status" => call(Request::List { filter: ListFilter { states, ids: ids(&pos)?, search, source: None, by, queue: queue_opt } }),
         "info" => match ids(&pos)?.as_slice() {
             [id] => call(Request::Info { id: *id }),
             _ => Err(Some("usage: rdm info <id>".into())),
@@ -432,6 +446,7 @@ fn human(cmd: &str, r: &Reply) {
         "add" | "get" => println!("added {}", ids_text(&r.ids)),
         "list" | "ls" | "status" | "info" => print_records(r),
         "queue" | "queues" => print_queues(r),
+        "wait" => print_records(r),
         "ping" => println!("RDM {} is running", r.version.as_deref().unwrap_or("?")),
         _ => match &r.data {
             Some(d) => println!("{}", serde_json::to_string_pretty(d).unwrap_or_default()),
@@ -453,7 +468,7 @@ fn print_queues(r: &Reply) {
         let q = &qs["queue"];
         let id = q["id"].as_u64().unwrap_or(0);
         let raw_name = q["name"].as_str().unwrap_or("");
-        let name = if raw_name.is_empty() { "(default)" } else { raw_name };
+        let name = if raw_name.is_empty() { "Main queue" } else { raw_name };
         let running = if qs["running"].as_bool().unwrap_or(false) { "running" } else { "stopped" };
         let max_active = q["max_active"].as_u64().unwrap_or(1);
         let end = q["end_action"].as_str().unwrap_or("nothing");
@@ -487,11 +502,12 @@ fn print_records(r: &Reply) {
             _ => String::new(),
         };
         let line = format!(
-            "{:>5}  {:<11} {:>6} {:>10}  {}{}",
+            "{:>5}  {:<11} {:>6} {:>10}  {:<12}  {}{}",
             d["id"].as_u64().unwrap_or(0),
             d["state"].as_str().unwrap_or("?"),
             pct.map(|p| format!("{p:.0}%")).unwrap_or_default(),
             total.map(human_size).unwrap_or_else(|| "?".into()),
+            d["queue_name"].as_str().unwrap_or(""),
             name,
             extra
         );

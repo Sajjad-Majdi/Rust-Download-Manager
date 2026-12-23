@@ -277,6 +277,9 @@ impl Sys for FakeSys {
     fn extension_dir(&self) -> Option<PathBuf> {
         None
     }
+    fn cli_path(&self) -> Option<PathBuf> {
+        Some(PathBuf::from(r"C:\Users\You\AppData\Local\Programs\RDM\cli\rdm.exe"))
+    }
     fn system_dark(&self) -> bool {
         self.dark
     }

@@ -1,10 +1,10 @@
-//! The settings: five sections, one line per setting, no texts under them.
+//! The settings: six sections, one line per setting, no texts under them.
 
 
 use crate::anim::{NORMAL, Spring, key};
 use crate::app::{App, Item, Pick};
 use crate::fmt;
-use crate::gfx::{Align, R};
+use crate::gfx::{Align, C, R};
 use crate::theme::{ACCENTS, Theme};
 use crate::ui::{Btn, FieldId, FieldOpts, Hit, Page, Set, Ui, ic};
 use crate::view::{field, scrollbar};
@@ -23,11 +23,11 @@ pub fn page(ui: &mut Ui, app: &mut App, body: R) {
     let t = ui.tr;
     let th = ui.th.clone();
     let live = app.page == Page::Settings;
-    let names = [t.general, t.downloads, t.browser, t.network, t.advanced];
+    let names = [t.general, t.downloads, t.browser, t.agents, t.network, t.advanced];
     // the sections: a row on top (the pages have the side bar)
     let total = (body.w - 40.0).min(860.0);
     let x0 = (body.cx() - total / 2.0).round();
-    let cw = (total / 5.0).min(124.0);
+    let cw = (total / 6.0).min(124.0);
     let cell = |k: usize| R::new(x0 + k as f32 * cw, body.y + 10.0, cw, 34.0);
     let c = cell(app.section as usize);
     let tx = ui.a.spring(key("secx"), c.x, Spring::Bouncy);
@@ -54,7 +54,7 @@ pub fn page(ui: &mut Ui, app: &mut App, body: R) {
     }
     let sc = ui.a.spring(key("sc_set"), app.scroll[3], Spring::Snappy);
     let fade = ui.a.appear(key(("secin", app.section)), live, 0.24);
-    for k in 0..5u8 {
+    for k in 0..6u8 {
         if k != app.section {
             ui.a.forget(key(("secin", k)));
         }
@@ -68,7 +68,8 @@ pub fn page(ui: &mut Ui, app: &mut App, body: R) {
         0 => general(ui, app, &mut p),
         1 => downloads(ui, app, &mut p),
         2 => browser(ui, app, &mut p),
-        3 => network(ui, app, &mut p),
+        3 => agents(ui, app, &mut p),
+        4 => network(ui, app, &mut p),
         _ => advanced(ui, app, &mut p),
     }
     ui.cv.unclip();
@@ -250,6 +251,63 @@ fn browser(ui: &mut Ui, app: &mut App, p: &mut Pen) {
             ui.cv.text_wrap(s, R::new(r.x + 34.0, r.y + 6.0, w, r.h - 6.0), 13.0, 400, Align::Left, th.text, 2);
         }
     }
+}
+
+/// What an AI agent has to know to download with RDM; the user copies it into any agent.
+pub fn agent_prompt(app: &App) -> String {
+    let rdm = app.sys.cli_path().map_or("rdm.exe".to_string(), |p| p.display().to_string());
+    include_str!("agent_prompt.txt").replace("\r\n", "\n").replace("{rdm}", &rdm).trim_end().to_string()
+}
+
+fn agents(ui: &mut Ui, app: &mut App, p: &mut Pen) {
+    let t = ui.tr;
+    let th = ui.th.clone();
+    let bw = ui.btn_w(t.copy, ic::COPY);
+    ui.cv.text(t.agent_give, R::new(p.x + 4.0, p.y, p.w - bw - 16.0, 36.0), 13.5, 600, Align::Left, th.text);
+    ui.btn(Hit::Set(Set::CopyPrompt), R::new(p.x + p.w - bw, p.y, bw, 36.0), ic::COPY, t.copy, Btn::Primary);
+    p.y += 36.0 + 12.0;
+    // the text itself, its commands on a ground of their own
+    const PAD: f32 = 18.0;
+    let text = agent_prompt(app);
+    let (x, w) = (p.x + PAD, p.w - 2.0 * PAD);
+    let mut rows: Vec<(&str, bool, f32, f32)> = vec![];
+    let mut y = PAD - 4.0;
+    for l in text.split('\n') {
+        let cmd = l.starts_with("  ");
+        let l = l.trim();
+        if l.is_empty() {
+            y += 10.0;
+            continue;
+        }
+        if !cmd && rows.last().is_some_and(|r| r.1) {
+            y += 5.0;
+        }
+        let (tw, pad) = if cmd { (w - 24.0, 5.0) } else { (w, 1.0) };
+        let h = ui.cv.text_wrap(l, R::new(0.0, 0.0, tw, 0.0), 13.0, 400, Align::Left, C(0.0, 0.0, 0.0, 0.0), 12).max(18.0) + 2.0 * pad;
+        rows.push((l, cmd, y, h));
+        y += h;
+    }
+    group(ui, p, y + PAD - 4.0);
+    for (k, (l, cmd, ry, h)) in rows.iter().enumerate() {
+        let r = R::new(x, p.y + ry, w, *h);
+        if *cmd {
+            let first = k == 0 || !rows[k - 1].1;
+            let last = k + 1 == rows.len() || !rows[k + 1].1;
+            let g = R::new(r.x, r.y + if first { 2.0 } else { 0.0 }, r.w, r.h - if first { 2.0 } else { 0.0 } - if last { 2.0 } else { 0.0 });
+            if first && last {
+                ui.cv.fill_round(g, 6.0, th.field);
+            } else {
+                // neighbours are one block
+                ui.cv.clip(g);
+                ui.cv.fill_round(R::new(g.x, g.y - if first { 0.0 } else { 8.0 }, g.w, g.h + if first { 0.0 } else { 8.0 } + if last { 0.0 } else { 8.0 }), 6.0, th.field);
+                ui.cv.unclip();
+            }
+            ui.cv.text_wrap(l, R::new(r.x + 12.0, r.y + 5.0, r.w - 24.0, r.h), 13.0, 400, Align::Left, th.text, 12);
+        } else {
+            ui.cv.text_wrap(l, R::new(r.x, r.y + 1.0, r.w, r.h), 13.0, if l.ends_with(':') && l.len() < 60 { 600 } else { 400 }, Align::Left, th.text2, 12);
+        }
+    }
+    p.y += y + PAD - 4.0;
 }
 
 fn network(ui: &mut Ui, app: &mut App, p: &mut Pen) {

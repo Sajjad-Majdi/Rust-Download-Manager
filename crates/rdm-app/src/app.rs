@@ -288,7 +288,7 @@ pub struct App {
     pub drop_on: bool,
     /// A link in the clipboard that is not in the list yet.
     pub clip: Option<Vec<String>>,
-    clip_seen: String,
+    pub(crate) clip_seen: String,
     pub clock_typed: Option<(u8, String)>,
     pub maximized: bool,
     pub out: Vec<Out>,

@@ -609,7 +609,7 @@
     if (!isPlayer(el)) return;
     const items = [];
     for (const { src } of sourcesOf(el)) {
-      if (reportedUrls.has(src)) continue;
+      if (reportedUrls.has(src) || M.isAdMedia(src)) continue;
       reportedUrls.add(src);
       const last = src.split(/[?#]/)[0].split("/").pop() || src;
       items.push({
@@ -922,7 +922,7 @@
   let querySeq = 0;
   const pendingQueries = new Map();
 
-  function queryPageWorld(kind, el) {
+  function queryPageWorld(kind, el, arg) {
     return new Promise((resolve) => {
       const id = ++querySeq;
       let tag = "";
@@ -947,7 +947,7 @@
         resolve(data);
       });
       try {
-        window.postMessage({ __rdmQuery: 1, id, kind, tag }, "*");
+        window.postMessage({ __rdmQuery: 1, id, kind, tag, arg }, "*");
       } catch {
         clearTimeout(timer);
         pendingQueries.delete(id);
@@ -1048,11 +1048,14 @@
         if (k.manifest) o.manifest = k.manifest;
       }
     }
-    if (own.length) return own;
+    // A plain file beside a captured stream of the same frame is an advert or a preview: the stream is the video.
+    const ownReal = own.filter((o) => !M.isAdMedia(o.url));
+    const streamHere = media.some((m) => (isStreamEntry(m) || !!m.manifest) && !m.unsupported);
+    if (ownReal.length && !(streamHere && ownReal.every((o) => !isStreamEntry(o) && !o.manifest))) return ownReal;
 
     const withDur = media.map((m) => ({ ...m, duration: m.duration || dur }));
     const streams = withDur.filter((m) => isStreamEntry(m) || !!m.manifest);
-    const directNet = withDur.filter((m) => !isStreamEntry(m) && !m.manifest);
+    const directNet = withDur.filter((m) => !isStreamEntry(m) && !m.manifest && !M.isAdMedia(m.url));
     // Keep recency order across feed videos; only prefer master over variant within the same 4s burst.
     streams.sort((a, b) => {
       const dt = (b.at || 0) - (a.at || 0);
@@ -1213,7 +1216,9 @@
         setIcon("go");
         setState("", t("cancelled"));
       } else {
-        const msg = errorText(reply);
+        // the address of a file that only the page itself may read
+        const inPage = reply && reply.reason === "probe_failed" && q.media && q.media.kind === "direct" && /HTTP 40[13]/.test(reply.error || "");
+        const msg = inPage ? t("onlyInBrowser") : errorText(reply);
         b.classList.remove("sending", "sent");
         b.classList.add("fail");
         sl.textContent = msg;
@@ -1291,6 +1296,29 @@
 
     // YouTube (and any engine-opened page site): ask engine via `formats` with kind:"page".
     if (siteRes && siteRes.mode === "page_formats") {
+      // YouTube's page holds the list already: show it now, and let RDM read the links meanwhile.
+      if (siteRes.site === "youtube") {
+        const own = M.youtubeRows(await queryPageWorld("yt-formats", null, siteRes.videoId), siteRes.pageUrl);
+        if (target !== el || !open || seq !== panelSeq) return;
+        if (own.length) {
+          const ahead = safeSend({ type: "formats", prefetch: true, now: true, url: siteRes.pageUrl, title });
+          panel.querySelectorAll(".shim, .wait, .more").forEach((s) => s.remove());
+          const name = own[0].media.title || title;
+          listWrap.replaceChildren(...own.map((q, i) => makeRow(q, i, name)));
+          place();
+          const a = await ahead;
+          if (!a || !/^(needs_component|component_loading)$/.test(a.reason || "")) return;
+        }
+      }
+      // Without a list yet, the best quality can be taken at once.
+      const early = setTimeout(() => {
+        if (target !== el || !open || seq !== panelSeq || listWrap.firstChild) return;
+        const best = { label: t("bestQuality"), url: siteRes.pageUrl, sourceUrl: siteRes.pageUrl, size: 0, kind: "page", format: "", height: 0, audioOnly: false };
+        best.media = { kind: "page", video: null, audio: null, audio_only: false, height: 0, format: "", title };
+        panel.querySelectorAll(".shim").forEach((s) => s.remove());
+        listWrap.replaceChildren(makeRow(best, 0, title));
+        place();
+      }, 3000);
       const loadPageFormats = async () => {
         if (target !== el || !open || seq !== panelSeq) return;
         const r = await safeSend({
@@ -1299,7 +1327,9 @@
           pageUrl: location.href,
           title,
         });
-        if (target !== el || !open || seq !== panelSeq) return;
+        clearTimeout(early);
+        // (the row of the best quality was pressed meanwhile: leave it alone)
+        if (target !== el || !open || seq !== panelSeq || busy || listWrap.querySelector(".sent")) return;
         panel.querySelectorAll(".shim, .wait, .more").forEach((s) => s.remove());
         if (r && r.ok && r.data && Array.isArray(r.data.rows) && r.data.rows.length) {
           const cleanT = M.cleanTitle(r.data.title || title);
@@ -1528,6 +1558,47 @@
     },
     { signal: ac.signal }
   );
+
+  // ───── Qualities read ahead: when the video of a page plays, or the mouse rests on the button ─────
+
+  const warmed = new Set();
+
+  function warm(el) {
+    if (!el || !el.isConnected || document.visibilityState !== "visible" || siteOff) return;
+    if (!S || typeof S.match !== "function" || !S.match(location.href)) return;
+    const r = S.resolve(el, location.href, "");
+    if (!r || r.mode !== "page_formats" || warmed.has(r.pageUrl)) return;
+    warmed.add(r.pageUrl);
+    safeSend({ type: "formats", prefetch: true, url: r.pageUrl, title: M.cleanTitle(document.title || "") });
+  }
+
+  document.addEventListener(
+    "playing",
+    (e) => {
+      const el = e.target;
+      const here = location.href;
+      // only the page's own video, not the previews of a feed
+      if (!isVideo(el) || !S || typeof S.match !== "function") return;
+      const a = S.match(here);
+      if (!a || typeof a.watchUrl !== "function" || !a.watchUrl(here) || (typeof a.cardUrl === "function" && a.cardUrl(el))) return;
+      setTimeout(() => {
+        if (location.href === here && !el.paused) warm(el);
+      }, 2000);
+    },
+    { capture: true, passive: true, signal: ac.signal }
+  );
+  let restTimer = 0;
+  pill.addEventListener(
+    "pointerenter",
+    () => {
+      clearTimeout(restTimer);
+      const el = target;
+      restTimer = setTimeout(() => target === el && warm(el), 150);
+    },
+    { signal: ac.signal }
+  );
+  pill.addEventListener("pointerleave", () => clearTimeout(restTimer), { signal: ac.signal });
+
   // ───── Global Prevent (Alt) & Force (Alt+Shift or Insert) modifier keys + <a download> hints ─────
 
   const mod = { alt: false, shift: false, ctrl: false, ins: false };

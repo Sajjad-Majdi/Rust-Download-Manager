@@ -38,6 +38,7 @@ pub use download::DetailedProbe;
 pub use engine::Engine;
 pub use filename::sanitize_file_name;
 pub use limiter::RateLimiter;
+pub use log::short_url;
 pub use schedule::{Schedule, Weekday};
 pub use sys::{power_off, sleep_now};
 pub use types::{

@@ -168,9 +168,9 @@ fn offscreen_walk_all_pages_controls_folder_move_anchors_and_idle() {
     input::click(&mut app, Hit::BarClose, Mods::default(), Win::Main);
     assert!(app.sel.is_empty());
 
-    // 8. Change every setting across all 5 sections
+    // 8. Change every setting across all 6 sections
     input::click(&mut app, Hit::Gear, Mods::default(), Win::Main);
-    for sec in 0..5u8 {
+    for sec in 0..6u8 {
         input::click(&mut app, Hit::Set(Set::Section(sec)), Mods::default(), Win::Main);
         paint_main(&mut app, &cv, &mut a, size);
     }
@@ -179,8 +179,9 @@ fn offscreen_walk_all_pages_controls_folder_move_anchors_and_idle() {
         Set::Autostart, Set::KeepTray, Set::NotifyFinished, Set::NotifyFailed, Set::NotifyLater,
         Set::Section(1), Set::SortType, Set::AtOnce(1), Set::Conns(-1), Set::ResumeStart, Set::KeepAwake, Set::AutoRetry, Set::AutoRetry,
         Set::Section(2), Set::Catch, Set::AskEach, Set::Browser(1), Set::CopyAddress,
-        Set::Section(3), Set::Proxy(2), Set::Proxy(0), Set::SmartRoute,
-        Set::Section(4), Set::Defaults,
+        Set::Section(3), Set::CopyPrompt,
+        Set::Section(4), Set::Proxy(2), Set::Proxy(0), Set::SmartRoute,
+        Set::Section(5), Set::Defaults,
     ];
     for s in toggles {
         input::click(&mut app, Hit::Set(s), Mods::default(), Win::Main);

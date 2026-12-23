@@ -112,7 +112,16 @@ pub fn record(i: &DownloadInfo) -> Value {
 }
 
 fn queue_names(engine: &Engine) -> HashMap<QueueId, String> {
-    engine.queues().into_iter().map(|qs| (qs.queue.id, qs.queue.name)).collect()
+    let name = |q: Queue| if q.id == DEFAULT_QUEUE && q.name.is_empty() { MAIN_QUEUE.to_string() } else { q.name };
+    engine.queues().into_iter().map(|qs| (qs.queue.id, name(qs.queue))).collect()
+}
+
+/// What the app calls the queue every download goes to first, while it has no name of its own.
+pub const MAIN_QUEUE: &str = "Main queue";
+
+/// The names people and agents use for that queue.
+fn is_main(raw: &str) -> bool {
+    matches!(raw.trim().to_lowercase().as_str(), "main queue" | "main" | "default" | "(default)" | "صف اصلی")
 }
 
 fn record_with_queues(i: &DownloadInfo, names: &HashMap<QueueId, String>) -> Value {
@@ -139,10 +148,8 @@ fn find_queue(engine: &Engine, raw: &str) -> Option<Queue> {
         return Some(qs.queue.clone());
     }
     let lower = raw.to_lowercase();
-    queues
-        .into_iter()
-        .find(|qs| !qs.queue.name.is_empty() && qs.queue.name.to_lowercase() == lower)
-        .map(|qs| qs.queue)
+    let named = queues.iter().find(|qs| !qs.queue.name.is_empty() && qs.queue.name.to_lowercase() == lower);
+    named.or_else(|| queues.iter().find(|qs| is_main(raw) && qs.queue.id == DEFAULT_QUEUE)).map(|qs| qs.queue.clone())
 }
 
 fn resolve_or_create_queue(engine: &Engine, raw: &str) -> Result<QueueId, Reply> {
@@ -393,8 +400,19 @@ pub async fn answer(engine: &Engine, host: &std::sync::Arc<dyn Host>, call: Call
         },
         Request::List { filter } => {
             let names = queue_names(engine);
+            let queue = match filter.queue.as_deref() {
+                None => None,
+                Some(raw) => match find_queue(engine, raw) {
+                    Some(q) => Some(q.id),
+                    None => {
+                        let r = Reply::failed(reason::NOT_FOUND, format!("no queue {raw}"));
+                        call.answer(r).await;
+                        return;
+                    }
+                },
+            };
             let list: Vec<Value> =
-                engine.list().iter().filter(|i| matches(i, filter)).map(|i| record_with_queues(i, &names)).collect();
+                engine.list().iter().filter(|i| matches(i, filter) && (queue.is_none() || i.queue == queue)).map(|i| record_with_queues(i, &names)).collect();
             Reply::data(Value::Array(list))
         }
         Request::Info { id } => match engine.get(DownloadId(*id)) {
@@ -493,6 +511,10 @@ pub async fn answer(engine: &Engine, host: &std::sync::Arc<dyn Host>, call: Call
             QueueAction::List => Reply::data(serde_json::to_value(engine.queues()).unwrap_or(Value::Null)),
             QueueAction::Add => {
                 let name = queue.as_deref().unwrap_or("");
+                if is_main(name) {
+                    call.answer(Reply::failed(reason::INVALID, "that is the main queue; it is always there")).await;
+                    return;
+                }
                 match engine.add_queue(name) {
                     Ok(id) => {
                         let qs = engine.queues().into_iter().find(|q| q.queue.id == id);
@@ -611,6 +633,18 @@ pub async fn answer(engine: &Engine, host: &std::sync::Arc<dyn Host>, call: Call
             tokio::spawn(async move {
                 let mut call = call;
                 let (r, added) = offer(&engine, &host, &mut call, &item, size, ask, source).await;
+                if r.outcome == Some(rdm_ipc::Outcome::Failed) || (!r.ok && !matches!(r.reason.as_deref(), Some(reason::USER | reason::CANCELLED))) {
+                    let kind = item.media.as_ref().map_or("file".into(), |m| format!("{:?}", m.kind).to_lowercase());
+                    let sent: Vec<&str> = item.headers.iter().map(|h| h.0.as_str()).collect();
+                    let why = r.error.clone().unwrap_or_default();
+                    engine.note(&format!(
+                        "offer refused: {kind} {} {}: {} [{}]",
+                        rdm_core::short_url(&item.url),
+                        r.reason.as_deref().unwrap_or("?"),
+                        why.chars().take(120).collect::<String>(),
+                        sent.join(",")
+                    ));
+                }
                 if !call.answer(r).await
                     && let Some(id) = added
                 {
@@ -652,13 +686,19 @@ pub async fn answer(engine: &Engine, host: &std::sync::Arc<dyn Host>, call: Call
                 "ask_each": c.ask_each || host.confirm_offers(),
             }))
         }
-        Request::Formats { item } => {
+        Request::Formats { item, prefetch } => {
             let engine = engine.clone();
             let item = item.clone();
+            let prefetch = *prefetch;
             tokio::spawn(async move {
                 let req = request_of_with_settings(&item, &engine.settings());
-                let r = match engine.formats(&req).await {
-                    Ok(out) => Reply::data(serde_json::to_value(&out).unwrap_or(Value::Null)),
+                let found = if prefetch {
+                    engine.read_ahead(&req).map(|()| json!({ "started": true }))
+                } else {
+                    engine.formats(&req).await.map(|out| serde_json::to_value(&out).unwrap_or(Value::Null))
+                };
+                let r = match found {
+                    Ok(out) => Reply::data(out),
                     Err(rdm_core::site::SiteError::NeedsComponent { size }) => {
                         let mut rep = Reply::failed(reason::NEEDS_COMPONENT, reason::message(reason::NEEDS_COMPONENT));
                         rep.data = Some(json!({ "component": "yt-dlp", "size": size }));

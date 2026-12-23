@@ -41,7 +41,9 @@ const FAILURE_UPDATE_COOLDOWN_SECS: i64 = 600;
 const FORMATS_TIMEOUT: Duration = Duration::from_secs(45);
 const SOURCE_TIMEOUT: Duration = Duration::from_secs(120);
 const READ_TIMEOUT: Duration = Duration::from_secs(30);
-const CACHE_TTL: Duration = Duration::from_secs(600);
+const CACHE_TTL: Duration = Duration::from_secs(1800);
+/// All tries of one read together; the browser waits a minute.
+const READ_LIMIT: Duration = Duration::from_secs(50);
 
 /// Single place to configure download URLs for `yt-dlp` and `QuickJS-ng` (and their checksum files).
 #[derive(Debug, Clone)]
@@ -1090,9 +1092,106 @@ fn is_youtube(url: &str) -> bool {
     })
 }
 
+type Answer = Option<Result<ParsedInfo, SiteError>>;
+
+/// One read under way.
+struct Reading {
+    answer: tokio::sync::watch::Receiver<Answer>,
+    task: tokio::task::AbortHandle,
+    /// Nobody waits for it: it was started ahead of a click.
+    ahead: bool,
+}
+
+fn readings() -> &'static Mutex<HashMap<String, Reading>> {
+    static R: OnceLock<Mutex<HashMap<String, Reading>>> = OnceLock::new();
+    R.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// Joins the read of `url` that is under way, or starts it. A read ahead of a click gives way to any other read.
+fn start_reading(
+    data_dir: &Path,
+    settings: &Settings,
+    client: &Client,
+    url: &str,
+    headers: &[(String, String)],
+    route_proxy: Option<&ProxyConfig>,
+    force_refresh: bool,
+    ahead: bool,
+) -> tokio::sync::watch::Receiver<Answer> {
+    let mut g = readings().lock().unwrap();
+    g.retain(|u, r| {
+        let drop_it = r.ahead && u != url;
+        if drop_it {
+            r.task.abort(); // its yt-dlp ends with it
+        }
+        !drop_it
+    });
+    if let Some(r) = g.get_mut(url) {
+        r.ahead &= ahead;
+        return r.answer.clone();
+    }
+    let (tx, rx) = tokio::sync::watch::channel(None);
+    let (data_dir, settings, client, url_, headers, proxy) =
+        (data_dir.to_path_buf(), settings.clone(), client.clone(), url.to_string(), headers.to_vec(), route_proxy.cloned());
+    let task = tokio::spawn(async move {
+        let read = read_formats(&data_dir, &settings, &client, &url_, &headers, proxy.as_ref(), force_refresh);
+        let r = match tokio::time::timeout(READ_LIMIT, read).await {
+            Ok(r) => r,
+            Err(_) => Err(SiteError::Timeout("The page took too long to answer.".into())),
+        };
+        readings().lock().unwrap().remove(&url_);
+        let _ = tx.send(Some(r));
+    });
+    g.insert(url.to_string(), Reading { answer: rx.clone(), task: task.abort_handle(), ahead });
+    rx
+}
+
+/// The qualities of a page. Callers of the same page share one read.
+pub async fn probe_formats(
+    data_dir: &Path,
+    settings: &Settings,
+    client: &Client,
+    url: &str,
+    headers: &[(String, String)],
+    route_proxy: Option<&ProxyConfig>,
+    force_refresh: bool,
+) -> Result<ParsedInfo, SiteError> {
+    if !force_refresh
+        && let Some(hit) = cache_get(url)
+    {
+        return Ok(hit);
+    }
+    let mut rx = start_reading(data_dir, settings, client, url, headers, route_proxy, force_refresh, false);
+    match rx.wait_for(|v| v.is_some()).await {
+        Ok(v) => v.clone().unwrap_or_else(|| Err(SiteError::Other("The page was not read.".into()))),
+        Err(_) => Err(SiteError::Other("Reading the page was stopped.".into())),
+    }
+}
+
+/// Reads a page before anyone asks, so that its qualities and links are there at the click. `None`: known already.
+pub fn read_ahead(
+    data_dir: &Path,
+    settings: &Settings,
+    client: &Client,
+    url: &str,
+    headers: &[(String, String)],
+    route_proxy: Option<&ProxyConfig>,
+) -> Option<impl Future<Output = Result<ParsedInfo, SiteError>> + Send + 'static> {
+    if cache_get(url).is_some() {
+        return None;
+    }
+    let mut rx = start_reading(data_dir, settings, client, url, headers, route_proxy, false, true);
+    Some(async move {
+        match rx.wait_for(|v| v.is_some()).await {
+            Ok(v) => v.clone().unwrap_or_else(|| Err(SiteError::Other("not read".into()))),
+            Err(_) => Err(SiteError::Other("gave way to another page".into())),
+        }
+    })
+}
+
 /// Runs `yt-dlp --dump-single-json` (without cookies first; retrying with a temporary
 /// cookie file ONLY if the video requires cookies and headers contain them).
-pub async fn probe_formats(
+async fn read_formats(
     data_dir: &Path,
     settings: &Settings,
     client: &Client,

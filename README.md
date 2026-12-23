@@ -92,7 +92,7 @@ tray (no window); without the app installed it starts a windowless
 rdm add <url>... [-o DIR] [-n NAME] [-c N] [-l 2M] [-k sha256:..] [-H 'Name: value'] [-r REFERRER]
                  [--later | --paused] [--queue NAME] [--by AGENT] [--wait [--timeout SECS]]
 rdm probe <url>
-rdm list [--state downloading]... [--search TEXT] [--by AGENT]
+rdm list [--state downloading]... [--search TEXT] [--by AGENT] [--queue NAME]
 rdm info <id>
 rdm pause|resume|start|retry|later <id>...
 rdm move <id>... --queue NAME|none
@@ -103,12 +103,15 @@ rdm queue start|stop|remove NAME
 rdm queue set NAME JSON                   # name, schedule, end_action, max_active, speed_limit
 rdm set-url <id> <url>                    # fresh link, keeps the data
 rdm limit <SPEED|0> [--id ID]
-rdm schedule [--set JSON]                 # default queue schedule
+rdm schedule [--set JSON]                 # the main queue's schedule
 rdm settings [--set JSON]                 # only the given keys change
 rdm wait [<id>...] [--timeout SECS]
 rdm watch [<id>...]                       # one JSON event per line
-rdm ping | rdm quit
+rdm ping | rdm quit | rdm version
 ```
+
+The queue links go to by default is "Main queue" (also `main`, `default` or `1`).
+`--later` waits for the start of its queue: `rdm queue start NAME`.
 
 For agents: add `--json` to any command. stdout is then one JSON line:
 `{"ok":bool,"v":1,"ids":[..],"outcome":"taken|declined|failed"?,"reason":".."?,"error":".."?,"data":..?}`.

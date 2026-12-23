@@ -1369,7 +1369,8 @@ function recordMediaFromHeaders(tabId, d, h, type, resSize) {
   const frameId = d.frameId >= 0 ? d.frameId : 0;
   const frameUrl = d.documentUrl || d.initiator || "";
   const isDash = DASH_TYPE.test(type) || DASH_EXT.test(d.url);
-  const isHls = !isDash && (HLS_TYPE.test(type) || HLS_EXT.test(d.url));
+  // (an address that ends in .m3u8 and gives JSON is no list: Dailymotion asks its advert server that way)
+  const isHls = !isDash && (HLS_TYPE.test(type) || (HLS_EXT.test(d.url) && !/json|html|javascript/.test(type)));
   if (isDash || isHls) {
     const streamType = isDash ? "video/dash" : "video/hls";
     addMedia(tabId, {
@@ -1979,6 +1980,8 @@ chrome.runtime.onStartup?.addListener(() => {
   injectExistingTabs();
 });
 
+const readAhead = new Map(); // pages whose qualities were read ahead of a click -> when
+
 // ───── Messages from the popup and pages ─────
 
 chrome.runtime.onMessage.addListener((msg, sender, respond) => {
@@ -2072,6 +2075,21 @@ chrome.runtime.onMessage.addListener((msg, sender, respond) => {
       case "formats": {
         const url = msg.url;
         if (!/^https?:/i.test(url || "")) return { ok: false, reason: "invalid" };
+        if (msg.prefetch) {
+          if (rdmFeaturesKnown && !rdmFeatures.has("prefetch")) return { ok: false, reason: "old_version" };
+          if (!msg.now) {
+            // ahead of a click: seldom, once per video, and never by starting RDM
+            const now = Date.now();
+            for (const [u, at] of readAhead) if (now - at > 30 * 60 * 1000) readAhead.delete(u);
+            const lately = [...readAhead.values()].filter((at) => now - at < 10 * 60 * 1000).length;
+            if (readAhead.has(url) || lately >= 10) return { ok: false, reason: "busy" };
+            if (!rdmRunning) {
+              const p = await ping();
+              if (!p || !p.ok) return { ok: false, reason: "not_running" };
+            }
+            readAhead.set(url, now);
+          }
+        }
         if (rdmFeaturesKnown && !rdmFeatures.has("formats")) {
           return { ok: false, outcome: "failed", reason: "old_version" };
         }
@@ -2094,6 +2112,7 @@ chrome.runtime.onMessage.addListener((msg, sender, respond) => {
             title: RDMMedia.cleanTitle(msg.title || sender.tab?.title || ""),
           },
         });
+        if (msg.prefetch) return nativeCall({ v: PROTOCOL, type: "formats", item, prefetch: true }, 10000 + START_SLACK);
         return nativeCall({ v: PROTOCOL, type: "formats", item }, 60000 + START_SLACK);
       }
       case "component": {

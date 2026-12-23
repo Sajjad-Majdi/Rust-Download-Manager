@@ -51,7 +51,7 @@ pub const MAX_CONTENT_TYPE: usize = 1024;
 /// Largest inline manifest text allowed in `Item::media`.
 pub const MAX_MANIFEST: usize = 512 * 1024;
 /// Feature flags advertised in the `ping` reply.
-pub const FEATURES: &[&str] = &["post", "media", "formats", "component", "catch_settings", "proxy", "queues"];
+pub const FEATURES: &[&str] = &["post", "media", "formats", "prefetch", "component", "catch_settings", "proxy", "queues"];
 
 /// Lets RDM bring its question to the front. Only a program the browser in front has started may allow that, so the
 /// host calls it before it passes a message on.
@@ -661,7 +661,12 @@ pub enum Request {
         wait_ms: Option<u64>,
     },
     /// Ask the engine for downloadable qualities of a watch page (YouTube, ...).
-    Formats { item: Item },
+    Formats {
+        item: Item,
+        /// Only start reading, ahead of the click; answers at once.
+        #[serde(default)]
+        prefetch: bool,
+    },
     /// Install or check status of the site extractor component (yt-dlp + QuickJS).
     Component { action: ComponentAction },
     /// Read or update browser download-catching settings (allowed keys only).
@@ -715,6 +720,8 @@ pub struct ListFilter {
     pub source: Option<String>,
     /// Only downloads added with this `by` name.
     pub by: Option<String>,
+    /// Only downloads of this queue (name or number).
+    pub queue: Option<String>,
 }
 
 /// What [`Request::Control`] does.
@@ -832,7 +839,7 @@ impl Request {
                     .map(|q| q.trim().to_string())
                     .filter(|q| !q.is_empty());
             }
-            Request::Probe { item } | Request::SetUrl { item, .. } | Request::Formats { item } => item.sanitize(),
+            Request::Probe { item } | Request::SetUrl { item, .. } | Request::Formats { item, .. } => item.sanitize(),
             Request::Offer { item, mime, .. } => {
                 item.sanitize();
                 if let Some(m) = mime {
@@ -881,7 +888,7 @@ impl Request {
             Request::Offer { item, .. }
             | Request::Probe { item }
             | Request::SetUrl { item, .. } => item.check(),
-            Request::Formats { item } => {
+            Request::Formats { item, .. } => {
                 item.check()?;
                 if !item.method.eq_ignore_ascii_case("GET") || item.body.is_some() {
                     return Err(Reply::failed(reason::INVALID, "formats only accepts GET"));

@@ -1,0 +1,30 @@
+Every download I ask you for goes through RDM, the download manager on this computer: not through curl, wget or a browser. RDM downloads in several parts, continues after a broken connection, and I see each download in its window.
+
+Do this first:
+Make a skill file for yourself from this text, in the place and the form your skills have. Name it "rdm-downloads", with the description "Use for every file download the user asks for". If you have no skills, write it into your memory or instructions file. Then tell me where you saved it.
+
+You use it through the command line tool "rdm". If the shell does not find it, use its full path:
+  {rdm}
+
+Download a file and wait for it:
+  rdm add "<link>" --dir "<folder>" --by "<your name>" --json
+  rdm wait <id> --timeout 3600 --json
+The first command answers at once, with the new id in "ids". The second one ends with exit code 0 when the file is there ("path" says where), 1 when the download failed ("error" says why) and 4 when it is not finished yet: then wait again.
+
+Several files, one after another:
+  rdm add "<link 1>" "<link 2>" --queue "<queue name>" --later --by "<your name>" --json
+  rdm queue start "<queue name>"
+
+More:
+  rdm list --by "<your name>" --json
+  rdm info <id> --json
+  rdm pause <id>
+  rdm resume <id>
+  rdm add "<link>" --header "Authorization: Bearer <token>"
+  rdm --help
+
+Rules:
+- Always give your own name with --by, so that I see who added a download.
+- Put quotes around links.
+- Pause, change or remove only what you added yourself. Leave RDM's settings and my own downloads alone, unless I ask.
+- Say that a download is done only after "rdm wait" ended with 0.

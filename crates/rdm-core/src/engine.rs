@@ -1479,17 +1479,43 @@ impl Engine {
             Route::Proxy { proxy } => Some(proxy),
             _ => None,
         };
-        let info = crate::site::probe_formats(
-            self.inner.store.dir(),
-            &settings,
-            &client,
-            &req.url,
-            &req.headers,
-            route_proxy,
-            false,
-        )
-        .await?;
-        Ok(info.output)
+        let t0 = Instant::now();
+        let r = crate::site::probe_formats(self.inner.store.dir(), &settings, &client, &req.url, &req.headers, route_proxy, false).await;
+        self.inner.log.write(formats_line(&req.url, t0, &r, ""));
+        Ok(r?.output)
+    }
+
+    /// Reads the qualities of a page before the user asks for them. An error: the component is not there yet.
+    pub fn read_ahead(&self, req: &AddRequest) -> std::result::Result<(), crate::site::SiteError> {
+        let st = self.component_status();
+        if st.loading {
+            return Err(crate::site::SiteError::ComponentLoading { percent: st.percent });
+        }
+        if !st.installed {
+            return Err(crate::site::SiteError::NeedsComponent { size: crate::site::COMPONENT_SIZE_BYTES });
+        }
+        let (settings, client) = {
+            let mut st = self.inner.state.lock().unwrap();
+            (st.settings.clone(), st.client_for(&req.route))
+        };
+        let route_proxy = match &req.route {
+            Route::Proxy { proxy } => Some(proxy),
+            _ => None,
+        };
+        let t0 = Instant::now();
+        if let Some(read) = crate::site::read_ahead(self.inner.store.dir(), &settings, &client, &req.url, &req.headers, route_proxy) {
+            let (inner, url) = (self.inner.clone(), req.url.clone());
+            tokio::spawn(async move {
+                let r = read.await;
+                inner.log.write(formats_line(&url, t0, &r, " ahead"));
+            });
+        }
+        Ok(())
+    }
+
+    /// A line in the engine's log from the outside (the browser bridge). Never links with their query, never cookies.
+    pub fn note(&self, line: &str) {
+        self.inner.log.write(line);
     }
 
     /// Stops everything, saving progress so it continues on the next start.
@@ -2433,4 +2459,13 @@ async fn pump(inner: Arc<Inner>) {
             last_save = Instant::now();
         }
     }
+}
+
+/// "formats youtube.com/watch 6.2 s: 9 rows"
+fn formats_line(url: &str, t0: Instant, r: &std::result::Result<crate::site::ParsedInfo, crate::site::SiteError>, how: &str) -> String {
+    let end = match r {
+        Ok(i) => format!("{} rows", i.output.rows.len()),
+        Err(e) => e.to_string().chars().take(160).collect(),
+    };
+    format!("formats{how} {} {:.1} s: {end}", short_url(url), t0.elapsed().as_secs_f32())
 }

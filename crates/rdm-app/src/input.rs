@@ -530,6 +530,14 @@ fn set(app: &mut App, s: Set, h: Hit, win: Win) {
             let t = app.t().copied_plain;
             app.say(t, false);
         }
+        Set::CopyPrompt => {
+            let text = settings_view::agent_prompt(app).replace('\n', "\r\n");
+            // it holds no link to offer
+            app.clip_seen = text.clone();
+            app.sys.set_clipboard(&text);
+            let t = app.t().copied_plain;
+            app.say(t, false);
+        }
         Set::OpenExt => {
             if let Some(d) = app.sys.extension_dir() {
                 // the folder itself is dragged, so it is shown inside its parent
