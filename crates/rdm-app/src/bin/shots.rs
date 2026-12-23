@@ -5,9 +5,10 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
 use rdm_app::anim::{self, Anims};
-use rdm_app::app::App;
+use rdm_app::app::{App, LimitOf, PopKind, Win};
 use rdm_app::fake::{self, FakeBackend, FakeState, FakeSys};
 use rdm_app::gfx::{Canvas, Dev, Offscreen, save_png};
+use rdm_app::tray_view;
 use rdm_app::ui::{FieldId, Hit, Input, Page};
 use rdm_app::view;
 use rdm_core::DownloadInfo;
@@ -19,6 +20,16 @@ struct Shot {
     scale: f32,
     hover: Option<Hit>,
     focus: Option<Hit>,
+    /// What to draw: the main window, the browser's question, the tray panel or the tray menu.
+    what: What,
+}
+
+#[derive(Clone, Copy)]
+enum What {
+    Main,
+    Ask(u64),
+    Tray,
+    TrayMenu,
 }
 
 fn app(list: Vec<DownloadInfo>, dark: bool, fa: bool) -> (App, FakeBackend) {
@@ -42,7 +53,12 @@ fn take(dev: &'static Dev, out: &Path, name: &str, mut s: Shot) {
     for _ in 0..4 {
         let i = Input { size: s.size, hover: s.hover, pressed: None, kb_focus: s.focus, mouse: (-1.0, -1.0), active: true, hover_t: 0.0 };
         cv.begin();
-        view::main(&mut s.app, &cv, &mut a, &i);
+        match s.what {
+            What::Main => drop(view::main(&mut s.app, &cv, &mut a, &i)),
+            What::Ask(id) => drop(tray_view::ask(&mut s.app, &cv, &mut a, &i, id)),
+            What::Tray => drop(tray_view::panel(&mut s.app, &cv, &mut a, &i, 0.0)),
+            What::TrayMenu => drop(tray_view::menu(&mut s.app, &cv, &mut a, &i, 0.0)),
+        }
         assert!(cv.end(), "drawing failed");
     }
     let px = off.read(&cv).expect("pixels");
@@ -61,7 +77,7 @@ fn main() {
             return;
         }
         let (a, be) = app(list, dark, fa);
-        let mut s = Shot { app: a, be, size, scale, hover: None, focus: None };
+        let mut s = Shot { app: a, be, size, scale, hover: None, focus: None, what: What::Main };
         f(&mut s);
         take(dev, &out, name, s);
         println!("{name}");
@@ -79,6 +95,17 @@ fn main() {
         let id = s.app.card.as_ref().map(|c| c.id).unwrap_or(0);
         s.app.focus_field(FieldId::CardName(id));
     };
+    let ask = |s: &mut Shot, links: &[&str]| {
+        s.app.open_ask_local(links.iter().map(|l| l.to_string()).collect());
+        let tags: Vec<_> = s.be.0.borrow().probes.iter().map(|p| (p.0.url.clone(), p.1)).collect();
+        for (u, tag) in tags {
+            let n = u.rsplit('/').next().unwrap_or("file").to_string();
+            s.app.on_probe(tag, Ok(fake::probe_of(&n, 890_000_000, true)));
+        }
+        let c = s.app.asks.last_mut().expect("the form");
+        c.from_browser = true;
+        s.what = What::Ask(c.id);
+    };
     for (th, dark) in [("light", false), ("dark", true)] {
         go(&format!("1-now-{th}"), dark, false, fake::sample(), big, 1.0, &|_| {});
         go(&format!("2-open-{th}"), dark, false, fake::sample(), big, 1.0, &|s| {
@@ -90,7 +117,28 @@ fn main() {
         go(&format!("4-later-{th}"), dark, false, fake::sample(), big, 1.0, &later_on);
         go(&format!("5-finished-{th}"), dark, false, fake::sample(), big, 1.0, &|s| s.app.go(Page::Finished));
         go(&format!("6-settings-{th}"), dark, false, fake::sample(), big, 1.0, &|s| s.app.go(Page::Settings));
+        for (k, n) in [(1u8, "downloads"), (2, "browser"), (3, "network"), (4, "advanced")] {
+            go(&format!("a-set-{n}-{th}"), dark, false, fake::sample(), big, 1.0, &|s| {
+                s.app.go(Page::Settings);
+                s.app.section = k;
+            });
+        }
+        go(&format!("b-ask-one-{th}"), dark, false, fake::sample(), (560.0, 420.0), 1.0, &|s| ask(s, &[link]));
+        go(&format!("b-ask-many-{th}"), dark, false, fake::sample(), (560.0, 560.0), 1.0, &|s| ask(s, &[link, "https://example.org/a/very-long-file-name-that-does-not-fit-in-one-line-of-the-form-2026-12-23.tar.zst", "https://example.org/clip.mp4"]));
+        go(&format!("c-tray-{th}"), dark, false, fake::sample(), (420.0, 520.0), 1.0, &|s| s.what = What::Tray);
+        go(&format!("c-tray-menu-{th}"), dark, false, fake::sample(), (260.0, 320.0), 1.0, &|s| s.what = What::TrayMenu);
+        go(&format!("d-limit-{th}"), dark, false, fake::sample(), big, 1.0, &|s| s.app.show_popup(PopKind::Limit(LimitOf::Total), Hit::LimitBtn, None, Win::Main));
     }
+    go("d-row-menu", false, false, fake::sample(), big, 1.0, &|s| {
+        let id = s.app.infos[0].id;
+        rdm_app::input::right_click(&mut s.app, Hit::Row(id), 420.0, 180.0, Win::Main);
+    });
+    go("e-long-name", false, false, vec![fake::info(1, "a very long name of a film that never ends and does not fit in any row of any window, not even in a wide one (2026) [1080p].mkv", "video", Some(4_000_000_000), 1_200_000_000, rdm_core::Status::Running)], (640.0, 440.0), 1.0, &|_| {});
+    go("e-ask-fa", true, true, fake::sample(), (560.0, 420.0), 1.0, &|s| ask(s, &[link]));
+    go("e-browser-fa", false, true, fake::sample(), big, 1.0, &|s| {
+        s.app.go(Page::Settings);
+        s.app.section = 2;
+    });
     go("7-now-fa", false, true, fake::sample(), big, 1.0, &|_| {});
     go("8-small", true, false, fake::sample(), (640.0, 440.0), 1.0, &|_| {});
     go("9-first", false, false, vec![], big, 1.0, &|_| {});
