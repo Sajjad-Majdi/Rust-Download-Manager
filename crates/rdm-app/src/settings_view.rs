@@ -262,6 +262,12 @@ pub fn agent_prompt(app: &App) -> String {
 fn agents(ui: &mut Ui, app: &mut App, p: &mut Pen) {
     let t = ui.tr;
     let th = ui.th.clone();
+    // a narrow card in the middle: the text is there to be copied, not to be read
+    let full = p.w;
+    let x0 = p.x;
+    p.w = p.w.min(580.0);
+    p.x += ((full - p.w) / 2.0).round();
+    p.y += 10.0;
     let bw = ui.btn_w(t.copy, ic::COPY);
     ui.cv.text(t.agent_give, R::new(p.x + 4.0, p.y, p.w - bw - 16.0, 36.0), 13.5, 600, Align::Left, th.text);
     ui.btn(Hit::Set(Set::CopyPrompt), R::new(p.x + p.w - bw, p.y, bw, 36.0), ic::COPY, t.copy, Btn::Primary);
@@ -287,7 +293,18 @@ fn agents(ui: &mut Ui, app: &mut App, p: &mut Pen) {
         rows.push((l, cmd, y, h));
         y += h;
     }
-    group(ui, p, y + PAD - 4.0);
+    const SHORT: f32 = 128.0;
+    const FOOT: f32 = 38.0;
+    let k_open = ui.a.spring(key("prompt"), if app.prompt_open { 100.0 } else { 0.0 }, Spring::Snappy).clamp(0.0, 100.0) / 100.0;
+    let all = y + PAD - 4.0;
+    let seen = SHORT + (all - SHORT) * k_open;
+    let h = Hit::Set(Set::Prompt);
+    group(ui, p, seen + FOOT);
+    let card = R::new(p.x, p.y, p.w, seen + FOOT);
+    let (hv, pr) = ui.hot(h);
+    ui.cv.fill_round(card, 12.0, th.text.a(0.025 * hv + 0.03 * pr));
+    let text_r = R::new(card.x + 1.0, card.y, card.w - 2.0, seen);
+    ui.cv.clip(text_r);
     for (k, (l, cmd, ry, h)) in rows.iter().enumerate() {
         let r = R::new(x, p.y + ry, w, *h);
         if *cmd {
@@ -307,7 +324,25 @@ fn agents(ui: &mut Ui, app: &mut App, p: &mut Pen) {
             ui.cv.text_wrap(l, R::new(r.x, r.y + 1.0, r.w, r.h), 13.0, if l.ends_with(':') && l.len() < 60 { 600 } else { 400 }, Align::Left, th.text2, 12);
         }
     }
-    p.y += y + PAD - 4.0;
+    // the lines sink into the card
+    let ground = th.card.mix(th.text, 0.025 * hv);
+    let fade = R::new(text_r.x, card.y + seen - 92.0, text_r.w, 92.0);
+    ui.cv.fill_round_grad(fade, 0.0, (0.0, fade.y), (0.0, fade.b()), &[(0.0, ground.a(0.0)), (0.85, ground.a(1.0 - k_open)), (1.0, ground.a(1.0 - k_open))]);
+    ui.cv.unclip();
+    // the whole card opens and closes it
+    let label = if app.prompt_open { t.show_less } else { t.show_all };
+    let lw = ui.cv.measure(label, 13.0, 500);
+    let f = R::new(card.cx() - (lw + 20.0) / 2.0, card.b() - FOOT, lw + 20.0, FOOT - 4.0);
+    let c = th.accent.mix(th.text, 0.25 * hv);
+    ui.swap(key("promptl"), label, R::new(f.x, f.y, lw + 2.0, f.h), 13.0, 500, Align::Left, c);
+    let g = R::new(f.r() - 14.0, f.y, 14.0, f.h);
+    let old = ui.cv.push_rotate(180.0 * k_open, g.cx(), g.cy());
+    ui.cv.glyph(ic::DOWN, g, 10.0, c);
+    ui.cv.set_transform(old);
+    ui.ring(h, card, 12.0);
+    ui.hit(card, h);
+    p.y += seen + FOOT;
+    (p.x, p.w) = (x0, full);
 }
 
 fn network(ui: &mut Ui, app: &mut App, p: &mut Pen) {

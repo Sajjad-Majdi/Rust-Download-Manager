@@ -103,6 +103,11 @@ test("YouTube: the page's own list gives one row per height, H.264 first, with t
   assert.equal(RDMMedia.isAdMedia("https://cdn.site.test/film.mp4"), false);
 });
 
+test("Only links whose address names a file are asked about before a click", () => {
+  for (const u of ["https://a.b/x.part01.rar?123", "https://a.b/%D9%81.zip", "https://a.b/v/film.1080p.mkv"]) assert.equal(RDMMedia.isFileLink(u), true, u);
+  for (const u of ["https://a.b/logout", "https://a.b/delete.php?id=2", "https://a.b/", "https://a.b/page.html", "https://a.b/v1.2", "x"]) assert.equal(RDMMedia.isFileLink(u), false, u);
+});
+
 test("parseYouTubeUrl normalizes progressive, adaptive, audio and flags UMP", () => {
   const prog = RDMMedia.parseYouTubeUrl(
     "https://rr1---sn.googlevideo.com/videoplayback?expire=1&itag=22&range=0-999&rn=1&rbuf=0&clen=50000000&mime=video/mp4"

@@ -927,6 +927,17 @@
     return all.slice(0, 2).join(" · ") + (all.length > 2 ? ` +${all.length - 2}` : "");
   };
 
+  // Does the address itself say that it is a file? Only such links are asked about before a click: opening others
+  // could do something on the site.
+  RDMMedia.isFileLink = function (url) {
+    try {
+      const e = /\.([a-z0-9]{2,5})$/i.exec(decodeURIComponent(new URL(url).pathname));
+      return !!e && /[a-z]/i.test(e[1]) && !/^(html?|xhtml|php\d?|aspx?|jspx?|cgi|do|action|com|org|net|ir)$/i.test(e[1]);
+    } catch {
+      return false;
+    }
+  };
+
   // YouTube's own list (page-hook.js compactYt) as rows, one per height, chosen the way the engine chooses.
   RDMMedia.youtubeRows = function (info, pageUrl) {
     if (!info || !Array.isArray(info.formats)) return [];

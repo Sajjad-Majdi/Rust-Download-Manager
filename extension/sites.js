@@ -90,6 +90,17 @@
       } catch {}
       return null;
     },
+    // The title that stands on the page beside a link to this video (the longest text of such a link).
+    cardTitle(el, videoId) {
+      const doc = el && el.ownerDocument;
+      if (!doc || typeof doc.querySelectorAll !== "function" || !/^[\w-]+$/.test(videoId)) return "";
+      let best = "";
+      for (const a of doc.querySelectorAll(`a[href*="${videoId}"]`)) {
+        const s = String(a.getAttribute("title") || a.textContent || "").replace(/\s+/g, " ").trim();
+        if (s.length > best.length && s.length < 300 && !/^[\d:\s]+$/.test(s)) best = s;
+      }
+      return best;
+    },
     // The video of the card or hover preview `el` plays in. The main player has none: there the page's address counts.
     cardUrl(el) {
       if (!el || typeof el.closest !== "function") return null;
@@ -130,7 +141,7 @@
       const card = this.cardUrl(el);
       const w = card || this.watchUrl(pageUrl);
       if (!w) return null;
-      if (card) docTitle = "";
+      if (card) docTitle = this.cardTitle(el, card.videoId);
       return {
         mode: "page_formats",
         site: "youtube",

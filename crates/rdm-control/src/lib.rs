@@ -394,6 +394,11 @@ pub async fn answer(engine: &Engine, host: &std::sync::Arc<dyn Host>, call: Call
                 r
             }
         }
+        Request::Warm { items } => {
+            let settings = engine.settings();
+            engine.ask_ahead(items.iter().filter(|i| i.stays_in_browser().is_none()).map(|i| request_of_with_settings(i, &settings)).collect());
+            Reply::data(json!({ "started": true }))
+        }
         Request::Probe { item } => match engine.inspect(&request_of_with_settings(item, &engine.settings())).await {
             Ok(p) => Reply::data(serde_json::to_value(&p).unwrap_or(Value::Null)),
             Err(e) => Reply::failed(reason::PROBE_FAILED, e.to_string()),
@@ -854,8 +859,11 @@ fn probe_from_browser(item: &Item, size: Option<u64>, settings: &rdm_core::Setti
         .clone()
         .or_else(|| item.media.as_ref().and_then(|m| m.title.clone()))
         .unwrap_or_else(|| "download".into());
+    let raw = if raw.trim().is_empty() { "video".into() } else { raw };
     let name = rdm_core::sanitize_file_name(&raw);
-    let cat = rdm_core::category_for(&settings.categories, &name);
+    // a video from a page has no ending yet, but it is known what it will be
+    let kind = item.media.as_ref().filter(|m| m.kind != rdm_ipc::MediaKind::Direct).map(|m| if m.audio_only { "m4a" } else { "mp4" });
+    let cat = rdm_core::category_for(&settings.categories, &name).or_else(|| rdm_core::category_for(&settings.categories, &format!("x.{}", kind?)));
     let folder = match cat {
         Some(c) if settings.sort_by_type => settings.download_dir.join(&c.folder),
         _ => settings.download_dir.clone(),

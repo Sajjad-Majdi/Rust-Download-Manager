@@ -59,7 +59,14 @@ pub struct Engine {
     inner: Arc<Inner>,
 }
 
+/// The answer of a server about a link, asked before the form opens; later callers share it.
+type Asked = Arc<tokio::sync::OnceCell<crate::download::DetailedProbe>>;
+/// How long such an answer counts.
+const ASKED_FOR: Duration = Duration::from_secs(300);
+
 struct Inner {
+    asked: Mutex<HashMap<String, (Instant, Asked)>>,
+    asking: Mutex<Option<tokio::task::AbortHandle>>,
     store: Store,
     /// One save at a time, so a newer snapshot is never overwritten by an
     /// older one that was slower to reach the disk.
@@ -492,6 +499,8 @@ impl Engine {
             events,
             wake: Notify::new(),
             shutdown: CancellationToken::new(),
+            asked: Mutex::new(HashMap::new()),
+            asking: Mutex::new(None),
             routes: Mutex::new(routes),
             log,
             lock: Mutex::new(Some(lock)),
@@ -1183,6 +1192,51 @@ impl Engine {
 
     /// Like [`Engine::inspect`], also returning attachment flag, final URL, and ETag.
     pub async fn inspect_detailed(&self, req: &AddRequest) -> Result<crate::download::DetailedProbe> {
+        let asked = {
+            let mut g = self.inner.asked.lock().unwrap();
+            g.retain(|_, (t, _)| t.elapsed() < ASKED_FOR);
+            g.get(&req.url).map(|x| x.1.clone())
+        };
+        match asked.filter(|_| req.file_name.is_none()) {
+            Some(a) => a.get_or_try_init(|| self.ask_server(req)).await.cloned(),
+            None => self.ask_server(req).await,
+        }
+    }
+
+    /// Asks the servers about these links in the background, a few at a time. A newer call replaces the older one.
+    pub fn ask_ahead(&self, reqs: Vec<AddRequest>) {
+        {
+            let mut g = self.inner.asked.lock().unwrap();
+            g.retain(|_, (t, a)| t.elapsed() < ASKED_FOR && a.initialized());
+            for r in &reqs {
+                g.entry(r.url.clone()).or_insert_with(|| (Instant::now(), Asked::default()));
+            }
+        }
+        let me = self.clone();
+        let task = tokio::spawn(async move {
+            let t0 = Instant::now();
+            let n = reqs.len();
+            let slots = Arc::new(tokio::sync::Semaphore::new(12));
+            let mut set = tokio::task::JoinSet::new();
+            for r in reqs {
+                let (me, slots) = (me.clone(), slots.clone());
+                set.spawn(async move {
+                    let _slot = slots.acquire_owned().await;
+                    me.inspect_detailed(&r).await.is_ok()
+                });
+            }
+            let mut ok = 0;
+            while let Some(r) = set.join_next().await {
+                ok += usize::from(r.unwrap_or(false));
+            }
+            me.inner.log.write(format!("asked ahead about {n} links: {ok} answered, {:.1} s", t0.elapsed().as_secs_f32()));
+        });
+        if let Some(old) = self.inner.asking.lock().unwrap().replace(task.abort_handle()) {
+            old.abort();
+        }
+    }
+
+    async fn ask_server(&self, req: &AddRequest) -> Result<crate::download::DetailedProbe> {
         let url = parse_link(&req.url)?;
         let (client, alt_client, settings) = {
             let mut st = self.inner.state.lock().unwrap();

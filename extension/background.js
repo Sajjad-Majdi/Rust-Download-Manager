@@ -1561,6 +1561,8 @@ async function offerMedia(tabId, url, pageUrl, chosen = null, incognito = false)
       : !isStream && !isPageKind && known && RDMMedia.stripFragment(known.url) === baseUrl && known.size > 0
         ? known.size
         : null;
+  // (the size of a video from a page is close, not exact; the question shows it)
+  const aboutSize = isPageKind && chosen && chosen.size > 0 ? chosen.size : null;
 
   const storeId = await storeIdForTab(tabId, incognito);
   // Build CONTRACT.md media descriptor when supported (or when features haven't ruled it out).
@@ -1619,7 +1621,7 @@ async function offerMedia(tabId, url, pageUrl, chosen = null, incognito = false)
     media: mediaPayload,
   });
   return offer(item, {
-    size: exactSize,
+    size: exactSize || aboutSize,
     mime,
     ask: true,
     source: "media",
@@ -2213,6 +2215,20 @@ chrome.runtime.onMessage.addListener((msg, sender, respond) => {
       case "download-all": {
         const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
         return downloadAll(tab, false);
+      }
+      case "links-marked": {
+        // ahead of the click on the card: RDM asks the servers for names and sizes (it is not started for that)
+        const files = (msg.items || []).filter((x) => RDMMedia.isFileLink(x && x.url)).slice(0, 120);
+        if (!files.length || (rdmFeaturesKnown && !rdmFeatures.has("warm"))) return { ok: false };
+        if (!rdmRunning) {
+          const p = await ping();
+          if (!p || !p.ok || !rdmFeatures.has("warm")) return { ok: false };
+        }
+        const incognito = !!(sender.tab && sender.tab.incognito);
+        const storeId = await storeIdForTab(sender.tab ? sender.tab.id : -1, incognito);
+        const items = await itemsFor(files, msg.page || sender.tab?.url || "", storeId, incognito);
+        if (!items.length || JSON.stringify(items).length > MAX_BATCH_BYTES) return { ok: false };
+        return nativeCall({ v: PROTOCOL, type: "warm", items }, 10000 + START_SLACK);
       }
       case "download-links-batch": {
         const tabId = sender.tab ? sender.tab.id : -1;

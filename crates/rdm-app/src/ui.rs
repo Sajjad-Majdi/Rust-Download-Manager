@@ -165,6 +165,8 @@ pub enum Set {
     Browser(u8),
     CopyAddress,
     CopyPrompt,
+    /// Show the whole prompt, or only its beginning.
+    Prompt,
     OpenExt,
     Proxy(u8),
     ProxyTest,

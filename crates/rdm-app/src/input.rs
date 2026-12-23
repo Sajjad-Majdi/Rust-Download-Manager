@@ -485,6 +485,7 @@ fn set(app: &mut App, s: Set, h: Hit, win: Win) {
         Set::Section(k) => {
             app.save_proxy();
             app.section = k;
+            app.prompt_open = false;
             app.scroll[3] = 0.0;
         }
         Set::Lang(k) => {
@@ -530,6 +531,7 @@ fn set(app: &mut App, s: Set, h: Hit, win: Win) {
             let t = app.t().copied_plain;
             app.say(t, false);
         }
+        Set::Prompt => app.prompt_open = !app.prompt_open,
         Set::CopyPrompt => {
             let text = settings_view::agent_prompt(app).replace('\n', "\r\n");
             // it holds no link to offer

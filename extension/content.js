@@ -175,7 +175,7 @@
     ".lbl { transition: opacity .1s; }",
     ".panel {",
     "  position: absolute; top: 34px; min-width: min(240px, calc(100vw - 12px)); max-width: min(360px, calc(100vw - 12px));",
-    "  max-height: min(360px, calc(100vh - 56px)); overflow-y: auto; padding: 6px;",
+    "  max-height: min(400px, calc(100vh - 56px)); overflow-y: auto; scrollbar-width: thin; scrollbar-color: var(--line) transparent; padding: 6px;",
     "  background: var(--bg); border: 1px solid var(--line); border-radius: 12px;",
     "  box-shadow: 0 12px 32px rgba(5, 20, 22, .35);",
     "  opacity: 0; translate: 0 -6px; scale: .97; transform-origin: top right; pointer-events: none;",
@@ -385,8 +385,6 @@
 
   const UI_PAD = 14;
   let mouse = { x: -1, y: -1 };
-  let awayTimer = 0; // the mouse left the open list
-  const stopAway = () => { clearTimeout(awayTimer); awayTimer = 0; };
   let leftFrom = null; // the page element the mouse was on before it came onto our button
   const snaps = new WeakMap(); // player -> its last known links, for when the site empties or removes it
 
@@ -511,14 +509,31 @@
     }, FS_IDLE_MS);
   }
 
+  // A feed plays all its previews in one <video> that jumps from card to card. The open list belongs to the card it
+  // was opened on: it keeps that place (and scrolls with the page) until it is closed.
+  let pin = null; // { r, x, y }: the card's box and the page's scroll position when the list opened
+
+  function pinHere() {
+    pin = null;
+    const site = S && typeof S.match === "function" ? S.match(location.href) : null;
+    if (!target || getFullscreenElement() || !site || typeof site.cardUrl !== "function" || !site.cardUrl(target)) return;
+    pin = { r: seenRect(target), x: scrollX, y: scrollY };
+  }
+
+  function pinnedRect() {
+    const [dx, dy, r] = [pin.x - scrollX, pin.y - scrollY, pin.r];
+    return { left: r.left + dx, right: r.right + dx, top: r.top + dy, bottom: r.bottom + dy, width: r.width, height: r.height };
+  }
+
   function place() {
     if (!target) return;
     const fs = !!getFullscreenElement();
-    const r = fs ? target.getBoundingClientRect() : seenRect(target);
+    const held = pin && !fs && (open || busy);
+    const r = held ? pinnedRect() : fs ? target.getBoundingClientRect() : seenRect(target);
     bar.classList.toggle("small", r.width < 230);
     const w = bar.offsetWidth || 190;
     const p = M.buttonPlace(r, innerWidth, innerHeight, false, w, { audio: isAudio(target), fullscreen: fs, height: bar.offsetHeight || 30 });
-    if (!target.isConnected || !p) {
+    if ((!target.isConnected && !held) || !p) {
       // the site took the player away while the mouse is on the button: the button stays where it is
       if (open || busy || nearButton()) return;
       return hide(true);
@@ -831,19 +846,13 @@
         const onUi = host.matches(":hover");
         if (leftFrom && !onUi) tellLeft(document.elementFromPoint(x, y));
         if (onUi || nearButton(x, y)) {
-          stopAway();
           clearTimeout(hideTimer);
           pill.classList.add("on");
           if (!onUi) armFsIdle();
           return;
         }
-        // the open list goes when the mouse has been away from it for a moment, or at once for another player
-        if (open && !busy && el !== target) {
-          if (el) closePanel();
-          else if (!awayTimer) awayTimer = setTimeout(() => { awayTimer = 0; if (!busy) { closePanel(); hide(false, 200); } }, 1200);
-        } else {
-          stopAway();
-        }
+        // an open list stays until it is closed, and no other video gets a button meanwhile
+        if (open || busy) return;
         if (el) show(el);
         else if (target) hide(false);
       });
@@ -855,7 +864,7 @@
   document.addEventListener(
     "pointerdown",
     (e) => {
-      if (open && !e.composedPath().includes(host)) closePanel();
+      if (open && !e.composedPath().includes(host)) closeAll();
       if (e.pointerType === "touch" && !e.composedPath().includes(host)) {
         const el = playerAt(e.clientX, e.clientY);
         if (el) show(el);
@@ -1076,11 +1085,16 @@
   }
 
   function closePanel() {
-    stopAway();
     panelSeq++;
     open = false;
     panel.classList.remove("open");
     pill.classList.remove("open");
+  }
+
+  // Closed by the user: the button goes too, it comes back with the mouse on a video.
+  function closeAll() {
+    closePanel();
+    if (!busy) hide(false, 0);
   }
 
   function primaryLabel(q) {
@@ -1171,7 +1185,9 @@
     const suggestedName =
       q.kind === "hls" || q.kind === "dash" || q.audioOnly || /videoplayback/i.test(q.url)
         ? (title + (q.label ? " " + q.label : "") + (q.audioOnly ? " audio" : "")).trim()
-        : "";
+        : q.kind === "page"
+          ? title
+          : "";
 
     b.addEventListener("click", async (e) => {
       e.preventDefault();
@@ -1191,7 +1207,7 @@
         sourceUrl: q.sourceUrl || q.url,
         masterUrl: q.masterUrl || null,
         name: suggestedName,
-        size: q.approx ? 0 : q.size || 0,
+        size: q.approx && q.kind !== "page" ? 0 : q.size || 0,
         approx: !!q.approx,
         quality: true,
         media: q.media || null,
@@ -1233,6 +1249,7 @@
   async function openPanel() {
     const seq = ++panelSeq;
     open = true;
+    pinHere();
     clearTimeout(fsIdleTimer);
     pill.classList.add("open");
     panel.replaceChildren();
@@ -1303,7 +1320,8 @@
         if (own.length) {
           const ahead = safeSend({ type: "formats", prefetch: true, now: true, url: siteRes.pageUrl, title });
           panel.querySelectorAll(".shim, .wait, .more").forEach((s) => s.remove());
-          const name = own[0].media.title || title;
+          const name = own[0].media.title || siteRes.title || title;
+          for (const q of own) q.media.title = name;
           listWrap.replaceChildren(...own.map((q, i) => makeRow(q, i, name)));
           place();
           const a = await ahead;
@@ -1633,7 +1651,7 @@
   addEventListener(
     "keydown",
     (e) => {
-      if (e.key === "Escape" && open) closePanel();
+      if (e.key === "Escape" && open) closeAll();
       if (!e.isTrusted || e.repeat) return;
       updateModsFromEvent(e, true);
     },
@@ -2020,10 +2038,27 @@
     requestAnimationFrame(() => chipShown && chipCard.classList.add("on"));
   }
 
+  // Names and sizes of the marked files, before the card is pressed.
+  let askedFor = "";
+  let askTimer = 0;
+  const askAhead = (links) => {
+    clearTimeout(askTimer);
+    const sig = links.map((l) => l.url).join("\n");
+    if (sig === askedFor) return;
+    askTimer = setTimeout(() => {
+      if (!chipShown) return;
+      askedFor = sig;
+      safeSend({ type: "links-marked", items: links, page: location.href });
+    }, 120);
+  };
+
   const checkSelection = () => {
     if (!selectionChipEnabled) return;
     const links = collectRichLinks(true, false); // marked text with two pictures in it is no wish to download
-    if (links.length >= 2) showChip(links);
+    if (links.length >= 2) {
+      showChip(links);
+      askAhead(links);
+    }
     else hideChip();
   };
   document.addEventListener(

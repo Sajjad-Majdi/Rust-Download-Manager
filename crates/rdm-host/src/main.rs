@@ -116,6 +116,7 @@ fn handle(msg: &[u8], endpoint: &Path, may_start: bool) -> Value {
             | Request::Add { .. }
             | Request::Offer { .. }
             | Request::Formats { .. }
+            | Request::Warm { .. }
             | Request::Component { .. }
             | Request::CatchSettings { .. }
     ) {

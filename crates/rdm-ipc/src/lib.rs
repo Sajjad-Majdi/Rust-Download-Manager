@@ -51,7 +51,7 @@ pub const MAX_CONTENT_TYPE: usize = 1024;
 /// Largest inline manifest text allowed in `Item::media`.
 pub const MAX_MANIFEST: usize = 512 * 1024;
 /// Feature flags advertised in the `ping` reply.
-pub const FEATURES: &[&str] = &["post", "media", "formats", "prefetch", "component", "catch_settings", "proxy", "queues"];
+pub const FEATURES: &[&str] = &["post", "media", "formats", "prefetch", "warm", "component", "catch_settings", "proxy", "queues"];
 
 /// Lets RDM bring its question to the front. Only a program the browser in front has started may allow that, so the
 /// host calls it before it passes a message on.
@@ -660,6 +660,9 @@ pub enum Request {
         #[serde(default)]
         wait_ms: Option<u64>,
     },
+    /// Links the user has marked on a page: ask the servers for name and size now, so that the form has them at once.
+    /// Adds nothing; answers at once.
+    Warm { items: Vec<Item> },
     /// Ask the engine for downloadable qualities of a watch page (YouTube, ...).
     Formats {
         item: Item,
@@ -840,6 +843,7 @@ impl Request {
                     .filter(|q| !q.is_empty());
             }
             Request::Probe { item } | Request::SetUrl { item, .. } | Request::Formats { item, .. } => item.sanitize(),
+            Request::Warm { items } => items.iter_mut().for_each(Item::sanitize),
             Request::Offer { item, mime, .. } => {
                 item.sanitize();
                 if let Some(m) = mime {
@@ -884,6 +888,12 @@ impl Request {
                     item.check()?;
                 }
                 Ok(())
+            }
+            Request::Warm { items } => {
+                if items.is_empty() || items.len() > MAX_ITEMS {
+                    return Err(Reply::failed(reason::INVALID, format!("1 to {MAX_ITEMS} links per message")));
+                }
+                items.iter().try_for_each(Item::check)
             }
             Request::Offer { item, .. }
             | Request::Probe { item }

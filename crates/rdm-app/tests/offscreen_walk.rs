@@ -179,7 +179,7 @@ fn offscreen_walk_all_pages_controls_folder_move_anchors_and_idle() {
         Set::Autostart, Set::KeepTray, Set::NotifyFinished, Set::NotifyFailed, Set::NotifyLater,
         Set::Section(1), Set::SortType, Set::AtOnce(1), Set::Conns(-1), Set::ResumeStart, Set::KeepAwake, Set::AutoRetry, Set::AutoRetry,
         Set::Section(2), Set::Catch, Set::AskEach, Set::Browser(1), Set::CopyAddress,
-        Set::Section(3), Set::CopyPrompt,
+        Set::Section(3), Set::CopyPrompt, Set::Prompt,
         Set::Section(4), Set::Proxy(2), Set::Proxy(0), Set::SmartRoute,
         Set::Section(5), Set::Defaults,
     ];

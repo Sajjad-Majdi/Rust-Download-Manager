@@ -247,6 +247,8 @@ pub struct App {
     /// The page to go back to from the settings.
     pub page_back: Page,
     pub section: u8,
+    /// The whole prompt for agents is in sight.
+    pub prompt_open: bool,
     pub ext_browser: u8,
     pub sel: Vec<DownloadId>,
     pub sel_anchor: Option<DownloadId>,
@@ -337,6 +339,7 @@ impl App {
             shown: Vec::new(),
             page_back: Page::Now,
             section: 0,
+            prompt_open: false,
             ext_browser: 0,
             sel: vec![],
             sel_anchor: None,

@@ -232,7 +232,9 @@ strings! {
     step2: "Switch on Developer mode", "Developer mode را روشن کنید";
     step3: "Drag this folder onto the page", "این پوشه را روی صفحه بکشید";
     agents: "Agents", "ایجنت‌ها";
-    agent_give: "Give this text to your AI agent, then it can download with RDM", "این متن را به ایجنت خود بدهید تا بتواند با RDM دانلود کند";
+    agent_give: "Give this to your AI agent to download with RDM", "این متن را به ایجنت خود بدهید تا با RDM دانلود کند";
+    show_all: "Show all", "نمایش همه";
+    show_less: "Show less", "نمایش کمتر";
     copy: "Copy", "کپی";
     open_folder: "Open folder", "باز کردن پوشه";
     ext_missing: "The extension folder is missing. Install RDM again.", "پوشه افزونه پیدا نشد. RDM را دوباره نصب کنید.";

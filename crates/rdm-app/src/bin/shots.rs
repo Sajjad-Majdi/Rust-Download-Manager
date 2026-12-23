@@ -195,6 +195,7 @@ fn main() {
         go(&format!("a-set-agents-long-{th}"), dark, false, fake::sample(), (1040.0, 1240.0), 1.0, &|s| {
             s.app.go(Page::Settings);
             s.app.section = 3;
+            s.app.prompt_open = true;
         });
         go(&format!("a-set-agents-fa-{th}"), dark, true, fake::sample(), (820.0, 900.0), 1.0, &|s| {
             s.app.go(Page::Settings);
