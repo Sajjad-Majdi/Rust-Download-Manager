@@ -12,6 +12,7 @@ pub mod fmt;
 pub mod gfx;
 pub mod i18n;
 pub mod input;
+pub mod marks;
 pub mod model;
 pub mod os;
 pub mod over;

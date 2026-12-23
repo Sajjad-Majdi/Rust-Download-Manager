@@ -1,4 +1,5 @@
-//! The tray icon: an arrow over a small bar that fills with the progress; amber when paused, red after a failure.
+//! The tray icon: the app's mark; while downloading an arrow over a small bar that fills with the progress; amber when
+//! paused, red after a failure.
 
 use windows::Win32::Foundation::HWND;
 use windows::Win32::Graphics::Gdi::*;
@@ -7,7 +8,6 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::PCWSTR;
 
 use crate::gfx::{C, Canvas, Dev, Offscreen, R};
-use crate::theme::Theme;
 
 /// The program's own icon (resource 1).
 pub fn app_icon(size: i32) -> Option<HICON> {
@@ -19,26 +19,30 @@ pub fn app_icon(size: i32) -> Option<HICON> {
 }
 
 /// `pct`: -1 = nothing runs. `state`: 0 idle, 1 downloading, 2 all paused, 3 something failed.
-pub fn tray_icon(dev: &Dev, size: u32, th: &Theme, pct: i32, state: u8) -> Option<HICON> {
-    let px = draw(dev, size, th, pct, state)?;
+pub fn tray_icon(dev: &Dev, size: u32, pct: i32, state: u8) -> Option<HICON> {
+    let px = draw(dev, size, pct, state)?;
     icon_of(size, &px)
 }
 
-pub fn draw(dev: &Dev, size: u32, th: &Theme, pct: i32, state: u8) -> Option<Vec<u8>> {
+pub fn draw(dev: &Dev, size: u32, pct: i32, state: u8) -> Option<Vec<u8>> {
     // the canvas lives only for this picture
     let mut cv = Canvas::new(dev).ok()?;
     cv.set_scale(size as f32 / 16.0);
     let off = Offscreen::new(&cv, size, size).ok()?;
-    let c = match state {
-        2 => C::hex(0xE8A317),
-        3 => C::hex(0xE5484D),
-        _ => crate::theme::Theme::new(true, 0).accent.mix(th.accent, 0.5),
-    };
     // light on dark and dark on light task bars: a filled tile carries its own ground
     cv.begin();
     cv.clear(C(0.0, 0.0, 0.0, 0.0));
-    cv.fill_round(R::new(0.5, 0.5, 15.0, 15.0), 4.0, c);
-    let ink = C::hex(0x0E1B22);
+    let b = R::new(0.25, 0.25, 15.5, 15.5);
+    if state == 0 {
+        crate::marks::logo(&cv, b);
+        return if cv.end() { off.read(&cv).ok() } else { None };
+    }
+    match state {
+        2 => cv.fill_round(b, 4.0, C::hex(0xE8A317)),
+        3 => cv.fill_round(b, 4.0, C::hex(0xE5484D)),
+        _ => crate::marks::ground(&cv, b),
+    }
+    let ink = C::hex(if state == 1 { 0xFFFFFF } else { 0x0E1B22 });
     if state == 2 {
         cv.fill_round(R::new(5.0, 3.4, 2.2, 6.4), 0.8, ink);
         cv.fill_round(R::new(8.8, 3.4, 2.2, 6.4), 0.8, ink);

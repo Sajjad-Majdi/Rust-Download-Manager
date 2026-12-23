@@ -7,6 +7,7 @@ use crate::app::{App, Drag};
 use crate::fmt;
 use crate::gfx::{Align, C, Canvas, R};
 use crate::i18n::kind_index;
+use crate::marks;
 use crate::model::{self, Part, RowState};
 use crate::ui::{Act, Btn, FieldId, FieldOpts, Hit, Input, Page, Ui, ic};
 use crate::{anim::Anims, card, over, settings_view};
@@ -132,9 +133,8 @@ fn title(ui: &mut Ui, app: &mut App, w: f32) {
     }
     // the app, and the search in the middle
     let ink = if ui.inp.active { th.text2 } else { th.text3 };
-    let ir = R::new(14.0, 14.0, 20.0, 20.0);
-    ui.cv.fill_round(ir, 6.0, th.accent);
-    ui.cv.glyph(ic::BOTTOM, ir, 11.0, th.on_accent);
+    let ir = R::new(13.0, 13.0, 22.0, 22.0);
+    marks::logo(ui.cv, ir);
     ui.cv.text("RDM", R::new(44.0, 0.0, 60.0, TITLE_H), 13.0, 500, Align::Left, ink);
     let fw = (w - 2.0 * (3.0 * bw + 14.0)).clamp(120.0, 340.0);
     let r = R::new(((w - fw) / 2.0).round(), 8.0, fw, 32.0);
@@ -165,20 +165,25 @@ fn nav(ui: &mut Ui, app: &mut App, w: f32, h: f32) -> R {
     let (hv, pr) = ui.hot(Hit::Nav);
     ui.cv.fill_round(tr, 8.0, th.text.a(0.05 * hv));
     let old = ui.cv.push_scale(1.0 - 0.08 * pr, tr.cx(), tr.cy());
-    ui.glyph_swap(key("navg"), if open { ic::PANE_CLOSE } else { ic::PANE_OPEN }, tr, 15.0, th.text2.mix(th.text, hv));
+    marks::pane(ui.cv, tr, names, th.text3.mix(th.text, hv));
     ui.cv.set_transform(old);
     ui.tip(Hit::Nav, tr, if open { t.nav_close } else { t.nav_open });
     ui.ring(Hit::Nav, tr, 8.0);
     ui.hit(tr, Hit::Nav);
 
-    let y0 = tr.b() + 6.0;
+    // it is no page: a line keeps it apart from them
+    ui.cv.line(14.0, tr.b() + 6.0, nw - 10.0, tr.b() + 6.0, th.line, 1.0);
+
+    let y0 = tr.b() + 13.0;
     let items = [
-        (Page::Now, ic::BOTTOM, t.downloads, y0),
-        (Page::Finished, ic::CHECK, t.finished, y0 + IH + 4.0),
-        (Page::Settings, ic::GEAR, t.settings, h - 8.0 - IH),
+        (Page::Now, t.downloads, y0),
+        (Page::Finished, t.history, y0 + IH + 4.0),
+        (Page::Settings, t.settings, h - 8.0 - IH),
     ];
+    let (busy, _, total, _) = model::totals(&app.infos);
+    let pct = ui.a.spring(key("navp"), total.unwrap_or(0.0) as f32 * 100.0, Spring::Snappy) / 100.0;
     let searching = !app.query().is_empty();
-    for (p, g, label, y) in items {
+    for (p, label, y) in items {
         let r = R::new(4.0, y, nw - 8.0, IH);
         let hit = if p == Page::Settings { Hit::Gear } else { Hit::Tab(p) };
         let (hv, pr) = ui.hot(hit);
@@ -197,7 +202,12 @@ fn nav(ui: &mut Ui, app: &mut App, w: f32, h: f32) -> R {
             }
         }
         let old = ui.cv.push_scale(k, r.cx(), r.cy());
-        ui.cv.glyph(g, R::new(r.x, r.y, 40.0, r.h), 15.0, th.text2.mix(th.text, hv).mix(th.accent, on));
+        let (ib, c) = (R::new(r.x, r.y, 40.0, r.h), th.text2.mix(th.text, hv).mix(th.accent, on));
+        match p {
+            Page::Now => marks::downloads(ui.cv, ib, 1.0, (busy > 0 && total.is_some()).then_some(pct), c),
+            Page::Finished => ui.cv.glyph(ic::HISTORY, ib, 17.0, c),
+            Page::Settings => ui.cv.glyph(ic::GEAR, ib, 17.0, c),
+        }
         if names > 0.01 {
             ui.cv.clip(r);
             let c = th.text2.mix(th.text, on.max(hv)).fade(names);
@@ -217,7 +227,7 @@ fn nav(ui: &mut Ui, app: &mut App, w: f32, h: f32) -> R {
         ui.hit(r, hit);
     }
     // the mark at the left edge glides to the page
-    let sel = items.iter().find(|i| i.0 == app.page).map(|i| i.3 + IH / 2.0).unwrap_or(y0);
+    let sel = items.iter().find(|i| i.0 == app.page).map(|i| i.2 + IH / 2.0).unwrap_or(y0);
     let my = ui.a.spring(key("navy"), sel, Spring::Snappy);
     let mh = 16.0 + ((sel - my).abs() * 0.12).min(14.0);
     ui.cv.fill_round(R::new(4.0, my - mh / 2.0, 3.0, mh), 1.5, th.accent);
@@ -544,16 +554,20 @@ fn empty(ui: &mut Ui, app: &mut App, page: Page, r: R, searching: bool, first: b
     let k = ui.a.appear(key(("empty", page, searching, first)), true, 0.35);
     let cy = r.y + (r.h * 0.42).min(200.0).max(60.0) + 10.0 * (1.0 - k);
     let (icon, text) = if searching {
-        (ic::SEARCH, t.no_match)
+        (Some(ic::SEARCH), t.no_match)
     } else {
         match page {
-            Page::Now => (ic::BOTTOM, if first { t.paste_link } else { t.nothing_runs }),
-            _ => (ic::CHECK, t.fin_empty),
+            Page::Now => (None, if first { t.paste_link } else { t.nothing_runs }),
+            _ => (Some(ic::HISTORY), t.fin_empty),
         }
     };
     ui.cv.circle(r.cx(), cy - 34.0, 32.0 * (0.8 + 0.2 * k), th.tint.fade(k));
     // the arrow of the first screen drops in gently
-    ui.cv.glyph(icon, R::new(r.cx() - 30.0, cy - 64.0 - 8.0 * (1.0 - k), 60.0, 60.0), 26.0, th.accent.fade(k));
+    let ib = R::new(r.cx() - 30.0, cy - 64.0 - 8.0 * (1.0 - k), 60.0, 60.0);
+    match icon {
+        Some(g) => ui.cv.glyph(g, ib, 26.0, th.accent.fade(k)),
+        None => marks::downloads(ui.cv, ib, 1.5, None, th.accent.fade(k)),
+    }
     let mut y = cy + 12.0;
     ui.cv.text(text, R::new(r.x, y, r.w, 26.0), 16.0, 600, Align::Center, th.text.fade(k));
     y += 38.0;

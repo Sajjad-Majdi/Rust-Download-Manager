@@ -1151,7 +1151,7 @@ impl Shell {
         nid.uFlags = NIF_MESSAGE | NIF_TIP | NIF_SHOWTIP;
         if key != self.tray_key || self.tray_hicon.is_none() {
             let size = unsafe { GetSystemMetricsForDpi(SM_CXSMICON, GetDpiForWindow(self.main.hwnd)) }.max(16) as u32;
-            if let Some(icon) = crate::trayicon::tray_icon(self.dev, size, &self.app.theme, pct, state) {
+            if let Some(icon) = crate::trayicon::tray_icon(self.dev, size, pct, state) {
                 if let Some(old) = self.tray_hicon.replace(icon) {
                     unsafe {
                         let _ = DestroyIcon(old);

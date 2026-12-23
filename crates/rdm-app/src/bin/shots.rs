@@ -83,6 +83,15 @@ fn main() {
         take(dev, &out, name, s);
         println!("{name}");
     };
+    // the small icon by the clock in each state
+    if "t-icon".contains(&only) {
+        for (n, pct, state) in [("idle", -1, 0), ("busy", 60, 1), ("paused", -1, 2), ("failed", -1, 3)] {
+            for size in [16, 24, 32] {
+                let px = rdm_app::trayicon::draw(dev, size, pct, state).expect("icon");
+                save_png(&out.join(format!("t-icon-{n}-{size}.png")), size, size, &px).expect("png");
+            }
+        }
+    }
     let big = (1040.0, 700.0);
     // two queues more, one planned for the night with its settings open
     let queues = |s: &mut Shot| {

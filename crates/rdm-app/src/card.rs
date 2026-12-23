@@ -17,6 +17,9 @@ const PAD: f32 = 14.0;
 const LINE: f32 = 42.0;
 const LINK_H: f32 = 34.0;
 
+/// Height of the head over a list of links.
+const HEAD_MANY: f32 = 40.0 + 12.0;
+
 /// How many links the tick list shows at once.
 fn list_rows(c: &Card) -> usize {
     c.links.len().min(6)
@@ -32,7 +35,7 @@ pub fn list_max(c: &Card) -> f32 {
 
 pub fn height(_ui: &Ui, app: &App, id: u64, _w: f32) -> f32 {
     let Some(c) = app.card_ref(id) else { return 0.0 };
-    let mut h = PAD + 40.0 + 32.0;
+    let mut h = PAD + if c.many() { HEAD_MANY } else { 40.0 + 32.0 };
     if c.many() {
         h += list_h(c) + 8.0;
     }
@@ -55,7 +58,7 @@ fn warn(app: &App, c: &Card) -> Option<Warn> {
     if let Some(d) = c.dups.first() {
         let st = model::row_state(d);
         let what = match st {
-            RowState::Done => app.t().finished,
+            RowState::Done => app.t().done,
             RowState::Missing => app.t().file_missing,
             RowState::Failed => app.t().n_failed,
             RowState::Paused => app.t().paused,
@@ -121,9 +124,11 @@ pub fn draw(ui: &mut Ui, app: &mut App, id: u64, r: R) {
     });
     let close = 40.0;
     tile(ui, id | 1 << 60, R::new(x, y, 40.0, 40.0), if many { "other" } else { &cat }, RowState::Running, 1.0);
+    // several links: the count and the size stand together beside the picture
+    let tx0 = x + 53.0;
     if many {
         let s = format!("{} {}", fmt::int(n as i64, lang), t.links);
-        ui.cv.text(&s, R::new(ix, y, iw, 40.0), 16.0, 600, Align::Left, th.text);
+        ui.cv.text(&s, R::new(tx0, y - 1.0, iw, 23.0), 16.0, 600, Align::Left, th.text);
         let aw = ui.cv.measure(t.all_links, 13.0, 500) + 30.0;
         let ar = R::new(x + w - close - aw, y, aw, 40.0);
         let (hv, pr) = ui.hot(Hit::Card(id, CardHit::AllLinks));
@@ -134,10 +139,8 @@ pub fn draw(ui: &mut Ui, app: &mut App, id: u64, r: R) {
         field(ui, app, FieldId::CardName(id), R::new(ix, y + 2.0, iw - close, 36.0), FieldOpts { size: 14.5, ..Default::default() });
     }
     ui.icon_btn(Hit::Card(id, CardHit::Close), R::new(x + w - 34.0, y + 3.0, 34.0, 34.0), ic::X, 12.0, th.text2, if ask { t.cancel } else { t.close });
-    y += 40.0;
-
     // what the server says
-    let mr = R::new(ix + 2.0, y, iw - 2.0, 26.0);
+    let mr = if many { R::new(tx0, y + 21.0, w - 53.0 - 120.0, 20.0) } else { R::new(ix + 2.0, y + 40.0, iw - 2.0, 26.0) };
     let sep = fmt::sep(lang);
     let ko = ui.a.fade(key(("ask", id)), asking, NORMAL, NORMAL);
     let mut tx = mr.x;
@@ -165,7 +168,7 @@ pub fn draw(ui: &mut Ui, app: &mut App, id: u64, r: R) {
         (v.join(sep), th.text2)
     };
     ui.swap(key(("cs", id)), &s, R::new(tx, mr.y, mr.r() - tx, mr.h), 13.0, 400, Align::Left, col);
-    y += 32.0;
+    y += if many { HEAD_MANY } else { 40.0 + 32.0 };
 
     if many {
         let Some(c) = app.card_ref(id) else { return };

@@ -42,7 +42,7 @@ strings! {
     connect_browser: "Connect the browser", "اتصال به مرورگر";
     all_done: "all done", "پایان همه";
     later: "Later", "بعداً";
-    finished: "Finished", "تمام‌شده";
+    history: "History", "تاریخچه";
     search: "Search", "جستجو";
     settings: "Settings", "تنظیمات";
     nav_close: "Collapse sidebar", "بستن ستون کناری";
@@ -188,7 +188,7 @@ strings! {
     by_size: "By size", "بر پایه حجم";
     by_name: "By name", "بر پایه نام";
     clear: "Clear", "پاک کردن";
-    fin_empty: "Nothing finished yet", "هنوز چیزی تمام نشده";
+    fin_empty: "History is empty", "تاریخچه خالی است";
     no_match: "No match", "نتیجه‌ای نیست";
     clear_search: "Clear search", "پاک کردن جستجو";
 

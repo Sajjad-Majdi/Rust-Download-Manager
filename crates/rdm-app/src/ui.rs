@@ -38,6 +38,7 @@ pub mod ic {
     pub const OPEN: u32 = 0xE8A7;
     pub const EDIT: u32 = 0xE70F;
     pub const SPEED: u32 = 0xEC4A;
+    pub const HISTORY: u32 = 0xE81C;
     pub const CLOCK: u32 = 0xE823;
     pub const LIST: u32 = 0xE8FD;
     pub const BACK: u32 = 0xE72B;
@@ -59,8 +60,6 @@ pub mod ic {
     pub const BROOM: u32 = 0xEA99;
     pub const SHIELD: u32 = 0xEA18;
     pub const PLUG: u32 = 0xE839;
-    pub const PANE_CLOSE: u32 = 0xE8A0;
-    pub const PANE_OPEN: u32 = 0xE89F;
 
     pub fn kind(cat: &str) -> u32 {
         match cat {

@@ -3,7 +3,7 @@ resolver = "3"
 members = ["crates/rdm-core", "crates/rdm-cli", "crates/rdm-control", "crates/rdm-ipc", "crates/rdm-host", "crates/rdm-app"]
 
 [workspace.package]
-version = "0.2.4"
+version = "0.2.5"
 edition = "2024"
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/sajjad-majdi/rust-download-manager"
