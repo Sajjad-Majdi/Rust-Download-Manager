@@ -1722,8 +1722,9 @@ function createMenus() {
         id: "rdm-transfer",
         title: chrome.i18n.getMessage("menuTransferDownload") || chrome.i18n.getMessage("menuDownload"),
         contexts: ["link"],
-        documentUrlPatterns: ["chrome://downloads/*", "edge://downloads/*"],
-      });
+        // each browser knows only its own scheme; the other one makes the whole entry fail
+        documentUrlPatterns: [/\bEdg\//.test(navigator.userAgent) ? "edge://downloads/*" : "chrome://downloads/*"],
+      }, () => void chrome.runtime.lastError);
     } catch {}
   });
 }
