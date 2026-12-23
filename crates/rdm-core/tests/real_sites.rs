@@ -1,6 +1,6 @@
 //! Real-internet verification tests (Item 8):
 //! - YouTube (`https://www.youtube.com/watch?v=jNQXAC9IVRw`) through local proxy `http://127.0.0.1:10820`
-//!   with `SSL_CERT_FILE=C:/Users/you/tools/myproxy/bridge/state/bundle.pem`
+//!   whose certificate file is named by `RDM_TEST_CERT`
 //! - Aparat (`https://www.aparat.com/v/q45xwm3`) direct (no proxy)
 //!
 //! Marked `#[ignore]` so normal `cargo test --offline` never touches the network.
@@ -19,11 +19,12 @@ use rdm_core::{AddRequest, DownloadId, DownloadInfo, Engine, MediaKind, MediaSpe
 fn copy_local_tools(data_dir: &Path) {
     let tools_dst = data_dir.join("tools");
     std::fs::create_dir_all(&tools_dst).unwrap();
-    let src = Path::new(r"D:\rdm-work\tools");
+    // a folder with yt-dlp.exe and qjs.exe
+    let src = std::path::PathBuf::from(std::env::var_os("RDM_TEST_TOOLS").expect("RDM_TEST_TOOLS"));
     std::fs::copy(src.join("yt-dlp.exe"), tools_dst.join("yt-dlp.exe"))
-        .expect("D:\\rdm-work\\tools\\yt-dlp.exe must exist");
+        .expect("yt-dlp.exe must be in RDM_TEST_TOOLS");
     std::fs::copy(src.join("qjs.exe"), tools_dst.join("qjs.exe"))
-        .expect("D:\\rdm-work\\tools\\qjs.exe must exist");
+        .expect("qjs.exe must be in RDM_TEST_TOOLS");
 }
 
 fn to_wsl_path(p: &Path) -> String {
@@ -113,10 +114,10 @@ async fn wait_done(engine: &Engine, id: DownloadId, timeout: Duration) -> Downlo
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore]
 async fn real_youtube_formats_and_short_video_through_proxy() {
-    let cert = Path::new(r"C:\Users\you\tools\myproxy\bridge\state\bundle.pem");
+    let cert = std::path::PathBuf::from(std::env::var_os("RDM_TEST_CERT").expect("RDM_TEST_CERT"));
     assert!(cert.exists(), "proxy cert bundle missing at {}", cert.display());
     unsafe {
-        std::env::set_var("SSL_CERT_FILE", cert);
+        std::env::set_var("SSL_CERT_FILE", &cert);
     }
 
     let root = temp_dir("real-yt");

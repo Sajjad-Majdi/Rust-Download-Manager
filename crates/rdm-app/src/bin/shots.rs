@@ -98,7 +98,7 @@ fn main() {
     // two queues more, one planned for the night with its settings open
     let queues = |s: &mut Shot| {
         use rdm_app::api::Backend;
-        let (a, b) = if s.app.lang.fa() { ("سریال", "کارهای دانشگاه") } else { ("Series", "University") };
+        let (a, b) = if s.app.lang.fa() { ("سریال", "کارهای دانشگاه") } else { ("Films", "University") };
         let q = s.be.add_queue(a).expect("queue");
         let u = s.be.add_queue(b).expect("queue");
         let mut e = fake::info(31, "Sintel.2160p.mkv", "video", Some(1_400_000_000), 0, rdm_core::Status::Queued);

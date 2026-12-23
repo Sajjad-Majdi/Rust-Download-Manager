@@ -3,7 +3,6 @@ name = "rdm-control"
 description = "Answers RDM pipe requests (CLI, browser, agents) with the one RDM engine"
 version.workspace = true
 edition.workspace = true
-license.workspace = true
 
 [dependencies]
 rdm-core = { path = "../rdm-core" }

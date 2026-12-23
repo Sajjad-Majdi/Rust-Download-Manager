@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // Real-site verification runner for the RDM MV3 extension inside isolated WSL Linux (browser-test).
 // Tests: aparat.com + 3 Iranian video/music sites (direct), and YouTube, Vimeo, Reddit, X (through proxy).
-// Tracks total real-internet bytes in D:/rdm-work/neon-e1/bandwidth_bytes.txt (hard cap 150 MB).
+// Tracks total real-internet bytes in RDM_TEST_OUT/bandwidth_bytes.txt (hard cap 150 MB).
 // No logins, no captcha solving. Reports honestly what works and what is blocked/gated.
 "use strict";
 
@@ -17,11 +17,12 @@ const EXT_ROOT = path.resolve(__dirname, "..");
 const CHROME_DIST = path.join(EXT_ROOT, "dist", "chrome");
 const CHROME_BIN = process.env.CHROME_BIN || "/opt/chrome-linux64/chrome";
 const EXT_ID = "ohhfgkpjbdjmpbblkhaakdghjijhiibj";
-const OUT_DIR = "/mnt/d/rdm-work/neon-e1";
+const OUT_DIR = process.env.RDM_TEST_OUT || path.join(os.tmpdir(), "rdm-real-sites");
+fs.mkdirSync(OUT_DIR, { recursive: true });
 const BW_FILE = path.join(OUT_DIR, "bandwidth_bytes.txt");
 const RESULT_FILE = path.join(OUT_DIR, "real_sites_results.json");
 const PROXY_URL = "http://127.0.0.1:10820";
-const SPKI_FILE = "/mnt/c/Users/you/tools/myproxy/bridge/state/spki.txt";
+const SPKI_FILE = process.env.RDM_TEST_SPKI || "";
 const MAX_BUDGET_BYTES = 140 * 1024 * 1024; // Stay safely under 150 MB
 
 let totalBytes = 0;

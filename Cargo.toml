@@ -5,8 +5,7 @@ members = ["crates/rdm-core", "crates/rdm-cli", "crates/rdm-control", "crates/rd
 [workspace.package]
 version = "0.2.9"
 edition = "2024"
-license = "MIT OR Apache-2.0"
-repository = "https://github.com/sajjad-majdi/rust-download-manager"
+repository = "https://github.com/Sajjad-Majdi/Rust-Download-Manager"
 
 [profile.release]
 opt-level = "z"

@@ -3,7 +3,6 @@ name = "rdm-ipc"
 description = "How RDM processes talk to each other: pipe names, messages, a blocking client, an async server"
 version.workspace = true
 edition.workspace = true
-license.workspace = true
 
 [features]
 # The app side: an async pipe / socket server on tokio.
