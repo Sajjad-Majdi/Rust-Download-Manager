@@ -9,6 +9,7 @@ const vm = require("node:vm");
 
 const EXT_DIR = __dirname;
 const RDMMedia = require(path.join(EXT_DIR, "media.js"));
+const RDMSites = require(path.join(EXT_DIR, "sites.js"));
 
 let passed = 0;
 let failed = 0;
@@ -31,10 +32,34 @@ test("formatFromMimeOrUrl and heightFromUrl", () => {
   assert.equal(RDMMedia.formatFromMimeOrUrl("application/octet-stream", "https://x.test/movie.webm?a=1"), "WEBM");
   assert.equal(RDMMedia.formatFromMimeOrUrl("audio/mp4", "https://x.test/a"), "M4A");
   assert.equal(RDMMedia.heightFromUrl("https://x.test/clip_1080p.mp4"), 1080);
-  assert.equal(RDMMedia.heightFromUrl("https://x.test/clip/720x1280/out.mp4"), 1280);
+  assert.equal(RDMMedia.heightFromUrl("https://x.test/clip/720x1280/out.mp4"), 720);
   assert.equal(RDMMedia.heightFromUrl("https://x.test/clip/out.mp4"), 0);
   assert.equal(RDMMedia.heightFromUrl("https://x.test/clip/1280x720/out.mp4"), 720);
   assert.equal(RDMMedia.heightFromUrl("https://x.test/clip/4k/out.mp4"), 2160);
+});
+
+test("Step 1: content.js has zero HTML string sinks (Trusted Types safe) and manifest runs at document_start in all frames", () => {
+  const src = fs.readFileSync(path.join(EXT_DIR, "content.js"), "utf8");
+  assert.equal(/\.innerHTML\s*=|\.outerHTML\s*=|insertAdjacentHTML\s*\(|document\.write\s*\(/i.test(src), false, "HTML string sink found in content.js");
+  const m = JSON.parse(fs.readFileSync(path.join(EXT_DIR, "manifest.json"), "utf8"));
+  const cs = m.content_scripts.find((c) => c.js.includes("content.js"));
+  assert.ok(cs);
+  assert.equal(cs.run_at, "document_start");
+  assert.equal(cs.all_frames, true);
+  assert.equal(cs.match_about_blank, true);
+  assert.equal(cs.match_origin_as_fallback, true);
+  assert.ok(m.permissions.includes("scripting"));
+  assert.ok(m.permissions.includes("tabs"));
+});
+
+test("Step 1: buttonPlace supports audio players, above-player placement, and fullscreen top-corner placement", () => {
+  const r = { left: 100, top: 80, right: 740, bottom: 440, width: 640, height: 360 };
+  const normal = RDMMedia.buttonPlace(r, 1280, 720, false, 84, { fullscreen: false });
+  assert.equal(normal.y, 46, "sits just above player when r.top >= 40");
+  const fs = RDMMedia.buttonPlace({ left: 0, top: 0, right: 1280, bottom: 720, width: 1280, height: 720 }, 1280, 720, false, 84, { fullscreen: true });
+  assert.equal(fs.y, 10, "sits inside top corner in fullscreen");
+  const audio = RDMMedia.buttonPlace({ left: 50, top: 100, right: 350, bottom: 140, width: 300, height: 40 }, 1280, 720, false, 84, { audio: true });
+  assert.ok(audio && audio.y === 66, "supports compact <audio> players");
 });
 
 test("parseYouTubeUrl normalizes progressive, adaptive, audio and flags UMP", () => {
@@ -68,30 +93,51 @@ test("parseYouTubeUrl normalizes progressive, adaptive, audio and flags UMP", ()
   assert.equal(RDMMedia.parseYouTubeUrl("https://example.com/video.mp4"), null);
 });
 
-test("inspectEntry parses HLS master and reuses entry.duration without 2nd fetch", async () => {
+test("inspectEntry parses HLS master, pairs audio group (F-04), checks variant for DRM/live (F-22), and supports inline manifests", async () => {
   const master = [
     "#EXTM3U",
-    '#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="a1",NAME="English",URI="audio.m3u8"',
+    '#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="a1",NAME="English",DEFAULT=YES,URI="audio.m3u8"',
     '#EXT-X-STREAM-INF:BANDWIDTH=4000000,RESOLUTION=1920x1080,AUDIO="a1"',
     "1080.m3u8",
-    "#EXT-X-STREAM-INF:BANDWIDTH=1500000,RESOLUTION=1280x720",
+    "#EXT-X-STREAM-INF:BANDWIDTH=1500000,RESOLUTION=720x1280",
     "720.m3u8",
   ].join("\n");
-  let fetches = 0;
+  const mediaPl = "#EXTM3U\n#EXT-X-MAP:URI=\"init.mp4\"\n#EXTINF:6.0,\nseg1.m4s\n#EXT-X-ENDLIST\n";
+  let fetches = [];
   const res = await RDMMedia.inspectEntry(
     { url: "https://cdn.test/master.m3u8", type: "video/hls", duration: 100 },
     async (u) => {
-      fetches++;
-      assert.equal(u, "https://cdn.test/master.m3u8");
-      return master;
+      fetches.push(u);
+      return u.endsWith("master.m3u8") ? master : mediaPl;
     }
   );
-  assert.equal(fetches, 1, "should skip second fetch when entry.duration is provided");
+  assert.equal(fetches.length, 2, "must inspect one variant playlist for DRM/live even when duration is set (F-22)");
   assert.equal(res.fromMaster, true);
   assert.equal(res.qualities.length, 3);
-  assert.ok(res.qualities.some((q) => q.height === 1080 && q.url === "https://cdn.test/1080.m3u8"));
-  assert.ok(res.qualities.some((q) => q.height === 720));
+  const q1080 = res.qualities.find((q) => q.height === 1080);
+  assert.ok(q1080);
+  assert.ok(q1080.url.includes("#rdm-hls-video=") && q1080.url.includes("&rdm-hls-audio="), "HLS variant must carry paired audio");
+  assert.equal(q1080.media.kind, "hls");
+  assert.equal(q1080.media.video, "https://cdn.test/1080.m3u8");
+  assert.equal(q1080.media.audio, "https://cdn.test/audio.m3u8");
+  assert.ok(res.qualities.some((q) => q.height === 720), "portrait 720x1280 must report 720p (F-33)");
   assert.ok(res.qualities.some((q) => q.audioOnly && q.url === "https://cdn.test/audio.m3u8"));
+
+  // Inline manifest works with zero network fetches
+  const inlineRes = await RDMMedia.inspectEntry(
+    { url: "https://cdn.test/inline", type: "video/hls", manifest: mediaPl },
+    async () => { throw new Error("must not fetch inline manifest"); }
+  );
+  assert.equal(inlineRes.qualities.length, 1);
+  assert.equal(inlineRes.qualities[0].media.manifest, mediaPl);
+
+  // Unreadable manifest (403) returns honest fallback row (F-05)
+  const failRes = await RDMMedia.inspectEntry(
+    { url: "https://cdn.test/locked.m3u8", type: "video/hls" },
+    async () => { throw new Error("HTTP 403"); }
+  );
+  assert.equal(failRes.qualities.length, 0);
+  assert.ok(failRes.fallback && failRes.fallback.unreadable && failRes.fallback.url === "https://cdn.test/locked.m3u8");
 });
 
 test("inspectEntry flags HLS DRM and live playlists", async () => {
@@ -135,42 +181,64 @@ test("inspectEntry parses DASH MPD without .mpd extension and scopes ContentProt
   assert.ok(res.qualities.some((q) => q.audioOnly && q.url.includes("#rdm-audio=a128")));
 });
 
-test("dedupeQualities drops duplicate URLs and standalone master variants", () => {
+test("dedupeQualities drops duplicate URLs within same sourceUrl but keeps distinct feed videos (F-20)", () => {
   const list = [
-    { url: "https://cdn.test/720.m3u8", label: "720p", height: 720, format: "HLS", bitrate: 1500000, fromMaster: true },
-    { url: "https://cdn.test/720.m3u8", label: "Video", height: 0, format: "HLS", bitrate: 0, fromMaster: false },
-    { url: "https://cdn.test/1080.m3u8", label: "1080p", height: 1080, format: "HLS", bitrate: 4000000, fromMaster: true },
-    { url: "https://cdn.test/1080-copy.m3u8", label: "1080p", height: 1080, format: "HLS", bitrate: 4000000, fromMaster: true },
-    { url: "https://cdn.test/audio.m3u8", label: "Audio", height: 0, format: "HLS", bitrate: 128000, audioOnly: true, fromMaster: true },
+    { url: "https://cdn.test/720.m3u8", sourceUrl: "https://cdn.test/m1.m3u8", label: "720p", height: 720, format: "HLS", bitrate: 1500000, fromMaster: true },
+    { url: "https://cdn.test/720.m3u8", sourceUrl: "https://cdn.test/m1.m3u8", label: "Video", height: 0, format: "HLS", bitrate: 0, fromMaster: false },
+    { url: "https://cdn.test/1080.m3u8", sourceUrl: "https://cdn.test/m1.m3u8", label: "1080p", height: 1080, format: "HLS", bitrate: 4000000, fromMaster: true },
+    { url: "https://cdn.test/1080-copy.m3u8", sourceUrl: "https://cdn.test/m1.m3u8", label: "1080p", height: 1080, format: "HLS", bitrate: 4000000, fromMaster: true },
+    { url: "https://cdn.test/audio.m3u8", sourceUrl: "https://cdn.test/m1.m3u8", label: "Audio", height: 0, format: "HLS", bitrate: 128000, audioOnly: true, fromMaster: true },
+    // Distinct video #2 in a feed with identical resolution/bitrate MUST survive!
+    { url: "https://cdn.test/v2-720.m3u8", sourceUrl: "https://cdn.test/m2.m3u8", label: "720p", height: 720, format: "HLS", bitrate: 1500000, fromMaster: true },
   ];
   const out = RDMMedia.dedupeQualities(list);
-  assert.equal(out.length, 3);
+  assert.equal(out.length, 4);
   assert.equal(out[0].height, 1080);
-  assert.equal(out[1].height, 720);
-  assert.equal(out[2].audioOnly, true);
+  assert.equal(out.filter((q) => q.height === 720).length, 2, "distinct feed videos must not erase each other");
+  assert.equal(out[3].audioOnly, true);
+});
+
+test("Step 3: parseMpd retroactively marks trailing ContentProtection in AdaptationSet (F-36)", () => {
+  const mpd = `<MPD type="static" mediaPresentationDuration="PT30S"><Period><AdaptationSet mimeType="video/mp4"><Representation id="v1" width="1280" height="720" bandwidth="2000000"/><ContentProtection schemeIdUri="urn:uuid:edef8ba9-79d6-4ace-a3c8-27dcd51d21ed"/></AdaptationSet></Period></MPD>`;
+  const parsed = RDMMedia.parseMpd(mpd);
+  assert.equal(parsed.protected, true);
+  assert.equal(parsed.videos.length, 0);
 });
 
 // ───── background.js tests (sandboxed VM with mocked chrome.*) ─────
 
-function loadBackground(nativeHandler) {
+function loadBackground(nativeHandler, opts = {}) {
   const sessionData = new Map();
-  const localData = new Map();
+  const localData = new Map(Object.entries(opts.local || {}));
+  const downloadsMap = new Map();
+  const actions = { paused: [], resumed: [], canceled: [], erased: [], downloaded: [], removedTabs: [], connectCount: 0 };
   const listeners = {
+    onBeforeRequest: null,
+    onBeforeSendHeaders: null,
     onSendHeaders: null,
+    onBeforeRedirect: null,
     onHeadersReceived: null,
+    onCompleted: null,
+    onErrorOccurred: null,
+    onCreated: null,
+    onDeterminingFilename: null,
+    onCreatedNavigationTarget: null,
+    onCommitted: null,
     onUpdated: null,
     onRemoved: null,
     onMessage: null,
+    onStorageChanged: null,
   };
   const chrome = {
     runtime: {
       id: "ohhfgkpjbdjmpbblkhaakdghjijhiibj",
       lastError: null,
       getURL: (p) => `chrome-extension://ohhfgkpjbdjmpbblkhaakdghjijhiibj/${p}`,
-      onInstalled: { addListener() {} },
+      onInstalled: { addListener(fn) { listeners.onInstalled = fn; } },
       onStartup: { addListener() {} },
       onMessage: { addListener(fn) { listeners.onMessage = fn; } },
       connectNative(host) {
+        actions.connectCount++;
         const port = {
           _msg: [],
           _disc: [],
@@ -193,6 +261,7 @@ function loadBackground(nativeHandler) {
       },
     },
     storage: {
+      onChanged: { addListener(fn) { listeners.onStorageChanged = fn; } },
       session: {
         async get(k) {
           const out = {};
@@ -219,26 +288,95 @@ function loadBackground(nativeHandler) {
           return out;
         },
         async set(obj) {
-          for (const [k, v] of Object.entries(obj)) localData.set(k, structuredClone(v));
+          const changes = {};
+          for (const [k, v] of Object.entries(obj)) {
+            changes[k] = { oldValue: localData.get(k), newValue: structuredClone(v) };
+            localData.set(k, structuredClone(v));
+          }
+          if (listeners.onStorageChanged) listeners.onStorageChanged(changes, "local");
         },
       },
     },
     webRequest: {
+      OnBeforeSendHeadersOptions: { EXTRA_HEADERS: "extraHeaders" },
+      OnSendHeadersOptions: { EXTRA_HEADERS: "extraHeaders" },
+      onBeforeRequest: { addListener(fn) { listeners.onBeforeRequest = fn; } },
+      onBeforeSendHeaders: { addListener(fn) { listeners.onBeforeSendHeaders = fn; } },
       onSendHeaders: { addListener(fn) { listeners.onSendHeaders = fn; } },
+      onBeforeRedirect: { addListener(fn) { listeners.onBeforeRedirect = fn; } },
       onHeadersReceived: { addListener(fn) { listeners.onHeadersReceived = fn; } },
+      onCompleted: { addListener(fn) { listeners.onCompleted = fn; } },
+      onErrorOccurred: { addListener(fn) { listeners.onErrorOccurred = fn; } },
     },
-    downloads: { onCreated: { addListener() {} } },
+    webNavigation: {
+      onCreatedNavigationTarget: { addListener(fn) { listeners.onCreatedNavigationTarget = fn; } },
+      onCommitted: { addListener(fn) { listeners.onCommitted = fn; } },
+      async getAllFrames({ tabId }) { return opts.frames || [{ frameId: 0, tabId }]; },
+    },
+    downloads: {
+      onCreated: { addListener(fn) { listeners.onCreated = fn; } },
+      onDeterminingFilename: { addListener(fn) { listeners.onDeterminingFilename = fn; } },
+      async pause(id) {
+        actions.paused.push(id);
+        const d = downloadsMap.get(id);
+        if (d) d.paused = true;
+      },
+      async resume(id) {
+        if (opts.failResume) throw new Error("cannot resume");
+        actions.resumed.push(id);
+        const d = downloadsMap.get(id);
+        if (d) d.paused = false;
+      },
+      async cancel(id) {
+        actions.canceled.push(id);
+        const d = downloadsMap.get(id);
+        if (d) d.state = "interrupted";
+      },
+      async erase({ id }) {
+        actions.erased.push(id);
+        downloadsMap.delete(id);
+      },
+      async search(q) {
+        if (q && q.id != null) {
+          const d = downloadsMap.get(q.id);
+          return d ? [{ ...d }] : [];
+        }
+        return Array.from(downloadsMap.values()).map((d) => ({ ...d }));
+      },
+      async download(o) {
+        actions.downloaded.push(o);
+        return 999;
+      },
+    },
     tabs: {
       onUpdated: { addListener(fn) { listeners.onUpdated = fn; } },
       onRemoved: { addListener(fn) { listeners.onRemoved = fn; } },
-      async get(id) { return { id, title: "Test Video", url: "https://site.test/watch" }; },
+      async get(id) { return { id, title: "Test Video", url: id === 77 ? "about:blank" : "https://site.test/watch" }; },
+      async remove(id) { actions.removedTabs.push(id); },
+      async create(o) { actions.createdTabs = actions.createdTabs || []; actions.createdTabs.push(o); return { id: 88 }; },
       async query() { return []; },
+      async sendMessage(tabId, msg, o) {
+        if (opts.onTabMessage) return opts.onTabMessage(tabId, msg, o);
+        return null;
+      },
     },
-    cookies: { async getAll() { return []; } },
+    cookies: {
+      async getAll(q) {
+        if (opts.cookiesByStore) return opts.cookiesByStore[q.storeId || "0"] || [];
+        return [];
+      },
+      async getAllCookieStores() { return opts.cookieStores || [{ id: "0", tabIds: [1] }, { id: "1", tabIds: [2] }]; },
+    },
+    proxy: {
+      settings: {
+        get(_details, cb) { if (cb) cb({ value: opts.proxy || { mode: "system" } }); },
+        onChange: { addListener(fn) { listeners.onProxyChange = fn; } },
+      },
+    },
     contextMenus: {
       removeAll(cb) { if (cb) cb(); },
-      create() {},
-      onClicked: { addListener() {} },
+      create(cfg) { actions.menus = actions.menus || []; actions.menus.push(cfg); },
+      onClicked: { addListener(fn) { listeners.onMenuClicked = fn; } },
     },
     i18n: { getMessage: (k) => k },
     notifications: { create() {} },
@@ -253,6 +391,8 @@ function loadBackground(nativeHandler) {
     Set,
     Promise,
     AbortController,
+    Uint8Array,
+    btoa: (s) => Buffer.from(s, "binary").toString("base64"),
     navigator: { userAgent: "Mozilla/5.0" },
     chrome,
     globalThis: null,
@@ -265,7 +405,7 @@ function loadBackground(nativeHandler) {
   vm.runInContext(fs.readFileSync(path.join(EXT_DIR, "background.js"), "utf8"), ctx, { filename: "background.js" });
   const sendMsg = (msg, sender = { id: chrome.runtime.id, tab: { id: 1, url: "https://site.test/watch" } }) =>
     new Promise((resolve) => listeners.onMessage(msg, sender, resolve));
-  return { listeners, sendMsg, sessionData };
+  return { listeners, sendMsg, sessionData, downloadsMap, actions, chrome };
 }
 
 test("background.js serializes concurrent addMedia and detects DASH vs HLS & YouTube", async () => {
@@ -290,11 +430,35 @@ test("background.js serializes concurrent addMedia and detects DASH vs HLS & You
   assert.ok(media.some((m) => m.type === "video/hls"));
   assert.ok(media.some((m) => m.url.includes("videoplayback") && !m.url.includes("range=") && m.height === 720));
 
-  // SPA URL change clears media; hash-only change keeps it.
+  // Hash-only and same-path query updates KEEP media (F-08); navigating to a different page clears it.
   listeners.onUpdated(1, { url: "https://site.test/watch#t=5" });
-  listeners.onUpdated(1, { url: "https://site.test/watch#t=10" });
+  listeners.onUpdated(1, { url: "https://site.test/watch?t=10" });
   await new Promise((r) => setTimeout(r, 15));
-  assert.equal((await sendMsg({ type: "media" })).media.length, 0, "first URL recorded differs from undefined");
+  assert.equal((await sendMsg({ type: "media" })).media.length, 3, "same-page hash/query tweaks must preserve media");
+  listeners.onUpdated(1, { url: "https://site.test/other" });
+  await new Promise((r) => setTimeout(r, 15));
+  assert.equal((await sendMsg({ type: "media" })).media.length, 0, "navigating to a different path clears media");
+});
+
+test("Step 3: segments (.m4s, bytestart) never enter list, page SW (tabId -1) attributed, frame-scoped media & hook-manifest", async () => {
+  const bg = loadBackground(() => ({ v: 1, ok: true, outcome: "taken", ids: [1] }));
+  bg.chrome.tabs.query = async () => [{ id: 1, active: true, url: "https://app.test/player" }];
+
+  // Segments must be ignored
+  bg.listeners.onHeadersReceived({ tabId: 1, statusCode: 200, url: "https://cdn.test/seg-001.m4s", responseHeaders: [{ name: "Content-Type", value: "video/mp4" }, { name: "Content-Length", value: "2000000" }] });
+  bg.listeners.onHeadersReceived({ tabId: 1, statusCode: 200, url: "https://cdn.test/vid.mp4?bytestart=0&byteend=524287", responseHeaders: [{ name: "Content-Type", value: "video/mp4" }, { name: "Content-Length", value: "524288" }] });
+  // Page Service Worker (tabId -1) audio clip >= 16 KB must be attributed to tab 1
+  bg.listeners.onHeadersReceived({ tabId: -1, initiator: "https://app.test", statusCode: 200, url: "https://cdn.test/voice.mp3", responseHeaders: [{ name: "Content-Type", value: "audio/mpeg" }, { name: "Content-Length", value: "48000" }] });
+  // Inline manifest from page-hook in frameId 5
+  await bg.sendMsg(
+    { type: "hook-manifest", format: "hls", url: "https://embed.test/m.m3u8", text: "#EXTM3U\n#EXTINF:5,\n1.ts\n#EXT-X-ENDLIST\n" },
+    { id: bg.chrome.runtime.id, tab: { id: 1, url: "https://app.test/player" }, frameId: 5, url: "https://embed.test/frame" }
+  );
+  await new Promise((r) => setTimeout(r, 30));
+  const resFrame5 = await bg.sendMsg({ type: "media" }, { id: bg.chrome.runtime.id, tab: { id: 1, url: "https://app.test/player" }, frameId: 5 });
+  assert.equal(resFrame5.media.length, 2, "only voice.mp3 + hook-manifest, zero segments");
+  const mHook = resFrame5.media.find((m) => m.url === "https://embed.test/m.m3u8");
+  assert.ok(mHook && mHook.sameFrame === true && mHook.manifest.includes("#EXTM3U"));
 });
 
 test("background.js strips fragment when recalling headers and surfaces native disconnect", async () => {
@@ -334,6 +498,442 @@ test("background.js strips fragment when recalling headers and surfaces native d
   });
   assert.equal(errReply.ok, false);
   assert.ok(errReply.reason);
+});
+
+test("Step 2: pause in onCreated, hold onDeterminingFilename, redirects, Content-Disposition/MIME, compressed, blank tab close", async () => {
+  let offered = null;
+  let resolveOffer;
+  const { listeners, downloadsMap, actions } = loadBackground((_host, msg) => {
+    offered = msg;
+    return new Promise((r) => { resolveOffer = r; });
+  });
+  // Track blank target tab + redirect chain with initial auth header and gzipped attachment response
+  listeners.onCreatedNavigationTarget({ tabId: 77, sourceTabId: 1, url: "https://app.test/dl?id=42" });
+  listeners.onBeforeRequest({ requestId: "r1", tabId: 77, type: "main_frame", method: "GET", url: "https://app.test/dl?id=42" });
+  listeners.onBeforeSendHeaders({
+    requestId: "r1",
+    tabId: 77,
+    method: "GET",
+    url: "https://app.test/dl?id=42",
+    requestHeaders: [{ name: "Authorization", value: "Bearer init" }],
+  });
+  listeners.onBeforeRedirect({ requestId: "r1", url: "https://app.test/dl?id=42", redirectUrl: "https://cdn.test/blob999" });
+  listeners.onBeforeRequest({ requestId: "r1", tabId: 77, type: "main_frame", method: "GET", url: "https://cdn.test/blob999" });
+  listeners.onBeforeSendHeaders({
+    requestId: "r1",
+    tabId: 77,
+    method: "GET",
+    url: "https://cdn.test/blob999",
+    requestHeaders: [{ name: "X-Cdn", value: "abc" }],
+  });
+  listeners.onHeadersReceived({
+    requestId: "r1",
+    tabId: 77,
+    type: "main_frame",
+    statusCode: 200,
+    url: "https://cdn.test/blob999",
+    responseHeaders: [
+      { name: "Content-Type", value: "application/zip" },
+      { name: "Content-Encoding", value: "gzip" },
+      { name: "Content-Disposition", value: "attachment; filename*=UTF-8''release%20notes.zip" },
+    ],
+  });
+
+  const dl = { id: 10, url: "https://app.test/dl?id=42", finalUrl: "https://cdn.test/blob999", filename: "", mime: "application/zip", state: "in_progress", totalBytes: -1, fileSize: -1 };
+  downloadsMap.set(10, { ...dl });
+  listeners.onCreated(dl);
+  assert.deepEqual(actions.paused, [10], "must pause synchronously in onCreated");
+
+  let suggested = false;
+  const held = listeners.onDeterminingFilename({ ...dl, filename: "release notes.zip" }, () => { suggested = true; });
+  assert.equal(held, true, "must return true to hold onDeterminingFilename asynchronously");
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(suggested, false, "must NOT call suggest() before RDM replies");
+  assert.ok(offered && offered.type === "offer");
+  assert.equal(offered.item.file_name, "release notes.zip");
+  assert.equal(offered.item.first_url, "https://app.test/dl?id=42");
+  assert.ok(offered.item.first_headers.some(([k, v]) => k === "Authorization" && v === "Bearer init"));
+  assert.equal(offered.item.compressed, true);
+  assert.equal(offered.item.disposition, true);
+
+  resolveOffer({ v: 1, ok: true, outcome: "taken", ids: [1] });
+  await new Promise((r) => setTimeout(r, 30));
+  assert.deepEqual(actions.canceled, [10]);
+  assert.deepEqual(actions.erased, [10]);
+  assert.deepEqual(actions.removedTabs, [77], "blank download-only tab must close on taken");
+});
+
+test("Step 2: POST with body, force/prevent keys, other extensions ignored, IDM coexistence, bridge crash never loses file", async () => {
+  let offers = [];
+  const bg = loadBackground((_host, msg) => {
+    if (msg.type === "ping") return { v: 1, ok: true, data: { features: ["post", "media"] } };
+    offers.push(msg);
+    if (msg.item.url.includes("crash")) return { __disconnect: "bridge died" };
+    return { v: 1, ok: true, outcome: "taken", ids: [2] };
+  }, { failResume: true });
+  await bg.sendMsg({ type: "status" });
+
+  // 1) POST with formData
+  bg.listeners.onBeforeRequest({
+    requestId: "p1", tabId: 1, type: "main_frame", method: "POST", url: "https://site.test/export",
+    requestBody: { formData: { id: ["99"], fmt: ["zip"] } },
+  });
+  bg.listeners.onBeforeSendHeaders({
+    requestId: "p1", tabId: 1, method: "POST", url: "https://site.test/export",
+    requestHeaders: [{ name: "Content-Type", value: "application/x-www-form-urlencoded" }],
+  });
+  bg.listeners.onHeadersReceived({
+    requestId: "p1", tabId: 1, type: "main_frame", statusCode: 200, url: "https://site.test/export",
+    responseHeaders: [{ name: "Content-Type", value: "application/zip" }, { name: "Content-Disposition", value: 'attachment; filename="export.zip"' }],
+  });
+  const dlPost = { id: 20, url: "https://site.test/export", filename: "export.zip", mime: "application/zip", state: "in_progress", totalBytes: 2 * 1024 * 1024 };
+  bg.downloadsMap.set(20, { ...dlPost });
+  bg.listeners.onCreated(dlPost);
+  bg.listeners.onDeterminingFilename(dlPost, () => {});
+  await new Promise((r) => setTimeout(r, 30));
+  assert.equal(offers.length, 1);
+  assert.equal(offers[0].item.method, "POST");
+  assert.equal(offers[0].item.has_body, true);
+  assert.deepEqual(JSON.parse(JSON.stringify(offers[0].item.body)), { type: "form", fields: [["id", "99"], ["fmt", "zip"]] });
+  assert.equal(offers[0].item.content_type, "application/x-www-form-urlencoded");
+
+  // 2) Other extension download is left alone
+  const dlOther = { id: 21, url: "https://site.test/backup.zip", filename: "backup.zip", byExtensionId: "other-ext-id", state: "in_progress", totalBytes: 5 * 1024 * 1024 };
+  bg.downloadsMap.set(21, { ...dlOther });
+  bg.listeners.onCreated(dlOther);
+  let otherSuggested = false;
+  const otherHeld = bg.listeners.onDeterminingFilename(dlOther, () => { otherSuggested = true; });
+  assert.equal(otherHeld, false);
+  assert.equal(otherSuggested, true);
+  assert.equal(offers.length, 1);
+
+  // 3) Prevent key skips button/JS download; Force key catches excluded type
+  await bg.sendMsg({ type: "mod-keys", prevent: true, force: false });
+  const dlPrev = { id: 22, url: "https://site.test/file.zip", filename: "file.zip", state: "in_progress", totalBytes: 5 * 1024 * 1024 };
+  bg.downloadsMap.set(22, { ...dlPrev });
+  bg.listeners.onCreated(dlPrev);
+  assert.equal(bg.listeners.onDeterminingFilename(dlPrev, () => {}), false);
+
+  await bg.sendMsg({ type: "mod-keys", prevent: false, force: true });
+  const dlForce = { id: 23, url: "https://site.test/notes.weirdext", filename: "notes.weirdext", state: "in_progress", totalBytes: 100 };
+  bg.downloadsMap.set(23, { ...dlForce });
+  bg.listeners.onCreated(dlForce);
+  assert.equal(bg.listeners.onDeterminingFilename(dlForce, () => {}), true);
+  await new Promise((r) => setTimeout(r, 30));
+  assert.equal(offers.length, 2);
+  await bg.sendMsg({ type: "mod-keys", prevent: false, force: false });
+
+  // 4) IDM coexistence: download already canceled before offer -> no offer sent
+  const dlIdm = { id: 24, url: "https://site.test/idm.zip", filename: "idm.zip", state: "in_progress", totalBytes: 5 * 1024 * 1024 };
+  bg.downloadsMap.set(24, { ...dlIdm, state: "interrupted", error: "USER_CANCELED" });
+  bg.listeners.onCreated(dlIdm);
+  bg.listeners.onDeterminingFilename(dlIdm, () => {});
+  await new Promise((r) => setTimeout(r, 25));
+  assert.equal(offers.length, 2, "must not offer download already canceled by another manager");
+
+  // 5) Bridge dies mid-offer -> suggest() called and GET download restarted (never lost!)
+  const dlCrash = { id: 25, url: "https://site.test/crash.zip", filename: "crash.zip", state: "in_progress", totalBytes: 5 * 1024 * 1024 };
+  bg.downloadsMap.set(25, { ...dlCrash });
+  bg.listeners.onCreated(dlCrash);
+  let crashSuggested = false;
+  bg.listeners.onDeterminingFilename(dlCrash, () => { crashSuggested = true; });
+  await new Promise((r) => setTimeout(r, 40));
+  assert.equal(crashSuggested, true, "must release onDeterminingFilename on bridge crash");
+  assert.equal(bg.actions.downloaded.length, 1, "must restart GET download when resume fails so file is never lost");
+});
+
+test("Step 4: all 9 site adapters (YouTube, X, Instagram, Facebook, Vimeo, Reddit, TikTok, Aparat, Telegram) and formats/component IPC", async () => {
+  RDMSites.clear();
+  // 1) YouTube -> page_formats mode + engine formats & component calls
+  const yt = RDMSites.resolve(null, "https://www.youtube.com/watch?v=dQw4w9WgXcQ&t=12", "(3) Cool Video - YouTube");
+  assert.equal(yt.mode, "page_formats");
+  assert.equal(yt.videoId, "dQw4w9WgXcQ");
+  assert.equal(yt.title, "Cool Video");
+
+  // 2) X/Twitter
+  RDMSites.onApi("https://x.com/i/api/graphql/TweetDetail", JSON.stringify({
+    rest_id: "1234567890",
+    legacy: {
+      full_text: "Demo tweet https://t.co/xyz",
+      extended_entities: {
+        media: [{
+          id_str: "555",
+          video_info: {
+            duration_millis: 15000,
+            variants: [
+              { content_type: "video/mp4", bitrate: 2176000, url: "https://video.twimg.com/ext_tw_video/555/pu/vid/1280x720/a.mp4" },
+              { content_type: "application/x-mpegURL", url: "https://video.twimg.com/ext_tw_video/555/pl/a.m3u8" },
+            ],
+          },
+        }],
+      },
+    },
+  }), "https://x.com/user/status/1234567890");
+  const xr = RDMSites.resolve(null, "https://x.com/user/status/1234567890");
+  assert.ok(xr && xr.entries.length === 2 && xr.entries.some((e) => e.height === 720 && e.format === "MP4"));
+
+  // 3) Instagram (inline DASH MPD + MP4 versions + React videoFBID)
+  RDMSites.onApi("https://www.instagram.com/graphql/query", JSON.stringify({
+    pk: "987654",
+    code: "AbCdEf",
+    video_dash_manifest: '<MPD type="static"><Period></Period></MPD>',
+    video_versions: [{ width: 720, height: 1280, url: "https://scontent.cdninstagram.com/v/reel.mp4" }],
+  }), "https://www.instagram.com/reel/AbCdEf/");
+  const igr = RDMSites.resolve(null, "https://www.instagram.com/reel/AbCdEf/", "", { videoId: "987654" });
+  assert.ok(igr && igr.entries.some((e) => e.manifest && e.manifest.includes("<MPD")) && igr.entries.some((e) => e.height === 720));
+
+  // 4) Facebook
+  RDMSites.onApi("https://www.facebook.com/api/graphql/", JSON.stringify({
+    video_id: "777888",
+    browser_native_hd_url: "https://video.xx.fbcdn.net/hd.mp4",
+    dash_manifest: '<MPD type="static"></MPD>',
+  }), "https://www.facebook.com/watch/?v=777888");
+  const fbr = RDMSites.resolve(null, "https://www.facebook.com/watch/?v=777888");
+  assert.ok(fbr && fbr.entries.length === 2);
+
+  // 5) Vimeo
+  RDMSites.onApi("https://player.vimeo.com/video/123456/config", JSON.stringify({
+    video: { id: 123456, title: "Short Film", duration: 120 },
+    request: {
+      files: {
+        progressive: [{ width: 1920, height: 1080, url: "https://vod.vimeo.com/1080.mp4", mime: "video/mp4" }],
+        hls: { default_cdn: "fastly", cdns: { fastly: { url: "https://vod.vimeo.com/master.m3u8" } } },
+      },
+    },
+  }), "https://vimeo.com/123456");
+  const vmr = RDMSites.resolve(null, "https://vimeo.com/123456");
+  assert.ok(vmr && vmr.title === "Short Film" && vmr.entries.length === 2);
+
+  // 6) Reddit (shreddit-player inside Shadow DOM)
+  const fakeShreddit = {
+    tagName: "SHREDDIT-PLAYER-2",
+    getAttribute(k) {
+      if (k === "src") return "https://v.redd.it/abc/HLSPlaylist.m3u8";
+      if (k === "post-title") return "Funny Cat";
+      return "";
+    },
+  };
+  const fakeVideoInShadow = { parentElement: null, getRootNode: () => ({ host: fakeShreddit }) };
+  const rdr = RDMSites.resolve(fakeVideoInShadow, "https://www.reddit.com/r/cats/comments/1/test/");
+  assert.ok(rdr && rdr.title === "Funny Cat" && rdr.entries[0].type === "video/hls");
+
+  // 7) TikTok
+  RDMSites.onApi("https://www.tiktok.com/api/item/detail/", JSON.stringify({
+    id: "7300000000001",
+    desc: "Dance clip",
+    video: { duration: 15, width: 576, height: 1024, playAddr: "https://v16.tiktokcdn.com/play.mp4" },
+  }), "https://www.tiktok.com/@u/video/7300000000001");
+  const tkr = RDMSites.resolve(null, "https://www.tiktok.com/@u/video/7300000000001");
+  assert.ok(tkr && tkr.entries[0].height === 576);
+
+  // 8) Aparat
+  RDMSites.onApi("https://www.aparat.com/api/fa/v1/video/video/show/videohash/xyz99", JSON.stringify({
+    data: {
+      attributes: {
+        uid: "xyz99",
+        title: "ویدیوی آزمایشی",
+        duration: 90,
+        file_link_all: [
+          { profile: "1080p", urls: ["https://cdn.aparat.com/xyz99-1080p.mp4"] },
+          { profile: "720p", urls: ["https://cdn.aparat.com/xyz99-720p.mp4"] },
+        ],
+      },
+    },
+  }), "https://www.aparat.com/v/xyz99");
+  const apr = RDMSites.resolve(null, "https://www.aparat.com/v/xyz99");
+  assert.ok(apr && apr.entries.length === 2 && apr.entries[0].height === 1080);
+
+  // 9) Telegram Web (honest about MTProto SW stream, allows direct HTTP)
+  const tgBlob = RDMSites.resolve({ currentSrc: "https://web.telegram.org/k/stream/123" }, "https://web.telegram.org/k/");
+  assert.equal(tgBlob.mode, "unsupported");
+  assert.equal(tgBlob.unsupported, "telegram_mtproto");
+  const tgDirect = RDMSites.resolve({ currentSrc: "https://cdn.example.com/clip.mp4" }, "https://web.telegram.org/k/");
+  assert.equal(tgDirect, null);
+
+  // 10) Background formats + component IPC per CONTRACT.md
+  let lastNative = null;
+  const bg = loadBackground((_h, msg) => {
+    lastNative = msg;
+    if (msg.type === "ping") return { v: 1, ok: true, data: { features: ["formats", "component", "media"] } };
+    if (msg.type === "formats") return { v: 1, ok: false, outcome: "failed", reason: "needs_component", data: { component: "yt-helper", size: 12000000 } };
+    if (msg.type === "component") return { v: 1, ok: true, data: { ready: true } };
+    return { v: 1, ok: true };
+  });
+  await bg.sendMsg({ type: "status" });
+  const fmtReply = await bg.sendMsg({ type: "formats", url: "https://www.youtube.com/watch?v=dQw4w9WgXcQ", title: "Cool" });
+  assert.equal(lastNative.type, "formats");
+  assert.equal(lastNative.item.media.kind, "page");
+  assert.equal(fmtReply.reason, "needs_component");
+  const compReply = await bg.sendMsg({ type: "component", action: "install" });
+  assert.equal(lastNative.type, "component");
+  assert.equal(lastNative.action, "install");
+  assert.equal(compReply.ok, true);
+});
+
+test("Step 5: shared native port reuse + single cold-start, SW sleep persistence, catch_settings sync, per-tab pause, incognito store isolation, browser proxy", async () => {
+  const received = [];
+  const bg = loadBackground((_h, msg) => {
+    received.push(msg);
+    if (msg.type === "ping") return { v: 1, ok: true, data: { version: "0.2.0", protocol: 1, features: ["post", "media", "formats", "component", "catch_settings", "proxy"] } };
+    if (msg.type === "catch_settings" && !msg.set) {
+      return { v: 1, ok: true, data: { on: true, min_size_mb: 3, types: "zip mp4", exclude_sites: "skip.test", ask_each: true } };
+    }
+    if (msg.type === "catch_settings" && msg.set) return { v: 1, ok: true, data: msg.set };
+    return { v: 1, ok: true, outcome: "taken", ids: [1] };
+  }, {
+    cookiesByStore: {
+      "0": [{ name: "normal", value: "secret_normal" }],
+      "1": [{ name: "incog", value: "only_incog" }],
+    },
+    proxy: {
+      mode: "fixed_servers",
+      rules: { singleProxy: { scheme: "http", host: "127.0.0.1", port: 10820 }, bypassList: ["localhost", "*.local.test"] },
+    },
+  });
+
+  // 1) Shared port reused across multiple calls (only 1 connectNative!) + catch_settings pulled from RDM
+  await bg.sendMsg({ type: "status" });
+  await new Promise((r) => setTimeout(r, 30));
+  assert.equal(bg.actions.connectCount, 1, "ping + catch_settings pull must reuse the ONE shared native port (F-14)");
+  const syncedLocal = await bg.chrome.storage.local.get({ minSizeMB: 0, fileTypes: "", excludeSites: "", askEach: false });
+  assert.equal(syncedLocal.minSizeMB, 3);
+  assert.equal(syncedLocal.fileTypes, "zip mp4");
+  assert.equal(syncedLocal.askEach, true);
+
+  // 2) Updating local catch setting pushes catch_settings set to RDM
+  await bg.sendMsg({ type: "exclude-site", host: "ban.test" });
+  await new Promise((r) => setTimeout(r, 20));
+  assert.ok(received.some((m) => m.type === "catch_settings" && m.set && m.set.exclude_sites.includes("ban.test")));
+
+  // 3) Incognito tab (tabId 2 -> store "1") uses ONLY store "1" cookies (never store "0"!) AND sends browser proxy
+  const incReply = await bg.sendMsg(
+    { type: "offer-media", url: "https://cdn.example.com/movie.mp4", quality: true, name: "movie.mp4" },
+    { id: bg.chrome.runtime.id, tab: { id: 2, url: "https://cdn.example.com/v", incognito: true } }
+  );
+  assert.equal(incReply.taken, true);
+  const incOffer = received.find((m) => m.type === "offer");
+  const cookieHdr = incOffer.item.headers.find(([k]) => k.toLowerCase() === "cookie")?.[1] || "";
+  assert.equal(cookieHdr, "incog=only_incog", "incognito must never leak normal-profile cookies (F-25)");
+  assert.deepEqual(JSON.parse(JSON.stringify(incOffer.item.proxy)), { mode: "http", host: "127.0.0.1", port: 10820 });
+
+  // Bypassed host gets mode: "direct"
+  await bg.sendMsg(
+    { type: "offer-media", url: "https://sub.local.test/clip.mp4", quality: true, name: "clip.mp4" },
+    { id: bg.chrome.runtime.id, tab: { id: 1, url: "https://sub.local.test/" } }
+  );
+  const directOffer = received.filter((m) => m.type === "offer")[1];
+  assert.deepEqual(JSON.parse(JSON.stringify(directOffer.item.proxy)), { mode: "direct", host: "", port: 0 });
+
+  // 4) Per-tab pause persists to session storage and blocks catching on that tab
+  await bg.sendMsg({ type: "tab-pause", tabId: 1, url: "https://site.test/dl", paused: true });
+  const ts1 = await bg.sendMsg({ type: "tab-state", tabId: 1, url: "https://site.test/dl" });
+  assert.equal(ts1.paused, true);
+  await new Promise((r) => setTimeout(r, 200));
+  const swState = bg.sessionData.get("_swState");
+  assert.ok(swState && swState.tabDisabled && swState.tabDisabled["1"] === "site.test", "tabDisabled persisted to storage.session (F-07)");
+});
+
+test("Step 6: right-click menus with visible toast, blob video fallback, all-frame links, batch split < 1MB, chrome://downloads transfer", async () => {
+  const toasts = [];
+  const sentAdds = [];
+  const sentOffers = [];
+  const bg = loadBackground(
+    (_h, msg) => {
+      if (msg.type === "add") { sentAdds.push(msg); return { v: 1, ok: true, ids: [1] }; }
+      if (msg.type === "offer") { sentOffers.push(msg); return { v: 1, ok: true, outcome: "taken", ids: [1] }; }
+      return { v: 1, ok: true };
+    },
+    {
+      frames: [{ frameId: 0 }, { frameId: 5 }],
+      cookiesByStore: { "0": [{ name: "big", value: "x".repeat(6000) }] },
+      onTabMessage(_tabId, msg, o) {
+        if (msg.type === "toast") { toasts.push(msg); return { ok: true }; }
+        if (msg.type === "context-hint") return { download: "custom-name.zip", title: "My File" };
+        if (msg.type === "links") {
+          if (o && o.frameId === 5) {
+            return { items: [{ url: "https://frame.test/f1.zip", download: "f1.zip", page: "https://frame.test/embed" }] };
+          }
+          // Generate 180 links with 6 KB cookie header -> > 1 MB combined -> must split into 2 add calls!
+          const many = [];
+          for (let i = 0; i < 180; i++) many.push({ url: `https://top.test/file-${i}.zip`, page: "https://top.test/" });
+          return { items: many };
+        }
+        return null;
+      },
+    }
+  );
+
+  // 1) Right-click on a link preserves <a download> and shows visible toast
+  await bg.listeners.onMenuClicked(
+    { menuItemId: "rdm-link", linkUrl: "https://site.test/dl?id=1", frameUrl: "https://site.test/sub", frameId: 0 },
+    { id: 1, url: "https://site.test/" }
+  );
+  assert.equal(sentOffers.length, 1);
+  assert.equal(sentOffers[0].item.file_name, "custom-name.zip");
+  assert.equal(sentOffers[0].item.referrer, "https://site.test/sub");
+  assert.ok(toasts.some((x) => x.kind === "ok"), "right-click must show visible answer toast (F-15)");
+
+  // 2) Right-click on blob: video falls back to captured tab media
+  bg.listeners.onHeadersReceived({ tabId: 1, frameId: 5, statusCode: 200, url: "https://cdn.test/v.m3u8", responseHeaders: [{ name: "Content-Type", value: "application/vnd.apple.mpegurl" }] });
+  await new Promise((r) => setTimeout(r, 20));
+  await bg.listeners.onMenuClicked(
+    { menuItemId: "rdm-link", srcUrl: "blob:https://site.test/abc", mediaType: "video", frameId: 5, pageUrl: "https://site.test/" },
+    { id: 1, url: "https://site.test/" }
+  );
+  assert.equal(sentOffers.length, 2);
+  assert.equal(sentOffers[1].item.url, "https://cdn.test/v.m3u8");
+
+  // 3) Download all links collects across all frames AND splits payload < 1 MB (F-16)
+  await bg.listeners.onMenuClicked({ menuItemId: "rdm-all" }, { id: 1, url: "https://top.test/" });
+  assert.ok(sentAdds.length >= 2, `expected batch split into >=2 chunks under 1MB, got ${sentAdds.length}`);
+  const totalItems = sentAdds.reduce((acc, m) => acc + m.items.length, 0);
+  assert.equal(totalItems, 181, "must collect top frame (180) + iframe (1) links");
+  for (const m of sentAdds) {
+    assert.ok(JSON.stringify(m).length < 1024 * 1024, "every native message must stay under 1 MB");
+  }
+
+  // 4) chrome://downloads transfer recovers referrer and erases interrupted entry on taken (P20)
+  bg.downloadsMap.set(55, {
+    id: 55,
+    url: "https://dl.test/pkg.iso",
+    finalUrl: "https://mirror.test/pkg.iso",
+    filename: "C:\\Downloads\\pkg.iso",
+    referrer: "https://dl.test/releases",
+    state: "interrupted",
+  });
+  await bg.listeners.onMenuClicked({ menuItemId: "rdm-transfer", linkUrl: "https://mirror.test/pkg.iso" }, { id: 9, url: "chrome://downloads/" });
+  assert.equal(sentOffers.length, 3);
+  assert.equal(sentOffers[2].item.referrer, "https://dl.test/releases");
+  assert.ok(bg.actions.erased.includes(55), "stale incomplete entry must be erased after transfer");
+});
+
+test("Step 7: i18n EN/FA parity, CONTRACT.md errorKey coverage, and first-install welcome page opens only when missing", async () => {
+  const en = JSON.parse(fs.readFileSync(path.join(EXT_DIR, "_locales", "en", "messages.json"), "utf8"));
+  const fa = JSON.parse(fs.readFileSync(path.join(EXT_DIR, "_locales", "fa", "messages.json"), "utf8"));
+  for (const k of Object.keys(en)) {
+    assert.ok(fa[k] && fa[k].message, `missing Persian translation for key: ${k}`);
+    assert.ok(en[k] && en[k].message, `missing English translation for key: ${k}`);
+  }
+  const contractReasons = [
+    "forbidden", "missing", "rdm_missing", "protocol", "old_version", "not_running", "starting",
+    "login", "blocked", "needs_component", "component_loading", "not_media", "timeout",
+    "probe_failed", "not_a_file", "mismatch", "busy", "unsupported", "disabled", "invalid", "not_found",
+  ];
+  for (const r of contractReasons) {
+    const key = RDMMedia.errorKey({ reason: r });
+    assert.ok(en[key] && fa[key], `reason '${r}' mapped to '${key}' must exist in EN and FA locales`);
+  }
+
+  // First install when RDM is healthy -> must NOT open welcome.html
+  const okBg = loadBackground(() => ({ v: 1, ok: true, data: { version: "0.2.0", protocol: 1, features: [] } }));
+  await okBg.listeners.onInstalled({ reason: "install" });
+  assert.equal((okBg.actions.createdTabs || []).length, 0, "welcome.html must NOT open when RDM is connected");
+
+  // First install when native host is missing -> opens welcome.html?reason=missing
+  const missBg = loadBackground(() => ({ __disconnect: "Specified native messaging host not found." }));
+  await missBg.listeners.onInstalled({ reason: "install" });
+  assert.equal((missBg.actions.createdTabs || []).length, 1);
+  assert.ok(missBg.actions.createdTabs[0].url.includes("welcome.html?reason=missing"));
 });
 
 // ───── build.js output tests ─────

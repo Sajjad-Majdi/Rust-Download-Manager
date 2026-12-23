@@ -12,7 +12,7 @@
     "48": "icons/icon-48.png",
     "128": "icons/icon-128.png"
   },
-  "permissions": ["downloads", "nativeMessaging", "contextMenus", "storage", "cookies", "webRequest"],
+  "permissions": ["downloads", "nativeMessaging", "contextMenus", "storage", "cookies", "webRequest", "scripting", "tabs", "webNavigation", "declarativeNetRequest", "proxy"],
   "host_permissions": ["<all_urls>"],
   "background": {
     "service_worker": "background.js"
@@ -28,9 +28,20 @@
   "content_scripts": [
     {
       "matches": ["http://*/*", "https://*/*"],
-      "js": ["media.js", "content.js"],
-      "run_at": "document_idle",
-      "all_frames": true
+      "js": ["page-hook.js"],
+      "run_at": "document_start",
+      "world": "MAIN",
+      "all_frames": true,
+      "match_about_blank": true,
+      "match_origin_as_fallback": true
+    },
+    {
+      "matches": ["http://*/*", "https://*/*"],
+      "js": ["media.js", "sites.js", "content.js"],
+      "run_at": "document_start",
+      "all_frames": true,
+      "match_about_blank": true,
+      "match_origin_as_fallback": true
     }
   ]
 }

@@ -1,12 +1,21 @@
 // The RDM button on videos and sound players: appears on the player under the mouse; clicking lists every quality
-// the page offers (direct files, HLS variants, DASH tracks, YouTube streams, with format and size/bitrate); clicking
-// a row sends it to RDM with clear inline feedback. Also: Alt+click keeps one download in the browser, and the top
-// frame collects links for "Download all links with RDM".
+// the page offers (direct files, HLS variants, DASH tracks, site streams, with format and size/bitrate); clicking
+// a row sends it to RDM with clear inline feedback. Built strictly without HTML string sinks (Trusted Types safe),
+// runs from document_start across all frames (including about:blank/srcdoc/blob and Shadow DOM), handles
+// pointer-events:none players, dynamic players, and fullscreen top-layer/idle-hide.
 (() => {
-  if (window.__rdmPill) return;
-  window.__rdmPill = true;
+  // If re-injected after an extension update/reload, tear down any stale instance cleanly.
+  if (typeof window.__rdmPillTeardown === "function") {
+    try {
+      window.__rdmPillTeardown();
+    } catch {}
+  }
 
   const M = globalThis.RDMMedia;
+  const S = globalThis.RDMSites;
+  const SVG_NS = "http://www.w3.org/2000/svg";
+  const FS_IDLE_MS = 2500;
+
   const t = (key) => {
     try {
       return chrome.i18n.getMessage(key) || key;
@@ -20,10 +29,18 @@
   } catch {}
   const sep = fa ? "، " : " · ";
   const direct = (src) => /^https?:/i.test(src || "");
-  const isPlayer = (el) => el instanceof HTMLVideoElement || el instanceof HTMLAudioElement;
+  const isVideo = (el) => !!el && el.nodeType === 1 && el.tagName === "VIDEO";
+  const isAudio = (el) => !!el && el.nodeType === 1 && el.tagName === "AUDIO";
+  const isPlayer = (el) => isVideo(el) || isAudio(el);
   const isStreamEntry = (e) => {
     const ty = String((e && e.type) || "").toLowerCase();
-    return ty === "video/hls" || ty === "video/dash" || ty.includes("mpegurl") || ty.includes("dash+xml") || /\.(m3u8|mpd)(?:[?#]|$)/i.test((e && e.url) || "");
+    return (
+      ty === "video/hls" ||
+      ty === "video/dash" ||
+      ty.includes("mpegurl") ||
+      ty.includes("dash+xml") ||
+      /\.(m3u8|mpd)(?:[?#]|$)/i.test((e && e.url) || "")
+    );
   };
 
   function safeDecode(s) {
@@ -42,115 +59,226 @@
     }
   }
 
-  // ───── The button and its quality list (in a closed shadow root, so the page can't touch them) ─────
+  function getFullscreenElement() {
+    let fs = document.fullscreenElement || document.webkitFullscreenElement || null;
+    while (fs && fs.shadowRoot && (fs.shadowRoot.fullscreenElement || fs.shadowRoot.webkitFullscreenElement)) {
+      fs = fs.shadowRoot.fullscreenElement || fs.shadowRoot.webkitFullscreenElement;
+    }
+    return fs;
+  }
+
+  // ───── Trusted-Types-safe SVG & Shadow DOM construction (zero HTML strings) ─────
+
+  function makeSvg(cls, shapes, viewBox = "0 0 24 24", sw = "2.4") {
+    const svg = document.createElementNS(SVG_NS, "svg");
+    if (cls) svg.setAttribute("class", cls);
+    svg.setAttribute("viewBox", viewBox);
+    svg.setAttribute("fill", "none");
+    svg.setAttribute("stroke", "currentColor");
+    svg.setAttribute("stroke-width", sw);
+    svg.setAttribute("stroke-linecap", "round");
+    svg.setAttribute("stroke-linejoin", "round");
+    for (const [tag, attrs] of shapes) {
+      const n = document.createElementNS(SVG_NS, tag);
+      for (const [k, v] of Object.entries(attrs)) n.setAttribute(k, v);
+      svg.appendChild(n);
+    }
+    return svg;
+  }
+
+  const ICONS = {
+    dl: () => makeSvg("", [["path", { d: "M12 4v11M7 10.5l5 5 5-5M5 20h14" }]]),
+    chev: () => makeSvg("chev", [["path", { d: "M6 9l6 6 6-6" }]], "0 0 24 24", "2.6"),
+    go: () => makeSvg("go", [["path", { d: "M12 4v11M7 10.5l5 5 5-5M5 20h14" }]]),
+    spin: () => makeSvg("go", [["path", { d: "M12 3a9 9 0 1 0 9 9" }]]),
+    done: () => makeSvg("go", [["path", { d: "M5 12.5l4.5 4.5L19 7" }]], "0 0 24 24", "2.6"),
+    err: () => makeSvg("go", [["circle", { cx: "12", cy: "12", r: "9" }], ["path", { d: "M12 8v5M12 16.5h.01" }]]),
+  };
+
+  const CSS_TEXT = [
+    ":host { --acc: #0f8f84; --acc2: #2ec4b6; --bg: #f3f8f7; --fg: #14262a; --fg2: #4d6266; --line: #d3e1df; --hov: rgba(15,143,132,.10); --bad: #d0453a; --badbg: rgba(208,69,58,.10); --ok: #1c9656; --okbg: rgba(28,150,86,.10); }",
+    "@media (prefers-color-scheme: dark) {",
+    "  :host { --acc: #2ec4b6; --acc2: #7fe3d8; --bg: #172326; --fg: #e8f1f0; --fg2: #a5b8b6; --line: #2a3a3d; --hov: rgba(46,196,182,.14); --bad: #ff6b61; --badbg: rgba(255,107,97,.14); --ok: #38c97e; --okbg: rgba(56,201,126,.14); }",
+    "}",
+    "* { box-sizing: border-box; }",
+    ".wrap { font: 500 12.5px/1.3 system-ui, 'Segoe UI', Vazirmatn, Tahoma, sans-serif; color: var(--fg); position: relative; }",
+    "button.pill {",
+    "  all: unset; box-sizing: border-box; cursor: pointer;",
+    "  display: flex; align-items: center; gap: 6px; white-space: nowrap;",
+    "  height: 30px; padding: 0 12px 0 9px; border-radius: 15px;",
+    "  font: 600 12.5px/1 system-ui, 'Segoe UI', Vazirmatn, Tahoma, sans-serif;",
+    "  color: #fff; background-color: var(--acc);",
+    "  background-image: linear-gradient(135deg, var(--acc), var(--acc2));",
+    "  box-shadow: 0 4px 14px rgba(10, 30, 30, .35);",
+    "  opacity: 0; translate: 0 -4px; scale: .96;",
+    "  transition: opacity .16s ease-out, translate .16s ease-out, scale .12s ease-out, filter .12s, box-shadow .2s, background-color .16s;",
+    "}",
+    "button.pill.on { opacity: 1; translate: 0 0; scale: 1; }",
+    "button.pill:hover { filter: brightness(1.08); box-shadow: 0 6px 18px rgba(10, 30, 30, .42); }",
+    "button.pill:active { scale: .96; }",
+    "button.pill:focus-visible { outline: 2px solid #fff; outline-offset: 2px; }",
+    "button.pill.wait { animation: pulse 1.1s ease-in-out infinite; cursor: progress; }",
+    "button.pill.done { background-image: none; background-color: #1c9656; }",
+    "button.pill.fail { background-image: none; background-color: #d0453a; animation: shake .32s ease-out; }",
+    ".pill svg { width: 15px; height: 15px; flex: none; transition: transform .2s ease-out; }",
+    ".pill:hover svg { transform: translateY(1px); }",
+    ".pill .chev { width: 11px; height: 11px; opacity: .85; transition: transform .2s ease-out; }",
+    ".pill.open .chev { transform: rotate(180deg); }",
+    "span.swap { opacity: 0; }",
+    ".lbl { transition: opacity .1s; }",
+    ".panel {",
+    "  position: absolute; top: 36px; min-width: min(240px, calc(100vw - 12px)); max-width: min(360px, calc(100vw - 12px));",
+    "  max-height: min(360px, calc(100vh - 56px)); overflow-y: auto; padding: 6px;",
+    "  background: var(--bg); border: 1px solid var(--line); border-radius: 14px;",
+    "  box-shadow: 0 12px 32px rgba(5, 20, 22, .35);",
+    "  opacity: 0; translate: 0 -6px; scale: .97; transform-origin: top right; pointer-events: none;",
+    "  transition: opacity .14s ease-out, translate .16s cubic-bezier(.2,.8,.2,1), scale .16s cubic-bezier(.2,.8,.2,1);",
+    "}",
+    ".panel.rtl { transform-origin: top left; }",
+    ".panel.above { top: auto; bottom: 36px; translate: 0 6px; transform-origin: bottom right; }",
+    ".panel.above.rtl { transform-origin: bottom left; }",
+    ".panel.open { opacity: 1; translate: 0 0; scale: 1; pointer-events: auto; }",
+    ".head { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 6px 10px 6px; color: var(--fg2); font-weight: 600; font-size: 11.5px; }",
+    ".head-x { all: unset; cursor: pointer; width: 20px; height: 20px; border-radius: 6px; display: grid; place-items: center; color: var(--fg2); font-size: 14px; line-height: 1; transition: background-color .12s, color .12s; }",
+    ".head-x:hover { background: var(--hov); color: var(--fg); }",
+    ".row {",
+    "  all: unset; box-sizing: border-box; display: flex; align-items: center; gap: 10px; width: 100%;",
+    "  padding: 8px 10px; border-radius: 9px; cursor: pointer; color: var(--fg);",
+    "  transition: background-color .1s, scale .08s ease-out;",
+    "  animation: in .16s ease-out both;",
+    "}",
+    ".row:hover { background: var(--hov); }",
+    ".row:active { scale: .985; background: var(--hov); }",
+    ".row:focus-visible { outline: 2px solid var(--acc); outline-offset: -2px; }",
+    ".row.sending { background: var(--hov); cursor: progress; }",
+    ".row.sent { background: var(--okbg); }",
+    ".row.fail { background: var(--badbg); }",
+    ".info { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 1px; }",
+    ".top { display: flex; align-items: center; gap: 6px; min-width: 0; }",
+    ".q { font-weight: 700; white-space: nowrap; }",
+    ".tag { font-size: 10px; font-weight: 700; letter-spacing: .2px; padding: 1px 5px; border-radius: 4px; background: var(--hov); color: var(--acc); white-space: nowrap; }",
+    ".s { color: var(--fg2); font-size: 11.5px; font-variant-numeric: tabular-nums; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }",
+    ".row.sent .s { color: var(--ok); font-weight: 600; }",
+    ".row.fail .s { color: var(--bad); font-weight: 600; white-space: normal; }",
+    ".row.sending .s { color: var(--acc); font-weight: 600; }",
+    ".go { width: 18px; height: 18px; color: var(--acc); flex: none; transition: transform .15s; }",
+    ".row:hover .go { transform: translateY(1px); }",
+    ".row.sent .go { color: var(--ok); }",
+    ".row.fail .go { color: var(--bad); }",
+    ".row.sending .go { animation: spin .8s linear infinite; transform: none; }",
+    ".shim { height: 38px; margin: 4px 6px; border-radius: 8px; background: linear-gradient(90deg, var(--hov), rgba(127,127,127,.18), var(--hov)); background-size: 200% 100%; animation: shim 1.2s linear infinite; }",
+    ".more { padding: 6px 10px; font-size: 11px; color: var(--fg2); }",
+    ".empty { padding: 10px 12px 12px; color: var(--fg2); line-height: 1.4; animation: in .16s ease-out both; }",
+    ".empty.warn { color: var(--bad); }",
+    ".act-btn { all: unset; box-sizing: border-box; display: inline-flex; align-items: center; gap: 6px; margin-top: 8px; padding: 6px 12px; border-radius: 999px; cursor: pointer; font-weight: 600; font-size: 12px; color: #fff; background: var(--acc); transition: filter .12s, scale .1s; }",
+    ".act-btn:hover { filter: brightness(1.08); }",
+    ".act-btn:active { scale: .97; }",
+    ".act-btn:disabled { opacity: .65; cursor: progress; }",
+    "@keyframes in { from { opacity: 0; translate: 0 3px; } to { opacity: 1; translate: 0 0; } }",
+    "@keyframes shim { to { background-position: -200% 0; } }",
+    "@keyframes pulse { 50% { filter: brightness(1.18); } }",
+    "@keyframes spin { to { rotate: 360deg; } }",
+    "@keyframes shake { 25% { translate: -3px 0; } 50% { translate: 3px 0; } 75% { translate: -2px 0; } }",
+    "@media (prefers-reduced-motion: reduce) { * { transition-duration: .01s !important; animation-duration: .01s !important; } }",
+  ].join("\n");
+
+  const HOST_BASE_STYLE =
+    "all: initial; position: fixed; inset: auto; margin: 0; padding: 0; border: 0; background: transparent; overflow: visible; z-index: 2147483647; top: 0; left: 0; display: none;";
 
   const host = document.createElement("rdm-pill");
-  host.style.cssText = "all: initial; position: fixed; z-index: 2147483647; top: 0; left: 0; display: none;";
+  const supportsPopover = typeof host.showPopover === "function";
+  if (supportsPopover) {
+    try {
+      host.setAttribute("popover", "manual");
+    } catch {}
+  }
+  host.style.cssText = HOST_BASE_STYLE;
+
   const root = host.attachShadow({ mode: "closed" });
-  root.innerHTML = `
-    <style>
-      :host { --acc: #0f8f84; --acc2: #2ec4b6; --bg: #f3f8f7; --fg: #14262a; --fg2: #4d6266; --line: #d3e1df; --hov: rgba(15,143,132,.10); --bad: #d0453a; --badbg: rgba(208,69,58,.10); --ok: #1c9656; --okbg: rgba(28,150,86,.10); }
-      @media (prefers-color-scheme: dark) {
-        :host { --acc: #2ec4b6; --acc2: #7fe3d8; --bg: #172326; --fg: #e8f1f0; --fg2: #a5b8b6; --line: #2a3a3d; --hov: rgba(46,196,182,.14); --bad: #ff6b61; --badbg: rgba(255,107,97,.14); --ok: #38c97e; --okbg: rgba(56,201,126,.14); }
-      }
-      * { box-sizing: border-box; }
-      .wrap { font: 500 12.5px/1.3 system-ui, "Segoe UI", Vazirmatn, Tahoma, sans-serif; color: var(--fg); position: relative; }
-      button.pill {
-        all: unset; box-sizing: border-box; cursor: pointer;
-        display: flex; align-items: center; gap: 6px; white-space: nowrap;
-        height: 30px; padding: 0 12px 0 9px; border-radius: 15px;
-        font: 600 12.5px/1 system-ui, "Segoe UI", Vazirmatn, Tahoma, sans-serif;
-        color: #fff; background-color: var(--acc);
-        background-image: linear-gradient(135deg, var(--acc), var(--acc2));
-        box-shadow: 0 4px 14px rgba(10, 30, 30, .35);
-        opacity: 0; translate: 0 -4px; scale: .96;
-        transition: opacity .16s ease-out, translate .16s ease-out, scale .12s ease-out, filter .12s, box-shadow .2s, background-color .16s;
-      }
-      button.pill.on { opacity: 1; translate: 0 0; scale: 1; }
-      button.pill:hover { filter: brightness(1.08); box-shadow: 0 6px 18px rgba(10, 30, 30, .42); }
-      button.pill:active { scale: .96; }
-      button.pill:focus-visible { outline: 2px solid #fff; outline-offset: 2px; }
-      button.pill.wait { animation: pulse 1.1s ease-in-out infinite; cursor: progress; }
-      button.pill.done { background-image: none; background-color: #1c9656; }
-      button.pill.fail { background-image: none; background-color: #d0453a; animation: shake .32s ease-out; }
-      .pill svg { width: 15px; height: 15px; flex: none; transition: transform .2s ease-out; }
-      .pill:hover svg { transform: translateY(1px); }
-      .pill .chev { width: 11px; height: 11px; opacity: .85; transition: transform .2s ease-out; }
-      .pill.open .chev { transform: rotate(180deg); }
-      span.swap { opacity: 0; }
-      .lbl { transition: opacity .1s; }
-      .panel {
-        position: absolute; top: 36px; min-width: 270px; max-width: min(360px, calc(100vw - 16px));
-        max-height: min(360px, calc(100vh - 56px)); overflow-y: auto; padding: 6px;
-        background: var(--bg); border: 1px solid var(--line); border-radius: 14px;
-        box-shadow: 0 12px 32px rgba(5, 20, 22, .35);
-        opacity: 0; translate: 0 -6px; scale: .97; transform-origin: top right; pointer-events: none;
-        transition: opacity .14s ease-out, translate .16s cubic-bezier(.2,.8,.2,1), scale .16s cubic-bezier(.2,.8,.2,1);
-      }
-      .panel.rtl { transform-origin: top left; }
-      .panel.above { top: auto; bottom: 36px; translate: 0 6px; transform-origin: bottom right; }
-      .panel.above.rtl { transform-origin: bottom left; }
-      .panel.open { opacity: 1; translate: 0 0; scale: 1; pointer-events: auto; }
-      .head { padding: 6px 10px 6px; color: var(--fg2); font-weight: 600; font-size: 11.5px; }
-      .row {
-        all: unset; box-sizing: border-box; display: flex; align-items: center; gap: 10px; width: 100%;
-        padding: 8px 10px; border-radius: 9px; cursor: pointer; color: var(--fg);
-        transition: background-color .1s, scale .08s ease-out;
-        animation: in .16s ease-out both;
-      }
-      .row:hover { background: var(--hov); }
-      .row:active { scale: .985; background: var(--hov); }
-      .row:focus-visible { outline: 2px solid var(--acc); outline-offset: -2px; }
-      .row.sending { background: var(--hov); cursor: progress; }
-      .row.sent { background: var(--okbg); }
-      .row.fail { background: var(--badbg); }
-      .info { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 1px; }
-      .top { display: flex; align-items: center; gap: 6px; min-width: 0; }
-      .q { font-weight: 700; white-space: nowrap; }
-      .tag { font-size: 10px; font-weight: 700; letter-spacing: .2px; padding: 1px 5px; border-radius: 4px; background: var(--hov); color: var(--acc); white-space: nowrap; }
-      .s { color: var(--fg2); font-size: 11.5px; font-variant-numeric: tabular-nums; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-      .row.sent .s { color: var(--ok); font-weight: 600; }
-      .row.fail .s { color: var(--bad); font-weight: 600; white-space: normal; }
-      .row.sending .s { color: var(--acc); font-weight: 600; }
-      .go { width: 18px; height: 18px; color: var(--acc); flex: none; transition: transform .15s; }
-      .row:hover .go { transform: translateY(1px); }
-      .row.sent .go { color: var(--ok); }
-      .row.fail .go { color: var(--bad); }
-      .row.sending .go { animation: spin .8s linear infinite; transform: none; }
-      .shim { height: 38px; margin: 4px 6px; border-radius: 8px; background: linear-gradient(90deg, var(--hov), rgba(127,127,127,.18), var(--hov)); background-size: 200% 100%; animation: shim 1.2s linear infinite; }
-      .more { padding: 6px 10px; font-size: 11px; color: var(--fg2); }
-      .empty { padding: 10px 12px 12px; color: var(--fg2); line-height: 1.4; animation: in .16s ease-out both; }
-      .empty.warn { color: var(--bad); }
-      @keyframes in { from { opacity: 0; translate: 0 3px; } to { opacity: 1; translate: 0 0; } }
-      @keyframes shim { to { background-position: -200% 0; } }
-      @keyframes pulse { 50% { filter: brightness(1.18); } }
-      @keyframes spin { to { rotate: 360deg; } }
-      @keyframes shake { 25% { translate: -3px 0; } 50% { translate: 3px 0; } 75% { translate: -2px 0; } }
-      @media (prefers-reduced-motion: reduce) {
-        * { transition-duration: .01s !important; animation-duration: .01s !important; }
-      }
-    </style>
-    <div class="wrap">
-      <button type="button" class="pill">
-        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="M12 4v11M7 10.5l5 5 5-5M5 20h14"/></svg>
-        <span class="lbl">RDM</span>
-        <svg class="chev" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"><path d="M6 9l6 6 6-6"/></svg>
-      </button>
-      <div class="panel" role="menu"></div>
-    </div>`;
-  const pill = root.querySelector(".pill");
-  const label = root.querySelector(".lbl");
-  const panel = root.querySelector(".panel");
-  const rtlPage = () => document.dir === "rtl" || document.documentElement.dir === "rtl";
+  const styleEl = document.createElement("style");
+  styleEl.textContent = CSS_TEXT;
+  const wrap = document.createElement("div");
+  wrap.className = "wrap";
+  const pill = document.createElement("button");
+  pill.type = "button";
+  pill.className = "pill";
   pill.title = t("pillTitle");
-  (document.body || document.documentElement).appendChild(host);
+  const label = document.createElement("span");
+  label.className = "lbl";
+  label.textContent = "RDM";
+  pill.append(ICONS.dl(), label, ICONS.chev());
+  const panel = document.createElement("div");
+  panel.className = "panel";
+  panel.setAttribute("role", "menu");
+  wrap.append(pill, panel);
+  root.append(styleEl, wrap);
+
+  const rtlPage = () => document.dir === "rtl" || (document.documentElement && document.documentElement.dir === "rtl");
+
+  function mountHost() {
+    const fsEl = getFullscreenElement();
+    const desiredParent =
+      !supportsPopover && fsEl && fsEl !== document.documentElement && !isPlayer(fsEl)
+        ? fsEl
+        : document.documentElement || document.body;
+    if (!desiredParent) return false;
+    if (host.parentNode !== desiredParent) {
+      try {
+        desiredParent.appendChild(host);
+      } catch {
+        const fb = document.documentElement || document.body;
+        if (fb && host.parentNode !== fb) fb.appendChild(host);
+      }
+    }
+    return host.isConnected;
+  }
+
+  function ensureTopLayer() {
+    if (!supportsPopover || !host.isConnected) return;
+    try {
+      if (host.matches(":popover-open")) host.hidePopover();
+      host.showPopover();
+    } catch {}
+  }
+
+  function leaveTopLayer() {
+    if (!supportsPopover || !host.isConnected) return;
+    try {
+      if (host.matches(":popover-open")) host.hidePopover();
+    } catch {}
+  }
 
   let target = null;
   let hideTimer = 0;
+  let fsIdleTimer = 0;
   let labelTimer = 0;
   let open = false;
   let busy = false;
   let panelSeq = 0;
+  let dismissedFor = new WeakSet();
+  let resizeObs = null;
+  const ac = new AbortController();
+
+  if (typeof ResizeObserver === "function") {
+    resizeObs = new ResizeObserver(() => {
+      if (target && host.style.display !== "none") place();
+    });
+  }
+
+  function setTarget(el) {
+    if (target === el) return;
+    if (resizeObs && target) {
+      try {
+        resizeObs.unobserve(target);
+      } catch {}
+    }
+    target = el;
+    if (resizeObs && target) {
+      try {
+        resizeObs.observe(target);
+      } catch {}
+    }
+  }
 
   function setLabel(text) {
     clearTimeout(labelTimer);
@@ -170,75 +298,281 @@
     setLabel(text);
   }
 
+  function armFsIdle() {
+    clearTimeout(fsIdleTimer);
+    if (!getFullscreenElement()) return;
+    if (open || busy || host.matches(":hover")) return;
+    fsIdleTimer = setTimeout(() => {
+      if (getFullscreenElement() && !open && !busy && !host.matches(":hover")) {
+        hide(false, 0);
+      }
+    }, FS_IDLE_MS);
+  }
+
   function place() {
     if (!target) return;
     const r = target.getBoundingClientRect();
-    const p = M.buttonPlace(r, innerWidth, innerHeight, rtlPage(), pill.offsetWidth || 84);
+    const fs = !!getFullscreenElement();
+    const p = M.buttonPlace(r, innerWidth, innerHeight, rtlPage(), pill.offsetWidth || 84, {
+      audio: isAudio(target),
+      fullscreen: fs,
+    });
     if (!target.isConnected || !p) return hide(true);
     host.style.transform = `translate(${p.x}px, ${p.y}px)`;
     const rtl = rtlPage();
     panel.classList.toggle("rtl", rtl);
-    // Align panel horizontally so it stays inside the viewport.
+    const panelW = Math.min(290, Math.max(200, innerWidth - 12));
     if (rtl) {
-      const fitsRight = p.x + 290 <= innerWidth - 6;
+      const fitsRight = p.x + panelW <= innerWidth - 6;
       panel.style.left = fitsRight ? "0" : "auto";
       panel.style.right = fitsRight ? "auto" : "0";
     } else {
-      const fitsLeft = p.x + (pill.offsetWidth || 84) - 290 >= 6;
+      const fitsLeft = p.x + (pill.offsetWidth || 84) - panelW >= 6;
       panel.style.right = fitsLeft ? "0" : "auto";
       panel.style.left = fitsLeft ? "auto" : "0";
     }
-    // Open upward if the pill is near the bottom of the viewport.
     const spaceBelow = innerHeight - (p.y + 36);
     const spaceAbove = p.y - 6;
     panel.classList.toggle("above", spaceBelow < 220 && spaceAbove > spaceBelow);
   }
 
   function show(el) {
+    if (!el || dismissedFor.has(el)) return;
     clearTimeout(hideTimer);
+    if (!mountHost()) return;
     if (target !== el) {
       if (busy || open) return;
-      target = el;
+      setTarget(el);
       pill.className = "pill";
       label.textContent = "RDM";
     }
+    const wasHidden = host.style.display === "none";
     host.style.display = "block";
+    if (wasHidden || getFullscreenElement()) ensureTopLayer();
     place();
     requestAnimationFrame(() => pill.classList.add("on"));
+    armFsIdle();
   }
 
-  function hide(now) {
+  function hide(now, delay = 700) {
     clearTimeout(hideTimer);
+    clearTimeout(fsIdleTimer);
     if ((open || busy) && !now) return;
     const go = () => {
       pill.classList.remove("on");
       closePanel();
       hideTimer = setTimeout(() => {
+        leaveTopLayer();
         host.style.display = "none";
-        target = null;
+        setTarget(null);
       }, 170);
     };
     if (now) {
       closePanel();
       pill.classList.remove("on");
+      leaveTopLayer();
       host.style.display = "none";
-      target = null;
+      setTarget(null);
       busy = false;
+    } else if (delay <= 0) {
+      go();
     } else {
-      hideTimer = setTimeout(go, 700);
+      hideTimer = setTimeout(go, delay);
     }
   }
 
-  addEventListener("scroll", place, { passive: true, capture: true });
-  addEventListener("resize", place, { passive: true });
+  addEventListener("scroll", place, { passive: true, capture: true, signal: ac.signal });
+  addEventListener("resize", place, { passive: true, signal: ac.signal });
 
-  // The player under the mouse, also when the site lays its own controls over it.
-  function playerAt(x, y) {
-    for (const el of document.elementsFromPoint(x, y)) {
-      if (el === host) continue;
-      if (isPlayer(el)) return el;
+  const onFsChange = () => {
+    clearTimeout(fsIdleTimer);
+    mountHost();
+    if (target && host.style.display !== "none") {
+      if (getFullscreenElement()) ensureTopLayer();
+      place();
+      armFsIdle();
     }
-    return null;
+  };
+  document.addEventListener("fullscreenchange", onFsChange, { signal: ac.signal });
+  document.addEventListener("webkitfullscreenchange", onFsChange, { signal: ac.signal });
+
+  // ───── Player discovery: light DOM, open Shadow DOM, pointer-events:none, dynamic & audio ─────
+
+  const trackedPlayers = new Set();
+  const observedRoots = new WeakSet();
+  const rootObservers = [];
+  const reportedUrls = new Set();
+
+  function reportEl(el) {
+    if (!isPlayer(el)) return;
+    const items = [];
+    for (const { src } of sourcesOf(el)) {
+      if (reportedUrls.has(src)) continue;
+      reportedUrls.add(src);
+      const last = src.split(/[?#]/)[0].split("/").pop() || src;
+      items.push({
+        url: src,
+        type: isAudio(el) ? "audio/" : "video/",
+        height: isVideo(el) ? M.effectiveHeight(el.videoWidth || 0, el.videoHeight || 0) : 0,
+        name: safeDecode(last),
+      });
+    }
+    if (items.length) safeSend({ type: "page-media", items });
+  }
+
+  function scanNode(node) {
+    if (!node || (node.nodeType !== 1 && node.nodeType !== 9 && node.nodeType !== 11)) return;
+    if (isPlayer(node)) {
+      trackedPlayers.add(node);
+      reportEl(node);
+    }
+    if (node.shadowRoot) observeRoot(node.shadowRoot);
+    if (!node.querySelectorAll) return;
+    for (const el of node.querySelectorAll("video, audio")) {
+      trackedPlayers.add(el);
+      reportEl(el);
+    }
+    // Descend into any open shadow hosts.
+    const all = node.querySelectorAll("*");
+    for (let i = 0; i < all.length; i++) {
+      if (all[i].shadowRoot) observeRoot(all[i].shadowRoot);
+    }
+  }
+
+  function observeRoot(rootNode) {
+    if (!rootNode || observedRoots.has(rootNode)) return;
+    observedRoots.add(rootNode);
+    scanNode(rootNode);
+    if (typeof MutationObserver !== "function") return;
+    const mo = new MutationObserver((muts) => {
+      for (const m of muts) {
+        if (m.type === "childList") {
+          for (const n of m.addedNodes) {
+            if (n && n.nodeType === 1) scanNode(n);
+          }
+          for (const n of m.removedNodes) {
+            if (n && n.nodeType === 1) {
+              if (trackedPlayers.has(n) && !n.isConnected) trackedPlayers.delete(n);
+            }
+          }
+        }
+      }
+    });
+    try {
+      mo.observe(rootNode, { childList: true, subtree: true });
+      rootObservers.push(mo);
+    } catch {}
+  }
+
+  function queryAllDeep(selector, rootNode = document, out = []) {
+    if (!rootNode || !rootNode.querySelectorAll) return out;
+    for (const el of rootNode.querySelectorAll(selector)) out.push(el);
+    const all = rootNode.querySelectorAll("*");
+    for (let i = 0; i < all.length; i++) {
+      if (all[i].shadowRoot) queryAllDeep(selector, all[i].shadowRoot, out);
+    }
+    return out;
+  }
+
+  function isClippedAway(el, r) {
+    let p = el.parentElement || (el.getRootNode && el.getRootNode().host) || null;
+    let steps = 0;
+    while (p && p !== document.documentElement && steps < 4) {
+      const cs = getComputedStyle(p);
+      if (cs.overflow === "hidden" || cs.overflowX === "hidden" || cs.overflowY === "hidden" || cs.overflow === "clip") {
+        const pr = p.getBoundingClientRect();
+        const iw = Math.min(r.right, pr.right) - Math.max(r.left, pr.left);
+        const ih = Math.min(r.bottom, pr.bottom) - Math.max(r.top, pr.top);
+        if (iw < (isAudio(el) ? 80 : 100) || ih < (isAudio(el) ? 20 : 60)) return true;
+      }
+      p = p.parentElement || (p.getRootNode && p.getRootNode().host) || null;
+      steps++;
+    }
+    return false;
+  }
+
+  function isVisiblePlayer(el) {
+    if (!el || !el.isConnected) {
+      trackedPlayers.delete(el);
+      return false;
+    }
+    const r = el.getBoundingClientRect();
+    const minW = isAudio(el) ? 120 : 160;
+    const minH = isAudio(el) ? 28 : 90;
+    if (r.width < minW || r.height < minH) return false;
+    if (r.bottom < 0 || r.top > innerHeight || r.right < 0 || r.left > innerWidth) return false;
+    const cs = getComputedStyle(el);
+    if (cs.display === "none" || cs.visibility === "hidden" || parseFloat(cs.opacity) <= 0.05) return false;
+    if (isClippedAway(el, r)) return false;
+    return true;
+  }
+
+  // The player under (x, y): first pierce open shadow roots via elementsFromPoint,
+  // then fall back to bounding-box hit-test for pointer-events:none videos/audios.
+  function playerAt(x, y) {
+    const checkStack = (docOrShadow, depth = 0) => {
+      if (!docOrShadow || typeof docOrShadow.elementsFromPoint !== "function" || depth > 8) return null;
+      const stack = docOrShadow.elementsFromPoint(x, y);
+      for (const el of stack) {
+        if (el === host) continue;
+        if (isPlayer(el) && isVisiblePlayer(el)) return el;
+        if (el.shadowRoot) {
+          observeRoot(el.shadowRoot);
+          const inner = checkStack(el.shadowRoot, depth + 1);
+          if (inner) return inner;
+        }
+      }
+      return null;
+    };
+    const directHit = checkStack(document);
+    if (directHit) return directHit;
+
+    // Fallback for pointer-events:none or gesture-overlay players: smallest visible player whose rect contains (x, y).
+    let best = null;
+    let bestArea = Infinity;
+    for (const el of trackedPlayers) {
+      if (!isVisiblePlayer(el)) continue;
+      const r = el.getBoundingClientRect();
+      if (x >= r.left && x <= r.right && y >= r.top && y <= r.bottom) {
+        const area = r.width * r.height;
+        if (area < bestArea) {
+          best = el;
+          bestArea = area;
+        }
+      }
+    }
+    return best;
+  }
+
+  // Reactive discovery of dynamic and shadow-DOM players via media lifecycle events.
+  for (const ev of ["loadedmetadata", "play", "playing", "emptied", "durationchange"]) {
+    document.addEventListener(
+      ev,
+      (e) => {
+        const path = typeof e.composedPath === "function" ? e.composedPath() : [];
+        const el = path[0] || e.target;
+        if (isPlayer(el)) {
+          trackedPlayers.add(el);
+          reportEl(el);
+        }
+      },
+      { capture: true, passive: true, signal: ac.signal }
+    );
+  }
+
+  // Start observing as soon as document exists (works at document_start).
+  observeRoot(document);
+  if (document.readyState === "loading") {
+    document.addEventListener(
+      "DOMContentLoaded",
+      () => {
+        mountHost();
+        scanNode(document);
+      },
+      { once: true, signal: ac.signal }
+    );
+  } else {
+    mountHost();
   }
 
   let pending = null;
@@ -250,6 +584,7 @@
       pending = { x: e.clientX, y: e.clientY };
       if (!first) return;
       requestAnimationFrame(() => {
+        if (!pending) return;
         const { x, y } = pending;
         pending = null;
         const el = playerAt(x, y);
@@ -257,13 +592,45 @@
         else if (target && !host.matches(":hover")) hide(false);
       });
     },
-    { passive: true, capture: true }
+    { passive: true, capture: true, signal: ac.signal }
   );
-  host.addEventListener("mouseenter", () => clearTimeout(hideTimer));
-  host.addEventListener("mouseleave", () => hide(false));
+
+  // Touch tap support (F-36).
+  document.addEventListener(
+    "pointerdown",
+    (e) => {
+      if (open && !e.composedPath().includes(host)) closePanel();
+      if (e.pointerType === "touch" && !e.composedPath().includes(host)) {
+        const el = playerAt(e.clientX, e.clientY);
+        if (el) show(el);
+      }
+    },
+    { capture: true, passive: true, signal: ac.signal }
+  );
+
+  host.addEventListener(
+    "mouseenter",
+    () => {
+      clearTimeout(hideTimer);
+      clearTimeout(fsIdleTimer);
+    },
+    { signal: ac.signal }
+  );
+  host.addEventListener(
+    "mouseleave",
+    () => {
+      if (getFullscreenElement()) armFsIdle();
+      else hide(false);
+    },
+    { signal: ac.signal }
+  );
 
   function sourcesOf(el) {
-    const list = [el.currentSrc, el.src, ...Array.from(el.querySelectorAll("source")).map((s) => ({ src: s.src, type: s.type || "" }))];
+    const list = [
+      el.currentSrc,
+      el.src,
+      ...Array.from(el.querySelectorAll("source")).map((s) => ({ src: s.src, type: s.type || "" })),
+    ];
     const out = [];
     const seen = new Set();
     for (const item of list) {
@@ -292,23 +659,126 @@
     }
   }
 
-  // The streams and files this player may be: its own links first, and (for a blob:/MSE player) the streams and
-  // network media captured for this tab (with master manifests prioritized).
+  // ───── Page-world metadata query bridge (for React Fiber / window config) ─────
+
+  let querySeq = 0;
+  const pendingQueries = new Map();
+
+  function queryPageWorld(kind, el) {
+    return new Promise((resolve) => {
+      const id = ++querySeq;
+      let tag = "";
+      if (el && el.setAttribute) {
+        tag = `q${id}_${Math.random().toString(36).slice(2, 7)}`;
+        try {
+          el.setAttribute("data-rdm-q", tag);
+        } catch {}
+      }
+      const timer = setTimeout(() => {
+        pendingQueries.delete(id);
+        if (el && tag) {
+          try { el.removeAttribute("data-rdm-q"); } catch {}
+        }
+        resolve(null);
+      }, 220);
+      pendingQueries.set(id, (data) => {
+        clearTimeout(timer);
+        if (el && tag) {
+          try { el.removeAttribute("data-rdm-q"); } catch {}
+        }
+        resolve(data);
+      });
+      try {
+        window.postMessage({ __rdmQuery: 1, id, kind, tag }, "*");
+      } catch {
+        clearTimeout(timer);
+        pendingQueries.delete(id);
+        resolve(null);
+      }
+    });
+  }
+
+  // ───── Page-world hook receiver (manifests, blob manifests, API responses) ─────
+
+  const frameManifests = new Map(); // url/blobUrl -> { url, format, text, blobUrl, at }
+  window.addEventListener(
+    "message",
+    (e) => {
+      if (e.source !== window || !e.data) return;
+      if (e.data.__rdmReply === 1 && pendingQueries.has(e.data.id)) {
+        const fn = pendingQueries.get(e.data.id);
+        pendingQueries.delete(e.data.id);
+        fn(e.data.data || null);
+        return;
+      }
+      if (e.data.__rdmHook !== 1) return;
+      const d = e.data;
+      if (d.kind === "manifest" && typeof d.text === "string" && d.text.length) {
+        const key = d.blobUrl || d.url || location.href;
+        frameManifests.set(key, {
+          url: d.url || location.href,
+          format: d.format || "hls",
+          text: d.text.slice(0, 512 * 1024),
+          blobUrl: d.blobUrl || "",
+          at: Date.now(),
+        });
+        safeSend({
+          type: "hook-manifest",
+          format: d.format,
+          url: d.url || location.href,
+          blobUrl: d.blobUrl || "",
+          text: d.text.slice(0, 512 * 1024),
+          title: M.cleanTitle(document.title || ""),
+        });
+      } else if (d.kind === "api" && typeof d.text === "string" && S && typeof S.onApi === "function") {
+        try {
+          S.onApi(d.url, d.text, location.href);
+        } catch {}
+      }
+    },
+    { signal: ac.signal }
+  );
+
   async function entriesOf(el) {
-    const kind = el instanceof HTMLAudioElement ? "audio" : "video";
+    const kind = isAudio(el) ? "audio" : "video";
     const dur = playerDuration(el);
     const own = sourcesOf(el).map(({ src, type }) => ({
       url: src,
       type: type || kind + "/",
       format: M.formatFromMimeOrUrl(type, src),
       size: 0,
-      height: kind === "audio" ? 0 : (src === el.currentSrc ? el.videoHeight || 0 : 0) || M.heightFromUrl(src),
+      height:
+        kind === "audio"
+          ? 0
+          : (src === el.currentSrc ? M.effectiveHeight(el.videoWidth || 0, el.videoHeight || 0) : 0) ||
+            M.heightFromUrl(src),
       duration: dur,
       audioOnly: kind === "audio",
       name: "",
     }));
     const res = await safeSend({ type: "media" });
-    const media = (res && Array.isArray(res.media)) ? res.media : [];
+    const allMedia = res && Array.isArray(res.media) ? res.media : [];
+    // Prefer media captured in THIS frame (so iframe players get only their own frame's streams).
+    const sameFrame = allMedia.filter((m) => m.sameFrame);
+    const media = sameFrame.length ? sameFrame : allMedia;
+
+    // Check if the player's currentSrc is a blob: URL captured from URL.createObjectURL manifest.
+    if (el.currentSrc && el.currentSrc.startsWith("blob:")) {
+      const bm = frameManifests.get(el.currentSrc);
+      if (bm) {
+        return [
+          {
+            url: bm.url,
+            type: bm.format === "dash" ? "video/dash" : "video/hls",
+            format: bm.format === "dash" ? "DASH" : "HLS",
+            manifest: bm.text,
+            duration: dur,
+            name: M.cleanTitle(document.title || ""),
+          },
+        ];
+      }
+    }
+
     const ownMap = new Map(media.map((m) => [M.stripFragment(m.url), m]));
     for (const o of own) {
       const k = ownMap.get(M.stripFragment(o.url));
@@ -316,18 +786,21 @@
         o.size = k.size || 0;
         if (!o.format && k.format) o.format = k.format;
         if (k.type && !k.type.endsWith("/")) o.type = k.type;
+        if (k.manifest) o.manifest = k.manifest;
       }
     }
     if (own.length) return own;
 
     const withDur = media.map((m) => ({ ...m, duration: m.duration || dur }));
-    const streams = withDur.filter((m) => isStreamEntry(m));
-    const directNet = withDur.filter((m) => !isStreamEntry(m));
-    // Prefer likely master playlists first (master/manifest/index or shorter path) so variants get deduplicated.
-    streams.sort((a, b) => masterRank(b.url) - masterRank(a.url));
-    const combined = streams.slice(0, 8).concat(directNet.slice(0, 16));
-    if (combined.length) return combined;
-    return [];
+    const streams = withDur.filter((m) => isStreamEntry(m) || !!m.manifest);
+    const directNet = withDur.filter((m) => !isStreamEntry(m) && !m.manifest);
+    // Keep recency order across feed videos; only prefer master over variant within the same 4s burst.
+    streams.sort((a, b) => {
+      const dt = (b.at || 0) - (a.at || 0);
+      if (Math.abs(dt) > 4000) return dt;
+      return masterRank(b.url) - masterRank(a.url) || dt;
+    });
+    return streams.slice(0, 8).concat(directNet.slice(0, 16));
   }
 
   function masterRank(url) {
@@ -347,11 +820,6 @@
     pill.classList.remove("open");
   }
 
-  const goIcon = '<svg class="go" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="M12 4v11M7 10.5l5 5 5-5M5 20h14"/></svg>';
-  const spinIcon = '<svg class="go" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"><path d="M12 3a9 9 0 1 0 9 9"/></svg>';
-  const doneIcon = '<svg class="go" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12.5l4.5 4.5L19 7"/></svg>';
-  const errIcon = '<svg class="go" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><path d="M12 8v5M12 16.5h.01"/></svg>';
-
   function primaryLabel(q) {
     if (q.audioOnly) return q.label ? `${t("audioOnly")} (${q.label})` : t("audioOnly");
     if (q.label) return q.label;
@@ -368,7 +836,12 @@
     const sz = M.size(q.size, fa);
     if (sz) parts.push((q.approx ? "~" : "") + sz);
     else if (q.bitrate && M.bitrate(q.bitrate, fa) !== primaryLabel(q)) parts.push(M.bitrate(q.bitrate, fa));
-    if (!parts.length && q.fileHint && q.fileHint !== primaryLabel(q) && !/^(index|master|manifest|playlist|videoplayback)/i.test(q.fileHint)) {
+    if (
+      !parts.length &&
+      q.fileHint &&
+      q.fileHint !== primaryLabel(q) &&
+      !/^(index|master|manifest|playlist|videoplayback)/i.test(q.fileHint)
+    ) {
       parts.push(q.fileHint);
     }
     return parts.join(sep);
@@ -376,24 +849,8 @@
 
   function errorText(r) {
     if (!r) return t("failed");
-    if (r.__extErr) {
-      if (/invalidated/i.test(r.__extErr)) return t("reloadPage");
-      return t("failed");
-    }
-    if (r.missing) return t("notInstalled");
-    const map = {
-      not_running: "notRunning",
-      protocol: "updateRdm",
-      not_media: "notMedia",
-      timeout: "noAnswer",
-      probe_failed: "probeFailed",
-      not_a_file: "notAFile",
-      mismatch: "mismatch",
-      busy: "busy",
-      unsupported: "unsupported",
-      closing: "notRunning",
-    };
-    const base = map[r.reason] ? t(map[r.reason]) : t("failed");
+    const key = M.errorKey ? M.errorKey(r) : "failed";
+    const base = t(key);
     if (r.error && typeof r.error === "string") {
       const http = /HTTP \d{3}[^)]*/i.exec(r.error);
       if (http) return `${base} (${http[0].trim()})`;
@@ -426,8 +883,10 @@
     const sl = document.createElement("span");
     sl.className = "s";
     const defaultMeta = metaLine(q);
-    // Avoid repeating the format badge right at the start of the subtitle.
     const subParts = [];
+    if (q.unreadable) subParts.push(t("manifestUnreadable"));
+    if (q.note) subParts.push(q.note);
+    if (q.fps && q.fps >= 48) subParts.push(`${Math.round(q.fps)}fps`);
     if (q.videoOnly) subParts.push(t("videoOnly"));
     const sz = M.size(q.size, fa);
     if (sz) subParts.push((q.approx ? "~" : "") + sz);
@@ -435,15 +894,15 @@
     else if (!q.format || q.format === "VIDEO") {
       if (defaultMeta) subParts.push(defaultMeta);
     }
-    const initialSub = subParts.join(sep);
-    sl.textContent = initialSub;
+    sl.textContent = subParts.join(sep);
     info.append(top, sl);
-    b.append(info);
-    b.insertAdjacentHTML("beforeend", goIcon);
 
-    const setIcon = (svg) => {
-      const old = b.querySelector(".go");
-      if (old) old.outerHTML = svg;
+    let iconEl = ICONS.go();
+    b.append(info, iconEl);
+    const setIcon = (kind) => {
+      const next = ICONS[kind]();
+      iconEl.replaceWith(next);
+      iconEl = next;
     };
 
     const suggestedName =
@@ -460,17 +919,19 @@
       b.classList.remove("sent", "fail");
       b.classList.add("sending");
       sl.textContent = t("sending");
-      setIcon(spinIcon);
+      setIcon("spin");
       setState("wait", t("waiting"));
 
       const reply = await safeSend({
         type: "offer-media",
         url: q.url,
         sourceUrl: q.sourceUrl || q.url,
+        masterUrl: q.masterUrl || null,
         name: suggestedName,
         size: q.approx ? 0 : q.size || 0,
         approx: !!q.approx,
         quality: true,
+        media: q.media || null,
       });
       busy = false;
 
@@ -478,15 +939,18 @@
         b.classList.remove("sending", "fail");
         b.classList.add("sent");
         sl.textContent = t("sent");
-        setIcon(doneIcon);
+        setIcon("done");
         setState("done", t("sent"));
         setTimeout(() => {
-          if (open && panelSeq === mySeq) closePanel();
+          if (open && panelSeq === mySeq) {
+            closePanel();
+            if (!host.matches(":hover")) hide(false);
+          }
         }, 1100);
       } else if (reply && reply.outcome === "declined" && reply.reason === "user") {
         b.classList.remove("sending", "sent", "fail");
         sl.textContent = t("cancelled");
-        setIcon(goIcon);
+        setIcon("go");
         setState("", t("cancelled"));
       } else {
         const msg = errorText(reply);
@@ -494,7 +958,7 @@
         b.classList.add("fail");
         sl.textContent = msg;
         b.title = (reply && reply.error) || msg;
-        setIcon(errIcon);
+        setIcon("err");
         setState("fail", msg);
       }
     });
@@ -504,11 +968,25 @@
   async function openPanel() {
     const seq = ++panelSeq;
     open = true;
+    clearTimeout(fsIdleTimer);
     pill.classList.add("open");
     panel.replaceChildren();
     const head = document.createElement("div");
     head.className = "head";
-    head.textContent = t("qualities");
+    const headTxt = document.createElement("span");
+    headTxt.textContent = t("qualities");
+    const headClose = document.createElement("button");
+    headClose.type = "button";
+    headClose.className = "head-x";
+    headClose.textContent = "×";
+    headClose.title = t("clear");
+    headClose.addEventListener("click", (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      if (target) dismissedFor.add(target);
+      hide(true);
+    });
+    head.append(headTxt, headClose);
     panel.append(head);
     for (let i = 0; i < 2; i++) {
       const s = document.createElement("div");
@@ -522,8 +1000,167 @@
     panel.classList.add("open");
 
     const el = target;
-    const title = (document.title || "").trim().slice(0, 120);
-    const entries = await entriesOf(el);
+    let title = M.cleanTitle(document.title || "");
+    if (!title) {
+      const og = document.querySelector('meta[property="og:title"]');
+      if (og && og.content) title = M.cleanTitle(og.content);
+    }
+
+    // Check modular site adapters first (YouTube page formats, X, Instagram, Facebook, Vimeo, Reddit, TikTok, Aparat, Telegram).
+    let siteRes = null;
+    if (S && typeof S.match === "function" && S.match(location.href)) {
+      S.scanDom(document, location.href);
+      const adapter = S.match(location.href);
+      let extraMeta = null;
+      if (adapter && (adapter.name === "instagram" || adapter.name === "facebook")) {
+        extraMeta = await queryPageWorld("video-meta", el);
+      } else if (adapter && (adapter.name === "vimeo" || adapter.name === "tiktok" || adapter.name === "aparat")) {
+        const ps = await queryPageWorld("page-state", null);
+        if (ps && ps.vimeo) S.onApi(location.href, ps.vimeo, location.href);
+        if (ps && ps.tiktok) S.onApi(location.href, ps.tiktok, location.href);
+        if (ps && ps.nextData) S.onApi(location.href, ps.nextData, location.href);
+      }
+      if (target !== el || !open || seq !== panelSeq) return;
+      siteRes = S.resolve(el, location.href, title, extraMeta);
+      if (siteRes && siteRes.title) title = siteRes.title;
+    }
+
+    // YouTube (and any engine-opened page site): ask engine via `formats` with kind:"page".
+    if (siteRes && siteRes.mode === "page_formats") {
+      const loadPageFormats = async () => {
+        if (target !== el || !open || seq !== panelSeq) return;
+        const r = await safeSend({
+          type: "formats",
+          url: siteRes.pageUrl,
+          pageUrl: location.href,
+          title,
+        });
+        if (target !== el || !open || seq !== panelSeq) return;
+        panel.querySelectorAll(".shim, .more").forEach((s) => s.remove());
+        if (r && r.ok && r.data && Array.isArray(r.data.rows) && r.data.rows.length) {
+          const cleanT = M.cleanTitle(r.data.title || title);
+          const rows = r.data.rows.map((row) => ({
+            label: row.audio_only ? "" : M.qualityName(row.height) || "",
+            url: siteRes.pageUrl,
+            sourceUrl: siteRes.pageUrl,
+            size: row.size || 0,
+            approx: !!row.approx,
+            fps: row.fps || 0,
+            kind: "page",
+            format: row.format || (row.audio_only ? "M4A" : "MP4"),
+            height: row.height || 0,
+            audioOnly: !!row.audio_only,
+            videoOnly: false,
+            note: row.note || "",
+            media: {
+              kind: "page",
+              video: row.id || null,
+              audio: null,
+              audio_only: !!row.audio_only,
+              height: row.height || 0,
+              format: row.format || (row.audio_only ? "M4A" : "MP4"),
+              title: cleanT,
+            },
+          }));
+          listWrap.replaceChildren(...rows.map((q, i) => makeRow(q, i, cleanT)));
+          place();
+          return;
+        }
+        // Component missing: offer ONE clear button to install it (CONTRACT.md).
+        if (r && r.reason === "needs_component") {
+          const box = document.createElement("div");
+          box.className = "empty";
+          const msgEl = document.createElement("div");
+          const comp = r.data && r.data.component ? ` (${r.data.component}${r.data.size ? sep + M.size(r.data.size, fa) : ""})` : "";
+          msgEl.textContent = t("needsComponentHint") + comp;
+          const btn = document.createElement("button");
+          btn.type = "button";
+          btn.className = "act-btn";
+          btn.textContent = t("installComponent");
+          btn.addEventListener("click", async (ev) => {
+            ev.preventDefault();
+            ev.stopPropagation();
+            if (!ev.isTrusted || btn.disabled) return;
+            btn.disabled = true;
+            btn.textContent = t("installingComponent");
+            const inst = await safeSend({ type: "component", action: "install" });
+            if (target !== el || !open || seq !== panelSeq) return;
+            if (inst && inst.ok) {
+              await loadPageFormats();
+            } else if (inst && inst.reason === "component_loading") {
+              pollComponent(msgEl, btn);
+            } else {
+              btn.disabled = false;
+              btn.textContent = t("installComponent");
+              msgEl.textContent = errorText(inst);
+            }
+          });
+          box.append(msgEl, btn);
+          listWrap.replaceChildren(box);
+          place();
+          return;
+        }
+        if (r && r.reason === "component_loading") {
+          const box = document.createElement("div");
+          box.className = "empty";
+          const msgEl = document.createElement("div");
+          const pct = r.data && typeof r.data.percent === "number" ? ` ${Math.round(r.data.percent)}%` : "";
+          msgEl.textContent = t("reasonComponentLoading") + pct;
+          box.append(msgEl);
+          listWrap.replaceChildren(box);
+          place();
+          pollComponent(msgEl, null);
+          return;
+        }
+        const p = document.createElement("div");
+        p.className = "empty warn";
+        p.textContent = errorText(r);
+        listWrap.replaceChildren(p);
+        place();
+      };
+
+      const pollComponent = (msgEl, btn) => {
+        const tick = async () => {
+          if (target !== el || !open || seq !== panelSeq) return;
+          const st = await safeSend({ type: "component", action: "status" });
+          if (target !== el || !open || seq !== panelSeq) return;
+          if (st && st.ok && st.reason !== "component_loading" && st.reason !== "needs_component") {
+            await loadPageFormats();
+            return;
+          }
+          if (st && st.reason === "component_loading") {
+            const pct = st.data && typeof st.data.percent === "number" ? ` ${Math.round(st.data.percent)}%` : "";
+            msgEl.textContent = t("reasonComponentLoading") + pct;
+            setTimeout(tick, 900);
+            return;
+          }
+          if (btn) {
+            btn.disabled = false;
+            btn.textContent = t("installComponent");
+          }
+          msgEl.textContent = errorText(st);
+        };
+        setTimeout(tick, 900);
+      };
+
+      await loadPageFormats();
+      return;
+    }
+
+    if (siteRes && siteRes.mode === "unsupported") {
+      panel.querySelectorAll(".shim, .more").forEach((s) => s.remove());
+      const p = document.createElement("div");
+      p.className = "empty";
+      p.textContent = siteRes.unsupported === "telegram_mtproto" ? t("telegramUnsupported") : t("unsupportedStream");
+      listWrap.replaceChildren(p);
+      place();
+      return;
+    }
+
+    const entries =
+      siteRes && siteRes.mode === "entries" && Array.isArray(siteRes.entries) && siteRes.entries.length
+        ? siteRes.entries.map((e) => ({ ...e, duration: e.duration || playerDuration(el) }))
+        : await entriesOf(el);
     if (target !== el || !open || seq !== panelSeq) return;
 
     const collected = [];
@@ -574,7 +1211,6 @@
         continue;
       }
       if (!isStreamEntry(e)) {
-        // Direct file / YouTube videoplayback: render immediately without round-trip delay.
         const r = await M.inspectEntry(e, () => Promise.reject(new Error("no fetch")));
         if (r.drm) sawDrm = true;
         if (r.unsupported) sawUnsupported = r.unsupported;
@@ -595,8 +1231,10 @@
             if (r.drm) sawDrm = true;
             if (r.live) sawLive = true;
             if (r.unsupported) sawUnsupported = r.unsupported;
-            if (Array.isArray(r.qualities)) {
+            if (Array.isArray(r.qualities) && r.qualities.length) {
               collected.push(...r.qualities.map((q) => ({ ...q, title: e.name })));
+            } else if (r.fallback) {
+              collected.push({ ...r.fallback, title: e.name });
             }
           }
           render();
@@ -607,78 +1245,406 @@
     }
   }
 
-  pill.addEventListener("click", (e) => {
-    e.preventDefault();
-    e.stopPropagation();
-    // Only a real click by the user, never one a page script made.
-    if (!e.isTrusted || !target || busy) return;
-    if (open) closePanel();
-    else openPanel();
-  });
+  pill.addEventListener(
+    "click",
+    (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      if (!e.isTrusted || !target || busy) return;
+      if (open) closePanel();
+      else openPanel();
+    },
+    { signal: ac.signal }
+  );
+  // ───── Global Prevent (Alt) & Force (Alt+Shift or Insert) modifier keys + <a download> hints ─────
+
+  const mod = { alt: false, shift: false, ctrl: false, ins: false };
+  let lastModSent = "";
+
+  function pushMods() {
+    const force = (mod.alt && mod.shift) || mod.ins;
+    const prevent = mod.alt && !mod.shift && !mod.ins;
+    const sig = `${prevent ? 1 : 0}:${force ? 1 : 0}`;
+    if (sig === lastModSent) return;
+    lastModSent = sig;
+    safeSend({ type: "mod-keys", prevent, force });
+  }
+
+  function clearMods() {
+    if (!mod.alt && !mod.shift && !mod.ctrl && !mod.ins) return;
+    mod.alt = mod.shift = mod.ctrl = mod.ins = false;
+    pushMods();
+  }
+
+  function updateModsFromEvent(e, down) {
+    if (typeof e.altKey === "boolean") mod.alt = e.altKey;
+    if (typeof e.shiftKey === "boolean") mod.shift = e.shiftKey;
+    if (typeof e.ctrlKey === "boolean") mod.ctrl = e.ctrlKey;
+    if (e.key === "Insert") mod.ins = down;
+    if (e.key === "Alt") mod.alt = down;
+    if (e.key === "Shift") mod.shift = down;
+    if (e.key === "Control") mod.ctrl = down;
+    pushMods();
+  }
+
   addEventListener(
     "keydown",
     (e) => {
       if (e.key === "Escape" && open) closePanel();
+      if (!e.isTrusted || e.repeat) return;
+      updateModsFromEvent(e, true);
     },
-    true
+    { capture: true, signal: ac.signal }
   );
-  document.addEventListener(
-    "pointerdown",
+  addEventListener(
+    "keyup",
     (e) => {
-      if (open && !e.composedPath().includes(host)) closePanel();
+      if (!e.isTrusted) return;
+      updateModsFromEvent(e, false);
     },
-    true
+    { capture: true, signal: ac.signal }
+  );
+  addEventListener("blur", clearMods, { signal: ac.signal });
+  document.addEventListener(
+    "visibilitychange",
+    () => {
+      if (document.hidden) clearMods();
+    },
+    { signal: ac.signal }
   );
 
-  // ───── Alt+click on a link: this download stays in the browser ─────
-
+  // Capture modifier state + <a download> filename hint on clicks across buttons, forms, and links.
   document.addEventListener(
     "click",
     (e) => {
-      if (!e.altKey || !e.isTrusted) return;
-      const a = e.composedPath().find((n) => n instanceof HTMLAnchorElement && n.href);
-      if (a && direct(a.href)) safeSend({ type: "skip", url: a.href });
+      if (!e.isTrusted) return;
+      const force = (e.altKey && e.shiftKey) || mod.ins;
+      const prevent = e.altKey && !e.shiftKey && !mod.ins;
+      if (mod.alt !== e.altKey || mod.shift !== e.shiftKey) {
+        mod.alt = e.altKey;
+        mod.shift = e.shiftKey;
+        pushMods();
+      }
+      const a = e.composedPath().find((n) => n && n.tagName === "A" && n.href);
+      if (a && direct(a.href)) {
+        if (prevent) safeSend({ type: "skip", url: a.href });
+        const dl = a.hasAttribute("download") ? a.getAttribute("download") || "" : null;
+        if (dl !== null || force) {
+          safeSend({
+            type: "link-click",
+            url: a.href,
+            download: dl,
+            text: (a.title || a.textContent || "").trim().slice(0, 140),
+            force,
+            prevent,
+          });
+        }
+      }
     },
-    true
+    { capture: true, signal: ac.signal }
   );
 
-  // ───── The page's links, for "Download all links with RDM" (top frame only) ─────
+  // ───── Right-click context hint (<a download> / clean title), all/selected links, optional selection chip & toast ─────
 
-  if (window.top === window) {
-    chrome.runtime.onMessage.addListener((msg, sender, respond) => {
-      if (!msg || msg.type !== "links") return false;
-      const sel = getSelection();
-      const inSel = msg.selection && sel && !sel.isCollapsed;
-      const anchors = Array.from(document.querySelectorAll("a[href]")).filter((a) => !inSel || sel.containsNode(a, true));
-      const media = msg.selection ? [] : Array.from(document.querySelectorAll("video[src], audio[src], source[src]")).map((m) => m.src);
-      respond({ links: M.cleanLinks(anchors.map((a) => a.href).concat(media), location.href), page: location.href });
-      return false;
-    });
-  }
+  let lastContextEl = null;
+  document.addEventListener(
+    "contextmenu",
+    (e) => {
+      const path = typeof e.composedPath === "function" ? e.composedPath() : [];
+      lastContextEl = path[0] || e.target || null;
+    },
+    { capture: true, passive: true, signal: ac.signal }
+  );
 
-  // ───── Tell the extension about direct media links already in the page ─────
+  // Subtle Shadow-DOM toast for visible answers on right-click menus (Trusted Types safe, zero HTML strings).
+  let toastHost = null;
+  let toastTimer = 0;
 
-  function report() {
-    const items = [];
-    for (const el of document.querySelectorAll("video, audio")) {
-      for (const { src } of sourcesOf(el)) {
-        const last = src.split(/[?#]/)[0].split("/").pop() || src;
-        items.push({
-          url: src,
-          type: el instanceof HTMLAudioElement ? "audio/" : "video/",
-          height: el instanceof HTMLVideoElement ? el.videoHeight || 0 : 0,
-          name: safeDecode(last),
-        });
+  function showToast(text, kind = "info") {
+    if (!text) return;
+    const parent = document.documentElement || document.body;
+    if (!parent) return;
+    if (!toastHost) {
+      toastHost = document.createElement("rdm-toast");
+      if (typeof toastHost.showPopover === "function") {
+        try { toastHost.setAttribute("popover", "manual"); } catch {}
       }
+      toastHost.style.cssText =
+        "all: initial; position: fixed; inset: auto; bottom: 18px; " +
+        (fa ? "left: 18px;" : "right: 18px;") +
+        " margin: 0; padding: 0; border: 0; background: transparent; z-index: 2147483647; pointer-events: none;";
+      const tr = toastHost.attachShadow({ mode: "closed" });
+      const ts = document.createElement("style");
+      ts.textContent = [
+        ".box { font: 600 12.5px/1.35 system-ui, 'Segoe UI', Vazirmatn, Tahoma, sans-serif; color: #fff; background: #14262a; padding: 9px 14px; border-radius: 12px; box-shadow: 0 10px 28px rgba(0,0,0,.32); opacity: 0; translate: 0 8px; transition: opacity .16s ease-out, translate .16s ease-out; max-width: min(320px, calc(100vw - 36px)); }",
+        ".box.on { opacity: 1; translate: 0 0; }",
+        ".box.ok { background: #1c9656; }",
+        ".box.err { background: #d0453a; }",
+        "@media (prefers-reduced-motion: reduce) { .box { transition-duration: .01s !important; } }",
+      ].join("\n");
+      const box = document.createElement("div");
+      box.className = "box";
+      box.setAttribute("role", "status");
+      tr.append(ts, box);
+      toastHost._box = box;
     }
-    if (items.length) safeSend({ type: "page-media", items });
+    if (!toastHost.isConnected) parent.appendChild(toastHost);
+    const box = toastHost._box;
+    box.textContent = text;
+    box.className = "box" + (kind === "ok" ? " ok" : kind === "err" ? " err" : "");
+    if (typeof toastHost.showPopover === "function") {
+      try { toastHost.showPopover(); } catch {}
+    }
+    requestAnimationFrame(() => box.classList.add("on"));
+    clearTimeout(toastTimer);
+    toastTimer = setTimeout(() => {
+      box.classList.remove("on");
+      setTimeout(() => {
+        if (toastHost && typeof toastHost.hidePopover === "function") {
+          try { toastHost.hidePopover(); } catch {}
+        }
+        try { toastHost && toastHost.remove(); } catch {}
+      }, 180);
+    }, 2800);
   }
+
+  function extractPlainUrls(text) {
+    const out = [];
+    const re = /https?:\/\/[^\s<>"'`)\]]+/gi;
+    let m;
+    while ((m = re.exec(String(text || "")))) {
+      const cleaned = m[0].replace(/[.,;:!?]+$/, "");
+      if (cleaned) out.push(cleaned);
+    }
+    return out;
+  }
+
+  function collectRichLinks(selectionOnly) {
+    const out = [];
+    const seen = new Set();
+    const pushLink = (rawUrl, download = "", title = "") => {
+      if (!rawUrl) return;
+      let u;
+      try {
+        u = new URL(rawUrl, location.href);
+      } catch {
+        return;
+      }
+      if (!/^https?:$/.test(u.protocol)) return;
+      const clean = u.origin + u.pathname + u.search;
+      if (clean === location.origin + location.pathname + location.search) return;
+      if (seen.has(clean)) return;
+      seen.add(clean);
+      out.push({
+        url: clean,
+        download: String(download || "").trim().slice(0, 200),
+        title: M.cleanTitle(title || "").slice(0, 140),
+        page: location.href,
+      });
+    };
+
+    const sel = typeof getSelection === "function" ? getSelection() : null;
+    const active = document.activeElement;
+    if (selectionOnly) {
+      // Handle selection inside <textarea> / <input> as well as normal DOM selection.
+      if (active && (active.tagName === "TEXTAREA" || active.tagName === "INPUT") && active.selectionStart !== active.selectionEnd) {
+        const sub = String(active.value || "").slice(active.selectionStart, active.selectionEnd);
+        for (const u of extractPlainUrls(sub)) pushLink(u);
+      }
+      if (sel && !sel.isCollapsed) {
+        for (const a of queryAllDeep("a[href]")) {
+          if (sel.containsNode(a, true)) {
+            pushLink(a.href, a.getAttribute("download") || "", a.title || a.textContent || "");
+          }
+        }
+        for (const area of queryAllDeep("area[href]")) {
+          if (sel.containsNode(area, true)) pushLink(area.href, "", area.alt || "");
+        }
+        for (const img of queryAllDeep("img[src]")) {
+          if (sel.containsNode(img, true)) pushLink(img.src, "", img.alt || "");
+        }
+        for (const u of extractPlainUrls(sel.toString())) pushLink(u);
+      }
+      return out;
+    }
+
+    for (const a of queryAllDeep("a[href]")) {
+      pushLink(a.href, a.getAttribute("download") || "", a.title || a.textContent || "");
+    }
+    for (const area of queryAllDeep("area[href]")) {
+      pushLink(area.href, "", area.alt || "");
+    }
+    for (const m of queryAllDeep("video[src], audio[src], source[src]")) {
+      pushLink(m.src);
+    }
+    for (const img of queryAllDeep("img[src]")) {
+      pushLink(img.src, "", img.alt || "");
+    }
+    for (const f of queryAllDeep("iframe[src]")) {
+      pushLink(f.src);
+    }
+    return out;
+  }
+
+  // ───── Optional floating chip when highlighting 2+ links (P19) ─────
+
+  let selectionChipEnabled = false;
   try {
-    report();
+    chrome.storage?.local?.get({ selectionChip: false }).then((d) => {
+      selectionChipEnabled = !!(d && d.selectionChip);
+    }).catch(() => {});
+    chrome.storage?.onChanged?.addListener((changes, area) => {
+      if (area === "local" && changes.selectionChip) {
+        selectionChipEnabled = !!changes.selectionChip.newValue;
+        if (!selectionChipEnabled) hideChip();
+      }
+    });
   } catch {}
-  setTimeout(() => {
+
+  let chipHost = null;
+  let chipLinks = [];
+
+  function hideChip() {
+    chipLinks = [];
+    if (!chipHost) return;
+    if (typeof chipHost.hidePopover === "function") {
+      try { chipHost.hidePopover(); } catch {}
+    }
+    try { chipHost.remove(); } catch {}
+  }
+
+  function showChip(x, y, links) {
+    const parent = document.documentElement || document.body;
+    if (!parent || links.length < 2) return hideChip();
+    chipLinks = links;
+    if (!chipHost) {
+      chipHost = document.createElement("rdm-sel-chip");
+      if (typeof chipHost.showPopover === "function") {
+        try { chipHost.setAttribute("popover", "manual"); } catch {}
+      }
+      chipHost.style.cssText =
+        "all: initial; position: fixed; inset: auto; margin: 0; padding: 0; border: 0; background: transparent; z-index: 2147483647; top: 0; left: 0;";
+      const cr = chipHost.attachShadow({ mode: "closed" });
+      const cs = document.createElement("style");
+      cs.textContent = [
+        "button { all: unset; box-sizing: border-box; cursor: pointer; display: inline-flex; align-items: center; gap: 6px; height: 28px; padding: 0 11px; border-radius: 14px; font: 600 12px/1 system-ui, 'Segoe UI', Vazirmatn, Tahoma, sans-serif; color: #fff; background: linear-gradient(135deg, #0f8f84, #2ec4b6); box-shadow: 0 6px 18px rgba(10,30,30,.36); transition: scale .1s ease-out, filter .12s; }",
+        "button:hover { filter: brightness(1.08); }",
+        "button:active { scale: .96; }",
+        "svg { width: 13px; height: 13px; flex: none; }",
+      ].join("\n");
+      const btn = document.createElement("button");
+      btn.type = "button";
+      const lbl = document.createElement("span");
+      btn.append(ICONS.dl(), lbl);
+      btn.addEventListener("click", async (ev) => {
+        ev.preventDefault();
+        ev.stopPropagation();
+        if (!ev.isTrusted || !chipLinks.length) return;
+        const batch = chipLinks.slice();
+        hideChip();
+        const r = await safeSend({ type: "download-links-batch", items: batch, page: location.href });
+        if (r && r.ok) showToast(t("sent"), "ok");
+        else showToast(errorText(r), "err");
+      });
+      cr.append(cs, btn);
+      chipHost._lbl = lbl;
+    }
+    const countStr = fa ? String(links.length).replace(/\d/g, (d) => "۰۱۲۳۴۵۶۷۸۹"[d]) : String(links.length);
+    const labelTpl = chrome.i18n?.getMessage?.("selectionChipLabel", [countStr]) || `Download ${countStr} links`;
+    chipHost._lbl.textContent = labelTpl;
+    if (!chipHost.isConnected) parent.appendChild(chipHost);
+    const cx = Math.max(8, Math.min(innerWidth - 170, Math.round(x + 8)));
+    const cy = Math.max(8, Math.min(innerHeight - 38, Math.round(y + 12)));
+    chipHost.style.transform = `translate(${cx}px, ${cy}px)`;
+    if (typeof chipHost.showPopover === "function") {
+      try { chipHost.showPopover(); } catch {}
+    }
+  }
+
+  document.addEventListener(
+    "mouseup",
+    (e) => {
+      if (!selectionChipEnabled || e.button !== 0 || !e.isTrusted) return;
+      if (chipHost && e.composedPath().includes(chipHost)) return;
+      setTimeout(() => {
+        const links = collectRichLinks(true);
+        if (links.length >= 2) showChip(e.clientX, e.clientY, links);
+        else hideChip();
+      }, 20);
+    },
+    { capture: true, passive: true, signal: ac.signal }
+  );
+  document.addEventListener(
+    "mousedown",
+    (e) => {
+      if (chipHost && !e.composedPath().includes(chipHost)) hideChip();
+    },
+    { capture: true, passive: true, signal: ac.signal }
+  );
+  addEventListener("scroll", hideChip, { passive: true, capture: true, signal: ac.signal });
+
+  // ───── Messages from background: frame manifest fetch, context hints, toast & link collection ─────
+
+  const onMessage = (msg, _sender, respond) => {
+    if (!msg) return false;
+    if (msg.type === "toast") {
+      showToast(msg.text, msg.kind);
+      respond({ ok: true });
+      return false;
+    }
+    if (msg.type === "context-hint") {
+      let el = lastContextEl;
+      let a = el && el.closest ? el.closest("a[href]") : null;
+      if (!a && msg.url) {
+        a = queryAllDeep("a[href]").find((x) => x.href === msg.url) || null;
+      }
+      const download = a && a.hasAttribute("download") ? a.getAttribute("download") || "" : "";
+      const title = M.cleanTitle((a && (a.title || a.textContent)) || document.title || "");
+      respond({ download, title });
+      return false;
+    }
+    if (msg.type === "fetch-manifest" && direct(msg.url)) {
+      const ctl = new AbortController();
+      const timer = setTimeout(() => ctl.abort(), msg.timeoutMs || 4500);
+      fetch(msg.url, { credentials: "include", signal: ctl.signal })
+        .then(async (r) => {
+          if (!r.ok) throw new Error("HTTP " + r.status);
+          const text = await r.text();
+          respond({ ok: true, text: text.slice(0, 4 * 1024 * 1024) });
+        })
+        .catch((err) => respond({ ok: false, error: String((err && err.message) || err) }))
+        .finally(() => clearTimeout(timer));
+      return true;
+    }
+    if (msg.type !== "links") return false;
+    const rich = collectRichLinks(!!msg.selection);
+    respond({
+      links: rich.map((x) => x.url),
+      items: rich,
+      page: location.href,
+    });
+    return false;
+  };
+  chrome.runtime.onMessage.addListener(onMessage);
+
+  // Teardown hook for clean re-injection on extension update/reload.
+  window.__rdmPill = true;
+  window.__rdmPillTeardown = () => {
+    ac.abort();
+    clearTimeout(hideTimer);
+    clearTimeout(fsIdleTimer);
+    clearTimeout(labelTimer);
+    clearTimeout(toastTimer);
+    if (resizeObs) resizeObs.disconnect();
+    for (const mo of rootObservers) mo.disconnect();
     try {
-      report();
+      chrome.runtime.onMessage.removeListener(onMessage);
     } catch {}
-  }, 3000);
+    leaveTopLayer();
+    hideChip();
+    try { host.remove(); } catch {}
+    try { toastHost && toastHost.remove(); } catch {}
+    delete window.__rdmPill;
+    delete window.__rdmPillTeardown;
+  };
 })();

@@ -24,10 +24,15 @@ const FILES = [
   "background.js",
   "content.js",
   "media.js",
+  "page-hook.js",
   "popup.css",
   "popup.html",
   "popup.js",
   "settings.js",
+  "sites.js",
+  "welcome.css",
+  "welcome.html",
+  "welcome.js",
 ];
 const DIRS = ["icons", "_locales"];
 
@@ -37,13 +42,17 @@ function idFromKey(b64) {
   return hex.replace(/[0-9a-f]/g, (c) => String.fromCharCode(97 + parseInt(c, 16)));
 }
 
+function copyFileSafe(src, dst) {
+  fs.writeFileSync(dst, fs.readFileSync(src));
+}
+
 function copyDir(src, dst) {
   fs.mkdirSync(dst, { recursive: true });
   for (const ent of fs.readdirSync(src, { withFileTypes: true })) {
     const s = path.join(src, ent.name);
     const d = path.join(dst, ent.name);
     if (ent.isDirectory()) copyDir(s, d);
-    else fs.copyFileSync(s, d);
+    else copyFileSafe(s, d);
   }
 }
 
@@ -62,7 +71,7 @@ function build() {
     }
     const out = path.join(DIST, name);
     fs.mkdirSync(out, { recursive: true });
-    for (const f of FILES) fs.copyFileSync(path.join(ROOT, f), path.join(out, f));
+    for (const f of FILES) copyFileSafe(path.join(ROOT, f), path.join(out, f));
     for (const d of DIRS) copyDir(path.join(ROOT, d), path.join(out, d));
     const manifest = { ...base, key: cfg.key };
     fs.writeFileSync(path.join(out, "manifest.json"), JSON.stringify(manifest, null, 2) + "\n", "utf8");

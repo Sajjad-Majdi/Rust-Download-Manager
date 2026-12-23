@@ -156,6 +156,26 @@ footer { margin-top: 10px; display: flex; justify-content: space-between; gap: 8
 .qs button { padding: 4px 9px; font-size: 11.5px; animation: item-in .2s var(--ease) both; }
 .qs button small { display: inline; font-weight: 500; opacity: .8; margin-inline-start: 4px; font-size: 10.5px; }
 
+.banner {
+  display: flex; align-items: center; justify-content: space-between; gap: 8px;
+  padding: 8px 12px; margin-bottom: 10px; border-radius: 12px;
+  background: var(--bad-ring); border: 1px solid color-mix(in srgb, var(--bad) 32%, transparent);
+  font-size: 12px; color: var(--text); animation: item-in .2s var(--ease) both;
+}
+.banner[hidden] { display: none; }
+.banner-txt { flex: 1; min-width: 0; }
+.tab-actions { display: flex; gap: 8px; margin-bottom: 10px; }
+.tab-actions[hidden] { display: none; }
+.tab-actions button.sm { flex: 1; padding: 6px 10px; font-size: 12px; }
+.tab-actions button.active { background: var(--accent); color: #fff; }
+.sub-toggle {
+  display: flex; align-items: center; justify-content: space-between; gap: 10px;
+  margin-top: 10px; padding-top: 10px; border-top: 1px solid var(--border); cursor: pointer;
+}
+.sub-toggle > span > span { font-weight: 600; font-size: 12.5px; }
+li .row-err { color: var(--bad); font-weight: 600; margin-top: 2px; }
+li.info-row { color: var(--text-2); font-size: 12px; }
+
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after { animation-duration: .01s !important; transition-duration: .05s !important; }
 }
