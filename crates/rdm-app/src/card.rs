@@ -124,6 +124,8 @@ pub fn draw(ui: &mut Ui, app: &mut App, id: u64, r: R) {
         ui.cv.text(&s, R::new(ix, y, iw, 40.0), 16.0, 600, Align::Left, th.text);
         let aw = ui.cv.measure(t.all_links, 13.0, 500) + 30.0;
         let ar = R::new(x + w - close - aw, y, aw, 40.0);
+        let (hv, pr) = ui.hot(Hit::Card(id, CardHit::AllLinks));
+        ui.cv.fill_round(R::new(ar.x - 8.0, ar.y + 5.0, ar.w + 12.0, 30.0), 7.0, th.text.a(0.045 * hv + 0.04 * pr));
         ui.check(Hit::Card(id, CardHit::AllLinks), ar, picked == n);
         ui.cv.text(t.all_links, R::new(ar.x + 26.0, y, aw, 40.0), 13.0, 500, Align::Left, th.text2);
     } else {
@@ -139,9 +141,9 @@ pub fn draw(ui: &mut Ui, app: &mut App, id: u64, r: R) {
     let sep = fmt::sep(lang);
     let ko = ui.a.fade(key(("ask", id)), asking, NORMAL, NORMAL);
     let mut tx = mr.x;
-    if ko > 0.02 {
+    if asking {
         ui.spinner(mr.x + 7.0, mr.cy(), 5.5, th.accent.fade(ko), 1.8);
-        tx += 22.0 * ko;
+        tx += 22.0;
     }
     let (s, col) = if withdrawn {
         (t.browser_gave_up.to_string(), th.warn_text)
@@ -244,8 +246,15 @@ pub fn draw(ui: &mut Ui, app: &mut App, id: u64, r: R) {
     ui.swap(key(("free", id)), &fs, R::new(ix + dw + 12.0, y, fw, 34.0), 12.5, 400, Align::Left, if short { th.bad_text } else { th.text3 });
     y += LINE;
 
+    // The buttons stand where the full form ends, so an opening form is uncovered from above and nothing is drawn over
+    // its lines; when "More" is pressed they glide down and uncover the new lines.
+    let want = if ask { r.h } else { height(ui, app, id, r.w) };
+    let end = if ask { want } else { ui.a.spring(key(("cby", id)), want, Spring::Snappy) };
+    let by = r.y + end - PAD - 36.0;
+
     // what is rarely changed
     if more {
+        ui.cv.clip(R::new(r.x, y - 4.0, r.w, (by - y).max(0.0)));
         let o = ui.a.appear(key(("more", id)), true, 0.25);
         ui.cv.push_opacity(o);
         label(ui, y, t.connections);
@@ -260,13 +269,13 @@ pub fn draw(ui: &mut Ui, app: &mut App, id: u64, r: R) {
             field(ui, app, FieldId::CardSum(id), R::new(ix, y, iw, 34.0), FieldOpts { hint: "SHA-256, SHA-1, MD5", size: 13.5, ..Default::default() });
         }
         ui.cv.pop_layer();
+        ui.cv.unclip();
     } else {
         let k = key(("more", id));
         ui.a.forget(k);
     }
 
     // the answer
-    let by = r.b() - PAD - 36.0;
     if from_browser {
         let bw = ui.btn_w(t.to_browser, 0);
         ui.btn(Hit::Card(id, CardHit::ToBrowser), R::new(x - 6.0, by, bw, 36.0), 0, t.to_browser, Btn::Plain);

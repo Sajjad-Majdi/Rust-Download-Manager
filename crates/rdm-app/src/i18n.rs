@@ -45,6 +45,8 @@ strings! {
     finished: "Finished", "تمام‌شده";
     search: "Search", "جستجو";
     settings: "Settings", "تنظیمات";
+    nav_close: "Collapse sidebar", "بستن ستون کناری";
+    nav_open: "Expand sidebar", "باز کردن ستون کناری";
     minimize: "Minimize", "کوچک کردن";
     maximize: "Maximize", "بزرگ کردن";
     restore: "Restore", "اندازه قبلی";

@@ -24,35 +24,31 @@ pub fn page(ui: &mut Ui, app: &mut App, body: R) {
     let t = ui.tr;
     let th = ui.th.clone();
     let live = app.page == Page::Settings;
-    let names = [(ic::TUNE, t.general), (ic::BOTTOM, t.downloads), (ic::GLOBE, t.browser), (ic::PLUG, t.network), (ic::GEAR, t.advanced)];
-    // sections: a list on the left, a row of icons when the window is narrow
-    let narrow = body.w < 720.0;
+    let names = [t.general, t.downloads, t.browser, t.network, t.advanced];
+    // the sections: a row on top (the pages have the side bar)
     let total = (body.w - 40.0).min(860.0);
     let x0 = (body.cx() - total / 2.0).round();
-    let (sx, sw) = if narrow { (x0, total) } else { (x0, 176.0) };
-    let cell = |k: usize| if narrow { R::new(sx + k as f32 * (sw / 5.0), body.y + 8.0, sw / 5.0, 34.0) } else { R::new(sx, body.y + 14.0 + k as f32 * 40.0, sw, 36.0) };
+    let cw = (total / 5.0).min(124.0);
+    let cell = |k: usize| R::new(x0 + k as f32 * cw, body.y + 10.0, cw, 34.0);
     let c = cell(app.section as usize);
     let tx = ui.a.spring(key("secx"), c.x, Spring::Bouncy);
     let ty = ui.a.spring(key("secy"), c.y, Spring::Bouncy);
     ui.cv.fill_round(R::new(tx, ty, c.w, c.h), 9.0, th.tint);
-    for (k, (g, n)) in names.iter().enumerate() {
+    for (k, n) in names.iter().enumerate() {
         let r = cell(k);
         let h = Hit::Set(Set::Section(k as u8));
-        let (hv, _) = ui.hot(h);
+        let (hv, pr) = ui.hot(h);
         let on = ui.a.fade(key(("seco", k)), app.section == k as u8, NORMAL, NORMAL);
-        ui.cv.fill_round(r, 9.0, th.text.a(0.05 * hv * (1.0 - on)));
+        ui.cv.fill_round(r, 9.0, th.text.a((0.05 * hv + 0.05 * pr) * (1.0 - on)));
+        let old = ui.cv.push_scale(1.0 - 0.04 * pr, r.cx(), r.cy());
         let c = th.text2.mix(th.text, on.max(hv));
-        if narrow {
-            ui.cv.text(n, r, 13.0, if on > 0.5 { 600 } else { 400 }, Align::Center, c);
-        } else {
-            ui.cv.glyph(*g, R::new(r.x + 10.0, r.y, 18.0, r.h), 15.0, th.text2.mix(th.accent, on));
-            ui.cv.text(n, R::new(r.x + 38.0, r.y, r.w - 44.0, r.h), 13.5, if on > 0.5 { 600 } else { 400 }, Align::Left, c);
-        }
+        ui.cv.text(n, r, 13.0, if on > 0.5 { 600 } else { 400 }, Align::Center, c);
+        ui.cv.set_transform(old);
         ui.ring(h, r, 9.0);
         ui.hit(r, h);
     }
-    let view = if narrow { R::new(0.0, body.y + 48.0, body.w, body.h - 48.0) } else { R::new(x0 + sw + 20.0 - 8.0, body.y, body.w - x0 - sw - 12.0, body.h) };
-    let (cx, cw) = if narrow { (x0, total) } else { (x0 + sw + 20.0, total - sw - 20.0) };
+    let view = R::new(body.x, body.y + 50.0, body.w, body.h - 50.0);
+    let (cx, cw) = (x0, total);
     if live {
         ui.hits.push((view, Hit::Scrollbar));
         app.anchors.insert((crate::app::Win::Main, Hit::Scrollbar), view);
@@ -66,10 +62,8 @@ pub fn page(ui: &mut Ui, app: &mut App, body: R) {
     }
     ui.cv.clip(view);
     ui.hit_clip = Some(view);
-    if fade < 0.99 {
-        ui.cv.push_opacity(fade);
-    }
-    let mut p = Pen { x: cx, w: cw, y: view.y + 14.0 - sc + 8.0 * (1.0 - fade), y0: 0.0, first: true };
+    // the new section glides up into place; fading it in from nothing would blink
+    let mut p = Pen { x: cx, w: cw, y: view.y + 14.0 - sc + 14.0 * (1.0 - fade), y0: 0.0, first: true };
     let start = p.y;
     match app.section {
         0 => general(ui, app, &mut p),
@@ -77,9 +71,6 @@ pub fn page(ui: &mut Ui, app: &mut App, body: R) {
         2 => browser(ui, app, &mut p),
         3 => network(ui, app, &mut p),
         _ => advanced(ui, app, &mut p),
-    }
-    if fade < 0.99 {
-        ui.cv.pop_layer();
     }
     ui.cv.unclip();
     ui.hit_clip = None;

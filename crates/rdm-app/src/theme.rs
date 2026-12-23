@@ -57,7 +57,13 @@ macro_rules! theme {
         impl Theme {
             /// Between two themes (`t` 0..1), for the blend when the theme or the accent changes.
             pub fn mix(&self, o: &Theme, t: f32) -> Theme {
-                Theme { dark: if t < 0.5 { self.dark } else { o.dark }, $($f: self.$f.mix(o.$f, t)),* }
+                let mut m = Theme { dark: if t < 0.5 { self.dark } else { o.dark }, $($f: self.$f.mix(o.$f, t)),* };
+                if self.dark != o.dark {
+                    // light to dark: the texts change at once in the middle; blended they would sink into the grey
+                    let s = if t < 0.5 { self } else { o };
+                    (m.text, m.text2, m.text3, m.on_accent, m.bad_text, m.warn_text) = (s.text, s.text2, s.text3, s.on_accent, s.bad_text, s.warn_text);
+                }
+                m
             }
         }
     };

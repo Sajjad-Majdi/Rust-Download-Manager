@@ -22,6 +22,8 @@ pub struct Prefs {
     pub ask_each: bool,
     /// Finished page order: newest, type, size, name.
     pub sort: String,
+    /// The side bar shows names (else icons only).
+    pub nav_open: bool,
     /// Window place in DIPs, and maximized.
     pub window: Option<(i32, i32, i32, i32, bool)>,
     /// Last time the browser handed something over (unix seconds).
@@ -42,6 +44,7 @@ impl Default for Prefs {
             notify_later: true,
             ask_each: false,
             sort: "newest".into(),
+            nav_open: true,
             window: None,
             browser_seen: 0,
             recent_dirs: vec![],

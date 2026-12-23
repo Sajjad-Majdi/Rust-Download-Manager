@@ -28,6 +28,8 @@ pub mod ic {
     pub const FOLDER: u32 = 0xE8B7;
     pub const FOLDER_OPEN: u32 = 0xE838;
     pub const TRASH: u32 = 0xE74D;
+    /// Out of the list, the file stays.
+    pub const TAKE_OUT: u32 = 0xECC9;
     pub const COPY: u32 = 0xE8C8;
     pub const CUT: u32 = 0xE8C6;
     pub const PASTE: u32 = 0xE77F;
@@ -55,6 +57,8 @@ pub mod ic {
     pub const BROOM: u32 = 0xEA99;
     pub const SHIELD: u32 = 0xEA18;
     pub const PLUG: u32 = 0xE839;
+    pub const PANE_CLOSE: u32 = 0xE8A0;
+    pub const PANE_OPEN: u32 = 0xE89F;
 
     pub fn kind(cat: &str) -> u32 {
         match cat {
@@ -189,8 +193,9 @@ pub enum Hit {
     WinMax,
     WinClose,
     Tab(Page),
+    /// Opens and closes the side bar.
+    Nav,
     Gear,
-    SearchBtn,
     Field(FieldId),
     FieldClear(FieldId),
     FieldEye(FieldId),
@@ -531,10 +536,13 @@ impl<'a> Ui<'a> {
         self.cv.fill_round(tr, 6.5, if self.th.dark { self.th.line2 } else { self.th.card_hi });
         for (i, h) in hits.iter().enumerate() {
             let b = R::new(r.x + i as f32 * w, r.y, w, r.h);
-            let (hv, _) = self.hot(*h);
+            let (hv, pr) = self.hot(*h);
             let on = self.a.fade(key(("sgo", *h)), i == sel, NORMAL, NORMAL);
             let c = self.th.text2.mix(self.th.text, on.max(hv));
+            self.cv.fill_round(b.inset(3.0, 3.0), 6.5, self.th.text.a((0.05 * hv + 0.05 * pr) * (1.0 - on)));
+            let old = self.cv.push_scale(1.0 - 0.05 * pr, b.cx(), b.cy());
             self.cv.text(labels[i], b, 13.0, if on > 0.5 { 600 } else { 400 }, Align::Center, c);
+            self.cv.set_transform(old);
             self.ring(*h, b.inset(3.0, 3.0), 6.5);
             self.hit(b, *h);
         }

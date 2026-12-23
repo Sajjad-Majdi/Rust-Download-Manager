@@ -52,10 +52,10 @@ test("Step 1: content.js has zero HTML string sinks (Trusted Types safe) and man
   assert.ok(m.permissions.includes("tabs"));
 });
 
-test("Step 1: buttonPlace supports audio players, above-player placement, and fullscreen top-corner placement", () => {
+test("Step 1: buttonPlace supports audio players, inside-the-player placement, and fullscreen top-corner placement", () => {
   const r = { left: 100, top: 80, right: 740, bottom: 440, width: 640, height: 360 };
   const normal = RDMMedia.buttonPlace(r, 1280, 720, false, 84, { fullscreen: false });
-  assert.equal(normal.y, 46, "sits just above player when r.top >= 40");
+  assert.equal(normal.y, 90, "sits inside the top corner, so the mouse stays on the video on its way");
   const fs = RDMMedia.buttonPlace({ left: 0, top: 0, right: 1280, bottom: 720, width: 1280, height: 720 }, 1280, 720, false, 84, { fullscreen: true });
   assert.equal(fs.y, 10, "sits inside top corner in fullscreen");
   const audio = RDMMedia.buttonPlace({ left: 50, top: 100, right: 350, bottom: 140, width: 300, height: 40 }, 1280, 720, false, 84, { audio: true });

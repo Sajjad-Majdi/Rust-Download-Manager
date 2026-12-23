@@ -207,6 +207,7 @@
   styleEl.textContent = CSS_TEXT;
   const wrap = document.createElement("div");
   wrap.className = "wrap";
+  wrap.dir = fa ? "rtl" : "ltr"; // our own texts, whatever direction the page has
   const pill = document.createElement("button");
   pill.type = "button";
   pill.className = "pill";
@@ -263,9 +264,89 @@
   let open = false;
   let busy = false;
   let panelSeq = 0;
-  let dismissedFor = new WeakSet();
   let resizeObs = null;
   const ac = new AbortController();
+
+  // ───── Staying clickable: sites remove a preview (or its links) the moment the mouse leaves the card, and going onto
+  // our button counts as leaving. So the way to the button and the button itself count as "still on the video". ─────
+
+  const UI_PAD = 14;
+  let mouse = { x: -1, y: -1 };
+  let awayTimer = 0; // the mouse left the open list
+  const stopAway = () => { clearTimeout(awayTimer); awayTimer = 0; };
+  let leftFrom = null; // the page element the mouse was on before it came onto our button
+  const snaps = new WeakMap(); // player -> its last known links, for when the site empties or removes it
+
+  function remember(el) {
+    const sources = sourcesOf(el);
+    if (!sources.length && !el.currentSrc) return;
+    snaps.set(el, {
+      sources,
+      currentSrc: el.currentSrc || "",
+      duration: playerDuration(el),
+      width: el.videoWidth || 0,
+      height: el.videoHeight || 0,
+    });
+  }
+
+  function known(el) {
+    if (!el.currentSrc && !sourcesOf(el).length && snaps.has(el)) return snaps.get(el);
+    return {
+      sources: sourcesOf(el),
+      currentSrc: el.currentSrc || "",
+      duration: playerDuration(el),
+      width: el.videoWidth || 0,
+      height: el.videoHeight || 0,
+    };
+  }
+
+  // Is the mouse on the button, close to it, or between it and its player?
+  function nearButton(x = mouse.x, y = mouse.y) {
+    if (!target || host.style.display === "none") return false;
+    if (host.matches(":hover")) return true;
+    const b = pill.getBoundingClientRect();
+    if (!b.width) return false;
+    let bottom = b.bottom + UI_PAD;
+    if (target.isConnected) {
+      const r = target.getBoundingClientRect();
+      if (r.top > b.bottom) bottom = r.top + 4;
+    }
+    return x >= b.left - UI_PAD && x <= b.right + UI_PAD && y >= b.top - UI_PAD && y <= bottom;
+  }
+
+  // The page does not hear that the mouse left the card for our button ...
+  for (const ev of ["pointerout", "pointerleave", "mouseout", "mouseleave"]) {
+    addEventListener(
+      ev,
+      (e) => {
+        if (e.relatedTarget !== host || e.target === host) return;
+        if (ev === "mouseout") leftFrom = e.target;
+        e.stopImmediatePropagation();
+      },
+      { capture: true, signal: ac.signal }
+    );
+  }
+
+  // ... it hears it when the mouse leaves our button for a place outside that card.
+  function tellLeft(to) {
+    const from = leftFrom;
+    leftFrom = null;
+    if (!from || !from.isConnected || from === to) return;
+    const fire = (el, Type, type, bubbles) => {
+      try {
+        el.dispatchEvent(
+          new Type(type, { bubbles, cancelable: bubbles, composed: bubbles, relatedTarget: to || null, clientX: mouse.x, clientY: mouse.y, view: window })
+        );
+      } catch {}
+    };
+    const gone = [];
+    for (let el = from; el && el.nodeType === 1 && !(to && el.contains(to)); el = el.parentElement) gone.push(el);
+    if (!gone.length) return;
+    fire(from, PointerEvent, "pointerout", true);
+    for (const el of gone) fire(el, PointerEvent, "pointerleave", false);
+    fire(from, MouseEvent, "mouseout", true);
+    for (const el of gone) fire(el, MouseEvent, "mouseleave", false);
+  }
 
   if (typeof ResizeObserver === "function") {
     resizeObs = new ResizeObserver(() => {
@@ -319,15 +400,21 @@
 
   function place() {
     if (!target) return;
-    const r = target.getBoundingClientRect();
     const fs = !!getFullscreenElement();
+    const r = fs ? target.getBoundingClientRect() : seenRect(target);
     const p = M.buttonPlace(r, innerWidth, innerHeight, rtlPage(), pill.offsetWidth || 84, {
       audio: isAudio(target),
       fullscreen: fs,
     });
-    if (!target.isConnected || !p) return hide(true);
+    if (!target.isConnected || !p) {
+      // the site took the player away while the mouse is on the button: the button stays where it is
+      if (open || busy || nearButton()) return;
+      return hide(true);
+    }
     host.style.transform = `translate(${p.x}px, ${p.y}px)`;
     const rtl = rtlPage();
+    // a longer label ("Sent to RDM") grows into the video, not out of it
+    wrap.style.translate = rtl ? "none" : `calc(${pill.offsetWidth || 84}px - 100%) 0`;
     panel.classList.toggle("rtl", rtl);
     const panelW = Math.min(290, Math.max(200, innerWidth - 12));
     if (rtl) {
@@ -345,7 +432,7 @@
   }
 
   function show(el) {
-    if (!el || dismissedFor.has(el)) return;
+    if (!el) return;
     clearTimeout(hideTimer);
     if (!mountHost()) return;
     if (target !== el) {
@@ -354,6 +441,7 @@
       pill.className = "pill";
       label.textContent = "RDM";
     }
+    remember(el);
     const wasHidden = host.style.display === "none";
     host.style.display = "block";
     if (wasHidden || getFullscreenElement()) ensureTopLayer();
@@ -482,6 +570,26 @@
     return out;
   }
 
+  // The part of the player one can see: cards and carousels crop a bigger video with overflow.
+  function seenRect(el) {
+    const r = el.getBoundingClientRect();
+    let { left, top, right, bottom } = r;
+    let p = el.parentElement || (el.getRootNode && el.getRootNode().host) || null;
+    for (let i = 0; p && p !== document.documentElement && p !== document.body && i < 8; i++) {
+      const cs = getComputedStyle(p);
+      if (cs.overflowX !== "visible" || cs.overflowY !== "visible") {
+        const b = p.getBoundingClientRect();
+        if (cs.overflowX !== "visible") { left = Math.max(left, b.left); right = Math.min(right, b.right); }
+        if (cs.overflowY !== "visible") { top = Math.max(top, b.top); bottom = Math.min(bottom, b.bottom); }
+      }
+      if (cs.position === "fixed") break;
+      p = p.parentElement || (p.getRootNode && p.getRootNode().host) || null;
+    }
+    // cropped to a sliver (or a fixed player inside a clipped box): take the player itself
+    if (right - left < 100 || bottom - top < (isAudio(el) ? 20 : 60)) return r;
+    return { left, top, right, bottom, width: Math.max(r.width, right - left), height: Math.max(r.height, bottom - top) };
+  }
+
   function isClippedAway(el, r) {
     let p = el.parentElement || (el.getRootNode && el.getRootNode().host) || null;
     let steps = 0;
@@ -515,6 +623,22 @@
     return true;
   }
 
+  // Is what lies on top there something else than the player's own layers: a menu, a dialog, a sticky header?
+  function covered(el, r, top) {
+    if (!top || top === host || top === document.documentElement || top === document.body) return false;
+    let p = el;
+    for (let i = 0; i < 12; i++) {
+      p = p.parentElement || (p.getRootNode && p.getRootNode().host) || null;
+      if (!p || p === document.body || p === document.documentElement) break;
+      const b = p.getBoundingClientRect();
+      if (i > 2 && b.width * b.height > r.width * r.height * 2.5) break;
+      if (p === top || p.contains(top)) return false;
+    }
+    // a layer beside the player's box counts as its own only when it lies on the player and nowhere else
+    const b = top.getBoundingClientRect();
+    return b.left < r.left - 24 || b.right > r.right + 24 || b.top < r.top - 24 || b.bottom > r.bottom + 24 || getComputedStyle(top).position === "fixed";
+  }
+
   // The player under (x, y): first pierce open shadow roots via elementsFromPoint,
   // then fall back to bounding-box hit-test for pointer-events:none videos/audios.
   function playerAt(x, y) {
@@ -538,10 +662,11 @@
     // Fallback for pointer-events:none or gesture-overlay players: smallest visible player whose rect contains (x, y).
     let best = null;
     let bestArea = Infinity;
+    const top = document.elementFromPoint(x, y);
     for (const el of trackedPlayers) {
       if (!isVisiblePlayer(el)) continue;
       const r = el.getBoundingClientRect();
-      if (x >= r.left && x <= r.right && y >= r.top && y <= r.bottom) {
+      if (x >= r.left && x <= r.right && y >= r.top && y <= r.bottom && !covered(el, r, top)) {
         const area = r.width * r.height;
         if (area < bestArea) {
           best = el;
@@ -596,8 +721,25 @@
         const { x, y } = pending;
         pending = null;
         const el = playerAt(x, y);
+        mouse = { x, y };
+        const onUi = host.matches(":hover");
+        if (leftFrom && !onUi) tellLeft(document.elementFromPoint(x, y));
+        if (onUi || nearButton(x, y)) {
+          stopAway();
+          clearTimeout(hideTimer);
+          pill.classList.add("on");
+          if (!onUi) armFsIdle();
+          return;
+        }
+        // the open list goes when the mouse has been away from it for a moment, or at once for another player
+        if (open && !busy && el !== target) {
+          if (el) closePanel();
+          else if (!awayTimer) awayTimer = setTimeout(() => { awayTimer = 0; if (!busy) { closePanel(); hide(false, 200); } }, 1200);
+        } else {
+          stopAway();
+        }
         if (el) show(el);
-        else if (target && !host.matches(":hover")) hide(false);
+        else if (target) hide(false);
       });
     },
     { passive: true, capture: true, signal: ac.signal }
@@ -626,7 +768,9 @@
   );
   host.addEventListener(
     "mouseleave",
-    () => {
+    (e) => {
+      mouse = { x: e.clientX, y: e.clientY };
+      tellLeft(e.relatedTarget);
       if (getFullscreenElement()) armFsIdle();
       else hide(false);
     },
@@ -749,8 +893,9 @@
 
   async function entriesOf(el) {
     const kind = isAudio(el) ? "audio" : "video";
-    const dur = playerDuration(el);
-    const own = sourcesOf(el).map(({ src, type }) => ({
+    const was = known(el);
+    const dur = was.duration;
+    const own = was.sources.map(({ src, type }) => ({
       url: src,
       type: type || kind + "/",
       format: M.formatFromMimeOrUrl(type, src),
@@ -758,7 +903,7 @@
       height:
         kind === "audio"
           ? 0
-          : (src === el.currentSrc ? M.effectiveHeight(el.videoWidth || 0, el.videoHeight || 0) : 0) ||
+          : (src === was.currentSrc ? M.effectiveHeight(was.width, was.height) : 0) ||
             M.heightFromUrl(src),
       duration: dur,
       audioOnly: kind === "audio",
@@ -771,8 +916,8 @@
     const media = sameFrame.length ? sameFrame : allMedia;
 
     // Check if the player's currentSrc is a blob: URL captured from URL.createObjectURL manifest.
-    if (el.currentSrc && el.currentSrc.startsWith("blob:")) {
-      const bm = frameManifests.get(el.currentSrc);
+    if (was.currentSrc.startsWith("blob:")) {
+      const bm = frameManifests.get(was.currentSrc);
       if (bm) {
         return [
           {
@@ -822,6 +967,7 @@
   }
 
   function closePanel() {
+    stopAway();
     panelSeq++;
     open = false;
     panel.classList.remove("open");
@@ -987,12 +1133,11 @@
     headClose.type = "button";
     headClose.className = "head-x";
     headClose.textContent = "×";
-    headClose.title = t("clear");
+    headClose.title = t("closeList");
     headClose.addEventListener("click", (e) => {
       e.preventDefault();
       e.stopPropagation();
-      if (target) dismissedFor.add(target);
-      hide(true);
+      closePanel();
     });
     head.append(headTxt, headClose);
     panel.append(head);
@@ -1400,6 +1545,7 @@
       ].join("\n");
       const box = document.createElement("div");
       box.className = "box";
+      box.dir = fa ? "rtl" : "ltr";
       box.setAttribute("role", "status");
       tr.append(ts, box);
       toastHost._box = box;
@@ -1551,6 +1697,7 @@
       ].join("\n");
       const btn = document.createElement("button");
       btn.type = "button";
+      btn.dir = fa ? "rtl" : "ltr";
       const lbl = document.createElement("span");
       btn.append(ICONS.dl(), lbl);
       btn.addEventListener("click", async (ev) => {

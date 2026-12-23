@@ -200,6 +200,53 @@ function startTestServer(port = 0) {
         return;
       }
 
+      if (p === "/places") {
+        // One player per case, each placed as real sites place them. ?rtl=1, ?light=1
+        const rtl = /rtl=1/.test(req.url), light = /light=1/.test(req.url);
+        const v = (id, w, h, st = "") => `<video id="${id}" muted controls src="/media/sample.mp4?${id}" style="width:${w}px;height:${h}px;background:#456;display:block;${st}"></video>`;
+        res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
+        res.end(`<!doctype html><html dir="${rtl ? "rtl" : "ltr"}"><title>Places</title><body style="margin:0;background:${light ? "#fff" : "#161616"};color:#888;font:14px sans-serif">
+          ${v("edge", 420, 236)}
+          <div style="display:flex;gap:16px;padding:16px;flex-wrap:wrap">
+            ${v("small", 200, 112)}
+            <div id="clipbox" style="width:320px;height:180px;overflow:hidden;border-radius:12px">${v("clip", 480, 270)}</div>
+            <div style="position:relative;width:360px;height:202px">${v("under", 360, 202, "pointer-events:none")}<a href="#x" id="layer" style="position:absolute;inset:0"></a></div>
+            <audio id="aud" controls src="/media/sample.mp4?aud" style="width:300px;height:44px"></audio>
+          </div>
+          <div style="padding:16px">${v("low", 640, 360)}</div></body></html>`);
+        return;
+      }
+      if (p === "/hover-cards") {
+        // Cards that play a preview only while hovered and throw the <video> away on leave (news and video grids).
+        res.writeHead(200, { "Content-Type": "text/html" });
+        res.end(`<!doctype html><title>Cards</title><body style="margin:0;background:#161616;color:#eee;font:14px sans-serif">
+          <h2 style="margin:20px 40px">Explore</h2>
+          <div id="grid" style="display:flex;gap:12px;margin:0 40px"></div>
+          <script>
+            window.log = [];
+            for (let i = 0; i < 3; i++) {
+              const c = document.createElement("div");
+              c.id = "card" + i;
+              c.style.cssText = "width:298px;height:420px;border-radius:10px;overflow:hidden;background:#5b4a3a;position:relative";
+              c.innerHTML = '<div style="position:absolute;bottom:0;padding:12px">Card ' + i + '</div>';
+              c.addEventListener("mouseenter", () => {
+                log.push("enter" + i);
+                if (c.querySelector("video")) return;
+                const v = document.createElement("video");
+                v.muted = true; v.src = "/media/sample.mp4?card=" + i;
+                v.style.cssText = "width:100%;height:100%;object-fit:cover;background:#7a5c3c";
+                c.prepend(v);
+              });
+              c.addEventListener("mouseleave", () => {
+                log.push("leave" + i);
+                const v = c.querySelector("video");
+                if (v) { v.removeAttribute("src"); v.load(); v.remove(); }
+              });
+              grid.append(c);
+            }
+          </script>`);
+        return;
+      }
       if (p === "/media/sample.mp4" || p === "/media/late.mp4") {
         res.writeHead(200, { "Content-Type": "video/mp4", "Content-Length": String(500 * 1024) });
         res.end(Buffer.alloc(500 * 1024, 0));

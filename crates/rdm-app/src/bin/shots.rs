@@ -108,6 +108,10 @@ fn main() {
     };
     for (th, dark) in [("light", false), ("dark", true)] {
         go(&format!("1-now-{th}"), dark, false, fake::sample(), big, 1.0, &|_| {});
+        go(&format!("1-now-icons-{th}"), dark, false, fake::sample(), big, 1.0, &|s| {
+            s.app.prefs.nav_open = false;
+            s.hover = Some(Hit::Tab(Page::Later));
+        });
         go(&format!("2-open-{th}"), dark, false, fake::sample(), big, 1.0, &|s| {
             let id = s.app.infos[0].id;
             s.app.sel = vec![id];

@@ -95,6 +95,9 @@
   "resetDefaults": {
     "message": "Reset"
   },
+  "closeList": {
+    "message": "Close"
+  },
   "clear": {
     "message": "Clear"
   },

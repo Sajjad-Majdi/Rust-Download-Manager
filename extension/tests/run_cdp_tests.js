@@ -305,7 +305,9 @@ async function main() {
 
   let passed = 0;
   let failed = 0;
+  const only = process.env.CDP_ONLY; // e.g. CDP_ONLY=CDP-7
   const runCase = async (name, fn) => {
+    if (only && !name.startsWith(only + ":")) return;
     try {
       await fn();
       console.log(`ok - ${name}`);
@@ -498,6 +500,94 @@ async function main() {
     });
 
     // Case 6: All frames (http iframe + srcdoc iframe) link collection + <a download> preserved
+    await runCase("CDP-7: The button on a hover preview can be reached and clicked, and goes when the mouse goes", async () => {
+      setMockCfg(mockDir, { mode: "take" });
+      await nav(`${baseUrl}/hover-cards`);
+      const wait = (ms) => new Promise((r) => setTimeout(r, ms));
+      let at = { x: 5, y: 5 };
+      const move = async (x, y, steps = 14, gap = 16) => {
+        const a = at;
+        for (let i = 1; i <= steps; i++) {
+          await cdp.send("Input.dispatchMouseEvent", { type: "mouseMoved", x: Math.round(a.x + ((x - a.x) * i) / steps), y: Math.round(a.y + ((y - a.y) * i) / steps) });
+          await wait(gap);
+        }
+        at = { x, y };
+      };
+      const state = () => evalIn(cdp, `(() => { const h = document.querySelector('rdm-pill'); const m = /translate\\((-?[\\d.]+)px, (-?[\\d.]+)px\\)/.exec(h.style.transform) || []; return { on: h.style.display === 'block', x: +m[1], y: +m[2], videos: document.querySelectorAll('video').length, log: log.join(' ') }; })()`);
+      const shot = async (name) => {
+        if (!process.env.CDP_SHOTS) return;
+        const r = await cdp.send("Page.captureScreenshot", { format: "png" });
+        fs.writeFileSync(path.join(process.env.CDP_SHOTS, name + ".png"), Buffer.from(r.data, "base64"));
+      };
+      for (const [card, steps, gap] of [[0, 30, 30], [1, 4, 10]]) {
+        await move(200 + card * 310, 380, 8);
+        await wait(400);
+        let s = await state();
+        assert.ok(s.on, `button must show on card ${card}: ${JSON.stringify(s)}`);
+        await move(s.x + 40, s.y + 16, steps, gap);
+        await wait(1500);
+        const s2 = await state();
+        await shot(`card${card}-on-button`);
+        assert.ok(s2.on && s2.x === s.x && s2.y === s.y, `button must stay under the mouse: ${JSON.stringify(s2)}`);
+        assert.equal(s2.videos, 1, `the preview must go on while the mouse is on the button: ${JSON.stringify(s2)}`);
+        const before = readMockLogs(mockDir).length;
+        const click = async () => {
+          for (const type of ["mousePressed", "mouseReleased"]) await cdp.send("Input.dispatchMouseEvent", { type, x: Math.round(at.x), y: Math.round(at.y), button: "left", clickCount: 1 });
+        };
+        await click();
+        await wait(900);
+        await shot(`card${card}-panel`);
+        await move(s.x + 10, s.y + 95, 10);
+        await click();
+        await wait(1300);
+        await shot(`card${card}-sent`);
+        const sent = readMockLogs(mockDir).slice(before).map((l) => JSON.stringify(l.req)).join("\n");
+        assert.ok(sent.includes(`card=${card}`), `the clicked video must reach RDM, got: ${sent.slice(0, 600)}`);
+        await move(1200, 700, 12);
+        await wait(1300);
+        const s3 = await state();
+        assert.ok(!s3.on, `button must go when the mouse is away: ${JSON.stringify(s3)}`);
+        assert.equal(s3.videos, 0, `the page must hear that the mouse left: ${JSON.stringify(s3)}`);
+      }
+    });
+
+    await runCase("CDP-8: The button can be reached and used at every kind of player, and its list stays on the screen", async () => {
+      const wait = (ms) => new Promise((r) => setTimeout(r, ms));
+      const bad = [];
+      for (const q of ["", "?rtl=1&light=1"]) {
+        await nav(`${baseUrl}/places${q}`);
+        for (const id of ["edge", "small", "clip", "under", "aud", "low"]) {
+          await cdp.send("Input.dispatchMouseEvent", { type: "mouseMoved", x: 1270, y: 5 });
+          await evalIn(cdp, `document.getElementById('${id}').scrollIntoView({ block: 'nearest' })`);
+          await wait(1100);
+          const r = await evalIn(cdp, `(() => { const e = document.getElementById('${id}').closest('#clipbox') || document.getElementById('${id}'); const b = e.getBoundingClientRect(); return { x: b.left, y: b.top, w: b.width, h: b.height }; })()`);
+          let at = { x: r.x + r.w * 0.4, y: r.y + r.h * 0.6 };
+          await cdp.send("Input.dispatchMouseEvent", { type: "mouseMoved", x: at.x - 3, y: at.y });
+          await cdp.send("Input.dispatchMouseEvent", { type: "mouseMoved", x: at.x, y: at.y });
+          await wait(300);
+          const get = () => evalIn(cdp, `(() => { const h = document.querySelector('rdm-pill'); const m = /translate\\((-?[\\d.]+)px, (-?[\\d.]+)px\\)/.exec(h.style.transform) || []; return { on: h.style.display === 'block', x: +m[1], y: +m[2] }; })()`);
+          const s = await get();
+          if (!s.on) { bad.push(`${q}${id}: no button`); continue; }
+          if (id !== "aud" && (s.x < r.x || s.x + 84 > r.x + r.w + 2 || s.y < r.y || s.y + 32 > r.y + r.h)) bad.push(`${q}${id}: button outside the player ${JSON.stringify({ s, r })}`);
+          for (let i = 1; i <= 25; i++) {
+            await cdp.send("Input.dispatchMouseEvent", { type: "mouseMoved", x: at.x + ((s.x + 42 - at.x) * i) / 25, y: at.y + ((s.y + 16 - at.y) * i) / 25 });
+            await wait(25);
+          }
+          await wait(1000);
+          const s2 = await get();
+          if (!s2.on) { bad.push(`${q}${id}: button gone on the way`); continue; }
+          for (const type of ["mousePressed", "mouseReleased"]) await cdp.send("Input.dispatchMouseEvent", { type, x: s2.x + 42, y: s2.y + 16, button: "left", clickCount: 1 });
+          await wait(600);
+          if (process.env.CDP_SHOTS) {
+            const p = await cdp.send("Page.captureScreenshot", { format: "png" });
+            fs.writeFileSync(path.join(process.env.CDP_SHOTS, `place-${q ? "rtl-" : ""}${id}.png`), Buffer.from(p.data, "base64"));
+          }
+          for (const type of ["mousePressed", "mouseReleased"]) await cdp.send("Input.dispatchMouseEvent", { type, x: s2.x + 42, y: s2.y + 16, button: "left", clickCount: 1 });
+        }
+      }
+      assert.deepEqual(bad, []);
+    });
+
     await runCase("CDP-6: All-frames link collection (top + http iframe + srcdoc iframe) & YouTube component install flow", async () => {
       await nav(`${baseUrl}/frames`);
       await new Promise((r) => setTimeout(r, 500));

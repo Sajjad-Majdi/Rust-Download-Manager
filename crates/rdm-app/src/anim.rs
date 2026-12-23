@@ -164,6 +164,8 @@ pub struct Anims {
     why: Cell<Option<&'static std::panic::Location<'static>>>,
     /// Pictures: every value is already at its target.
     pub instant: bool,
+    /// What appears now is there at once (a whole page slides in with it).
+    pub settled: bool,
     /// Height of the button lines in the opened row, as the last frame laid them out.
     pub last_flow: f32,
     /// Texts that change: key -> (the one before, the one now, when it changed).
@@ -172,7 +174,7 @@ pub struct Anims {
 
 impl Default for Anims {
     fn default() -> Self {
-        Anims { map: HashMap::new(), frame: 0, now: now(), active: Cell::new(false), wake: Cell::new(f64::INFINITY), why: Cell::new(None), instant: false, texts: HashMap::new(), last_flow: 34.0 }
+        Anims { map: HashMap::new(), frame: 0, now: now(), active: Cell::new(false), wake: Cell::new(f64::INFINITY), why: Cell::new(None), instant: false, settled: false, texts: HashMap::new(), last_flow: 34.0 }
     }
 }
 
@@ -311,6 +313,10 @@ impl Anims {
     #[track_caller]
     pub fn appear(&mut self, k: u64, on: bool, dur: f32) -> f32 {
         if !self.map.contains_key(&k) && on {
+            if self.settled {
+                self.snap(k, 1.0);
+                return 1.0;
+            }
             return self.tween_from(k, 0.0, 1.0, dur, Ease::Out);
         }
         self.fade(k, on, dur, dur * 0.8)

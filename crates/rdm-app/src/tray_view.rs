@@ -77,7 +77,8 @@ pub fn panel(app: &mut App, cv: &Canvas<'static>, a: &mut Anims, inp: &Input, t0
         let hit = Hit::TrayRow(id);
         let on = matches!(inp.hover, Some(Hit::TrayRow(x) | Hit::TrayAct(x)) if x == id);
         let hv = ui.a.fade(key(("trh", id)), on, FAST, NORMAL);
-        ui.cv.fill_round(b, 10.0, th.text.a(0.055 * hv));
+        let (_, pr) = ui.hot(hit);
+        ui.cv.fill_round(b, 10.0, th.text.a(0.055 * hv + 0.05 * pr));
         ui.hit(b, hit);
         tile(&mut ui, id.0 | 1 << 62, R::new(b.x + 8.0, b.y + 10.0, 36.0, 36.0), &i.category, st, fade);
         let x = b.x + 54.0;

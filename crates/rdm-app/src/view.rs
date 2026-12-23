@@ -26,6 +26,9 @@ pub struct Painted {
 pub fn main(app: &mut App, cv: &Canvas<'static>, a: &mut Anims, inp: &Input) -> Painted {
     a.begin();
     app.tick();
+    if crate::input::drag_scroll(app, a.now) {
+        a.keep();
+    }
     let (th, moving) = app.theme_now(a.now);
     if moving {
         a.keep();
@@ -34,37 +37,59 @@ pub fn main(app: &mut App, cv: &Canvas<'static>, a: &mut Anims, inp: &Input) -> 
     let mut ui = Ui::new(cv, a, th, app.lang, *inp);
     cv.clear(ui.th.bg);
     ui.hit(R::new(0.0, 0.0, w, h), Hit::Nothing);
-    // pages slide a little and fade, in the order of their tabs
-    let x = ui.a.spring(key("page"), app.page.index() as f32 * 100.0, Spring::Gentle) / 100.0;
-    for p in [Page::Now, Page::Later, Page::Finished, Page::Settings] {
-        let d = p.index() as f32 - x;
-        let alpha = (1.0 - d.abs() * 1.7).clamp(0.0, 1.0);
-        if alpha <= 0.01 && p != app.page {
+    let body = nav(&mut ui, app, w, h);
+    ui.cv.fill_round(body, PANEL_R, ui.th.bg.mix(ui.th.field, 0.5));
+    ui.cv.push_clip_round(body, PANEL_R);
+    // Pages slide past each other in the order of the side bar, never faded: a fade through nothing looks like a blink. Only the page
+    // that leaves and the one that comes are drawn, not those between them.
+    let side = |p: Page, of: Page| if p.index() > of.index() { 100.0 } else { -100.0 };
+    if app.shown.last() != Some(&app.page) {
+        if let Some(&from) = app.shown.last()
+            && !app.shown.contains(&app.page)
+        {
+            ui.a.forget(key(("pgx", app.page)));
+            if !anim::reduced() {
+                ui.a.spring_from(key(("pgx", app.page)), side(app.page, from), side(app.page, from), Spring::Snappy);
+            }
+        }
+        app.shown.retain(|p| *p != app.page);
+        app.shown.push(app.page);
+    }
+    // what slides in is complete: its rows do not fade in a second time
+    ui.a.settled = app.shown.len() > 1;
+    for p in app.shown.clone() {
+        let here = p == app.page;
+        let x = if anim::reduced() {
+            if here { 0.0 } else { 100.0 }
+        } else {
+            ui.a.spring(key(("pgx", p)), if here { 0.0 } else { side(p, app.page) }, Spring::Snappy)
+        } / 100.0;
+        if !here && x.abs() > 0.995 {
+            app.shown.retain(|q| *q != p);
             continue;
         }
-        ui.dead = p != app.page;
-        let old = cv.push_shift(if anim::reduced() { 0.0 } else { d.clamp(-1.0, 1.0) * 70.0 }, 0.0);
-        if alpha < 0.99 {
-            cv.push_opacity(alpha);
-        }
-        let body = R::new(0.0, TITLE_H, w, h - TITLE_H);
+        ui.dead = !here;
+        let old = cv.push_shift(0.0, (x * body.h).round());
         match p {
             Page::Settings => settings_view::page(&mut ui, app, body),
-            _ => list_page(&mut ui, app, p, body),
-        }
-        if alpha < 0.99 {
-            cv.pop_layer();
+            _ => list_page(&mut ui, app, p, R::new(body.x, body.y + 10.0, body.w, body.h - 10.0)),
         }
         cv.set_transform(old);
         ui.dead = false;
         ui.hit_clip = None;
     }
+    ui.a.settled = false;
+    ui.cv.pop_layer();
+    ui.cv.stroke_round(body, PANEL_R, ui.th.line, ui.cv.hair().max(0.8));
     title(&mut ui, app, w);
     over::ghosts(&mut ui, app);
-    over::bar(&mut ui, app, w, h);
-    over::toast(&mut ui, app, w, h);
+    over::bar(&mut ui, app, body);
+    over::toast(&mut ui, app, body);
     over::drop_hint(&mut ui, app, w, h);
     over::popup(&mut ui, app, crate::app::Win::Main, w, h);
+    if app.popup_open() {
+        ui.tip = None; // its button's name would cover the open list
+    }
     over::tooltip(&mut ui, w, h);
     finish(ui, app, crate::app::Win::Main)
 }
@@ -99,81 +124,99 @@ fn title(ui: &mut Ui, app: &mut App, w: f32) {
         ui.cv.glyph(g, r, 10.0, idle.mix(if red { C::hex(0xFFFFFF) } else { th.text }, hv));
         ui.hit(r, h);
     }
-    x -= 4.0 + 34.0;
-    let on = ui.a.fade(key("gearon"), app.page == Page::Settings, NORMAL, NORMAL);
-    let g = R::new(x, 7.0, 34.0, 34.0);
-    ui.cv.fill_round(g, 17.0, th.tint.fade(on));
-    let old = ui.cv.push_rotate(on * 60.0, g.cx(), g.cy());
-    ui.cv.set_transform(old);
-    ui.icon_btn(Hit::Gear, g, ic::GEAR, 15.0, th.text2.mix(th.accent, on), t.settings);
-    let right = x - 4.0;
-
-    // the tabs, a thumb slides between them
-    let tabs = [(Page::Now, t.now), (Page::Later, t.later), (Page::Finished, t.finished)];
-    let mut x = 12.0;
-    let mut boxes = vec![];
-    for (p, label) in tabs {
-        let n = fmt::int(app.count(p) as i64, app.lang);
-        let lw = ui.cv.measure(label, 14.0, 600);
-        let nw = ui.cv.measure(&n, 12.5, 500);
-        let nw = ui.a.spring(key(("tabn", p)), nw, Spring::Snappy);
-        let r = R::new(x, 8.0, lw + nw + 32.0, 32.0);
-        boxes.push((p, label, n, lw, r));
-        x += r.w + 4.0;
+    // the app, and the search in the middle
+    let ink = if ui.inp.active { th.text2 } else { th.text3 };
+    let ir = R::new(14.0, 14.0, 20.0, 20.0);
+    ui.cv.fill_round(ir, 6.0, th.accent);
+    ui.cv.glyph(ic::BOTTOM, ir, 11.0, th.on_accent);
+    ui.cv.text("RDM", R::new(44.0, 0.0, 60.0, TITLE_H), 13.0, 500, Align::Left, ink);
+    let fw = (w - 2.0 * (3.0 * bw + 14.0)).clamp(120.0, 340.0);
+    let r = R::new(((w - fw) / 2.0).round(), 8.0, fw, 32.0);
+    let foc = app.focus == Some(FieldId::Search);
+    let mut p = app.fptr;
+    ui.field(FieldId::Search, r, FieldOpts { hint: t.search, icon: ic::SEARCH, ..Default::default() }, &mut app.fields, foc, &mut p);
+    if foc {
+        app.fptr = p;
     }
-    let vis = ui.a.fade(key("tabv"), app.page != Page::Settings, NORMAL, NORMAL);
-    let sel = boxes.iter().find(|b| b.0 == app.page).or(boxes.iter().find(|b| b.0 == app.page_back)).map(|b| b.4).unwrap_or_default();
-    let tx = ui.a.spring(key("tabx"), sel.x, Spring::Bouncy);
-    let tw = ui.a.spring(key("tabw"), sel.w, Spring::Bouncy);
-    ui.cv.fill_round(R::new(tx, sel.y, tw, sel.h), 9.0, th.tint.fade(vis));
+}
+
+// ------------------------------------------------------------------------------------------------ side bar
+
+/// Side bar: icons only, and icons with names.
+pub const NAV_W: f32 = 48.0;
+pub const NAV_W_OPEN: f32 = 200.0;
+const PANEL_R: f32 = 12.0;
+
+/// The pages on the left, settings at the bottom; returns the panel that is left for the page.
+fn nav(ui: &mut Ui, app: &mut App, w: f32, h: f32) -> R {
+    let th = ui.th.clone();
+    let t = ui.tr;
+    let open = app.prefs.nav_open;
+    let nw = ui.a.spring(key("navw"), if open { NAV_W_OPEN } else { NAV_W }, Spring::Snappy);
+    let names = ((nw - NAV_W) / (NAV_W_OPEN - NAV_W)).clamp(0.0, 1.0);
+    const IH: f32 = 36.0;
+    let tr = R::new(4.0, TITLE_H + 2.0, 40.0, IH);
+    let (hv, pr) = ui.hot(Hit::Nav);
+    ui.cv.fill_round(tr, 8.0, th.text.a(0.05 * hv));
+    let old = ui.cv.push_scale(1.0 - 0.08 * pr, tr.cx(), tr.cy());
+    ui.glyph_swap(key("navg"), if open { ic::PANE_CLOSE } else { ic::PANE_OPEN }, tr, 15.0, th.text2.mix(th.text, hv));
+    ui.cv.set_transform(old);
+    ui.tip(Hit::Nav, tr, if open { t.nav_close } else { t.nav_open });
+    ui.ring(Hit::Nav, tr, 8.0);
+    ui.hit(tr, Hit::Nav);
+
+    let y0 = tr.b() + 6.0;
+    let items = [
+        (Page::Now, ic::BOTTOM, t.now, y0),
+        (Page::Later, ic::CLOCK, t.later, y0 + IH + 4.0),
+        (Page::Finished, ic::CHECK, t.finished, y0 + 2.0 * (IH + 4.0)),
+        (Page::Settings, ic::GEAR, t.settings, h - 8.0 - IH),
+    ];
     let searching = !app.query().is_empty();
-    for (p, label, n, lw, r) in boxes {
-        let h = Hit::Tab(p);
-        let (hv, pr) = ui.hot(h);
-        let on = ui.a.fade(key(("tabo", p)), app.page == p, NORMAL, NORMAL);
-        ui.cv.fill_round(r, 9.0, th.text.a(0.05 * hv * (1.0 - on)));
-        // a file lands here: the tab swells for a moment
-        let mut k = 1.0 - 0.03 * pr;
+    for (p, g, label, y) in items {
+        let r = R::new(4.0, y, nw - 8.0, IH);
+        let hit = if p == Page::Settings { Hit::Gear } else { Hit::Tab(p) };
+        let (hv, pr) = ui.hot(hit);
+        let on = ui.a.fade(key(("navo", p)), app.page == p, NORMAL, NORMAL);
+        ui.cv.fill_round(r, 8.0, th.text.a(0.05 * hv * (1.0 - on)));
+        ui.cv.fill_round(r, 8.0, th.tint.fade(on));
+        // a file lands here: the item swells for a moment
+        let mut k = 1.0 - 0.02 * pr;
         if p == Page::Finished {
             let s = (ui.a.now - app.landed) as f32;
             if (-0.6..0.35).contains(&s) {
                 ui.a.keep();
                 if s > 0.0 && !anim::reduced() {
-                    k += 0.09 * (s / 0.35 * std::f32::consts::PI).sin();
+                    k += 0.06 * (s / 0.35 * std::f32::consts::PI).sin();
                 }
             }
         }
         let old = ui.cv.push_scale(k, r.cx(), r.cy());
-        let c = th.text2.mix(th.text, on.max(hv));
-        ui.cv.text(label, R::new(r.x + 12.0, r.y, lw + 4.0, r.h), 14.0, if on > 0.5 { 600 } else { 500 }, Align::Left, c);
-        let nc = if searching { th.accent } else { th.text3.mix(th.text2, on) };
-        ui.swap(key(("tabc", p)), &n, R::new(r.x + 12.0 + lw + 8.0, r.y, r.w - lw - 20.0, r.h), 12.5, 500, Align::Left, nc);
+        ui.cv.glyph(g, R::new(r.x, r.y, 40.0, r.h), 15.0, th.text2.mix(th.text, hv).mix(th.accent, on));
+        if names > 0.01 {
+            ui.cv.clip(r);
+            let c = th.text2.mix(th.text, on.max(hv)).fade(names);
+            ui.cv.text(label, R::new(r.x + 42.0, r.y, NAV_W_OPEN - 100.0, r.h), 13.5, if on > 0.5 { 600 } else { 400 }, Align::Left, c);
+            if p != Page::Settings {
+                let n = fmt::int(app.count(p) as i64, app.lang);
+                let nc = if searching { th.accent } else { th.text3.mix(th.text2, on) }.fade(names);
+                ui.swap(key(("navc", p)), &n, R::new(r.x + NAV_W_OPEN - 8.0 - 60.0, r.y, 48.0, r.h), 12.5, 500, Align::Right, nc);
+            }
+            ui.cv.unclip();
+        }
         ui.cv.set_transform(old);
-        ui.ring(h, r, 9.0);
-        ui.hit(r, h);
-    }
-
-    // the search box grows out of the magnifier
-    let o = ui.a.fade(key("srch"), app.search_open, SLOW, NORMAL);
-    let full = (right - x - 8.0).clamp(60.0, 280.0);
-    if o > 0.01 {
-        let r = R::new(right - 34.0 - (full - 34.0) * o, 8.0, 34.0 + (full - 34.0) * o, 32.0);
-        ui.cv.push_opacity(o);
-        let foc = app.focus == Some(FieldId::Search);
-        let mut p = app.fptr;
-        ui.field(FieldId::Search, r, FieldOpts { hint: t.search, icon: ic::SEARCH, ..Default::default() }, &mut app.fields, foc, &mut p);
-        if foc {
-            app.fptr = p;
+        if !open {
+            ui.tip(hit, r, label);
         }
-        ui.cv.pop_layer();
-        if !app.search_open {
-            ui.hits.retain(|h| !matches!(h.1, Hit::Field(FieldId::Search) | Hit::FieldClear(FieldId::Search)));
-        }
+        ui.ring(hit, r, 8.0);
+        ui.hit(r, hit);
     }
-    if o < 0.99 && !app.search_open {
-        let r = R::new(right - 34.0, 7.0, 34.0, 34.0);
-        ui.icon_btn(Hit::SearchBtn, r, ic::SEARCH, 15.0, th.text2.fade(1.0 - o), t.search);
-    }
+    // the mark at the left edge glides to the page
+    let sel = items.iter().find(|i| i.0 == app.page).map(|i| i.3 + IH / 2.0).unwrap_or(y0);
+    let my = ui.a.spring(key("navy"), sel, Spring::Snappy);
+    let mh = 16.0 + ((sel - my).abs() * 0.12).min(14.0);
+    ui.cv.fill_round(R::new(4.0, my - mh / 2.0, 3.0, mh), 1.5, th.accent);
+    R::new(nw + 4.0, TITLE_H, w - nw - 12.0, h - TITLE_H - 8.0)
 }
 
 // ------------------------------------------------------------------------------------------------ list pages
@@ -218,6 +261,8 @@ fn list_page(ui: &mut Ui, app: &mut App, page: Page, body: R) {
         let o = ui.a.spring_from(key(("cardo", id)), 0.0, if has_card { 100.0 } else { 0.0 }, Spring::Snappy) / 100.0;
         let hh = ui.a.spring_from(key(("cardh", id)), 40.0, if has_card { want } else { 40.0 }, Spring::Snappy);
         let r = R::new(col.x, y0 + y, col.w, hh);
+        // a form that goes is gone before the rows arrive in its place
+        let o = if has_card { o } else { o.max(0.0).powi(3) };
         ui.cv.push_opacity(o.clamp(0.0, 1.0));
         ui.dead = !has_card || !live;
         card::draw(ui, app, id, r);
@@ -241,6 +286,7 @@ fn list_page(ui: &mut Ui, app: &mut App, page: Page, body: R) {
     }
     let pos = model::line_positions(&app.infos);
     let one = groups.len() == 1 && page != Page::Now;
+    let mut in_hand = None;
     for (gi, (label, ids)) in groups.iter().enumerate() {
         if !(label.is_empty() || (one && page == Page::Later)) {
             let gy = ui.a.spring(key(("gy", page, label)), y, Spring::Snappy);
@@ -265,15 +311,29 @@ fn list_page(ui: &mut Ui, app: &mut App, page: Page, body: R) {
             if let Some(Drag::Row { id: d, dy, y: py, moved: true, .. }) = &app.drag
                 && d == id
             {
-                ry = py - dy - y0;
+                // it never leaves the list, however far the pointer goes
+                ry = (py - dy).min(view.b() - hh - 4.0).max(view.y + 4.0) - y0;
                 ui.a.snap(key(("ry", page, id)), ry);
                 lifted = 1.0;
             }
             let lift = ui.a.fade(key(("lift", id)), lifted > 0.0, NORMAL, NORMAL);
             let r = R::new(col.x, y0 + ry, col.w, hh);
             let gap = if card_like(st) { 8.0 } else { 2.0 };
+            // a row just opened: scroll as far as its details need, never past its own top
+            if open && app.show_open {
+                app.show_open = false;
+                let need = (y + want + 12.0 - view.h).min(y - 8.0);
+                if need > app.scroll[pi] {
+                    app.scroll[pi] = need;
+                    app.scroll_max[pi] = app.scroll_max[pi].max(need);
+                }
+            }
             y += want + gap;
-            if r.intersects(&view) {
+            if lifted > 0.0 {
+                // the row in the hand is drawn over all others, after them
+                app.rects.insert(*id, r);
+                in_hand = Some((i, st, r, base, lift));
+            } else if r.intersects(&view) {
                 if live {
                     app.rects.insert(*id, r.shift(ui.shift.0, 0.0));
                 }
@@ -286,6 +346,9 @@ fn list_page(ui: &mut Ui, app: &mut App, page: Page, body: R) {
             }
         }
         y += 6.0;
+    }
+    if let Some((i, st, r, base, lift)) = in_hand {
+        row(ui, app, page, &i, st, r, base, pos.get(&i.id).copied(), lift);
     }
     ui.cv.unclip();
     ui.hit_clip = None;
@@ -532,7 +595,8 @@ fn row(ui: &mut Ui, app: &mut App, page: Page, i: &DownloadInfo, st: RowState, r
         ui.cv.fill_round(r, 12.0, th.card.mix(th.card_hi, hv2).fade(raised));
         ui.cv.stroke_round(r, 12.0, th.line.mix(th.line2, hv2 * 0.5).fade(raised), ui.cv.hair().max(0.8));
     }
-    ui.cv.fill_round(r, 12.0, th.row_hi.fade(hv2 * (1.0 - raised) + 0.6 * pr));
+    ui.cv.fill_round(r, 12.0, th.row_hi.fade(hv2 * (1.0 - raised)));
+    ui.cv.fill_round(r, 12.0, th.text.a(0.055 * pr));
     if sel > 0.01 {
         ui.cv.fill_round(r, 12.0, th.row_sel.fade(sel * if app.sel.len() > 1 { 1.0 } else { 1.0 - 0.75 * open }));
     }
@@ -610,16 +674,14 @@ fn row(ui: &mut Ui, app: &mut App, page: Page, i: &DownloadInfo, st: RowState, r
             xr = b.x - 18.0;
         }
         ui.name(&name, R::new(x0, r.y + 7.0, xr - x0, 21.0), 14.0, 500, if st == RowState::Missing { th.text2 } else { th.text }, &marks, th.accent);
-        let s = model::still_text(i, st, app.lang, line, &app.settings.schedule, app.later_running);
+        let mut s = model::still_text(i, st, app.lang, line, &app.settings.schedule, app.later_running);
+        if i.source.kind == rdm_core::SourceKind::Agent && !model::finished(st) {
+            // the name keeps its own direction inside a Persian line
+            s = format!("{s}{}{} \u{2068}{}\u{2069}", fmt::sep(app.lang), ui.tr.src_agent, i.source.by.as_deref().unwrap_or("AI"));
+        }
         let c = if st == RowState::Failed { th.bad_text } else { th.text3 };
         let sr = R::new(x0, r.y + 28.0, xr - x0, 18.0);
         ui.swap(key(("rs", id)), &s, sr, s2, 400, Align::Left, c);
-        let used = ui.cv.measure(&s, s2, 400);
-        if i.source.kind == rdm_core::SourceKind::Agent && !model::finished(st) {
-            let by = format!("{} {}", ui.tr.src_agent, i.source.by.as_deref().unwrap_or("AI"));
-            let by = format!("{}{by}", fmt::sep(app.lang));
-            ui.cv.text(&by, R::new(x0 + used, sr.y, (xr - x0 - used).max(0.0), sr.h), s2, 400, Align::Left, th.text3);
-        }
     }
     if r.h > base + 2.0 {
         ui.cv.push_opacity(((r.h - base) / 120.0).clamp(0.0, 1.0));
@@ -977,7 +1039,8 @@ fn alarm(ui: &mut Ui, app: &mut App, r: R) {
         let so = ui.a.fade(key(("dayo", k)), sel, NORMAL, NORMAL);
         let bb = b.scale(1.0 - 0.07 * pr);
         let fill = th.track.a(0.55).mix(th.tint_hi.mix(th.accent, on), so);
-        ui.cv.fill_round(bb, d / 2.0, fill.mix(th.line2, hv * 0.25));
+        ui.cv.fill_round(bb, d / 2.0, fill);
+        ui.cv.fill_round(bb, d / 2.0, th.text.a(0.10 * hv));
         ui.cv.text(t.week[k as usize], b, 12.5, 600, Align::Center, th.text2.mix(if s.enabled { th.on_accent } else { th.text }, so));
         ui.tip(h, b, t.week_long[k as usize]);
         ui.ring(h, b, d / 2.0);

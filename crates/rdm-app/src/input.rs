@@ -76,6 +76,26 @@ pub fn press(app: &mut App, hit: Option<Hit>, x: f32, y: f32, m: Mods, double: b
     }
 }
 
+/// A row held at the top or bottom edge of the list scrolls it. True while it scrolls.
+pub fn drag_scroll(app: &mut App, now: f64) -> bool {
+    let Some(Drag::Row { y, moved: true, .. }) = &app.drag else { return false };
+    let y = *y;
+    let Some(v) = app.anchors.get(&(Win::Main, Hit::Scrollbar)).copied() else { return false };
+    const EDGE: f32 = 44.0;
+    let push = if y < v.y + EDGE { (y - v.y - EDGE) / EDGE } else if y > v.b() - EDGE { (y - v.b() + EDGE) / EDGE } else { 0.0 };
+    let p = app.page.index();
+    let dt = (now - app.edge_t).clamp(0.0, 0.05) as f32;
+    app.edge_t = now;
+    let to = (app.scroll[p] + push.clamp(-1.0, 1.0) * 620.0 * dt).clamp(0.0, app.scroll_max[p]);
+    if push == 0.0 || (to - app.scroll[p]).abs() < 0.001 && dt > 0.0 {
+        return false;
+    }
+    app.scroll[p] = to;
+    app.scroll_t = now;
+    drag(app, 0.0, y);
+    true
+}
+
 /// The pointer moved with the button down. True when something follows it.
 pub fn drag(app: &mut App, x: f32, y: f32) -> bool {
     if app.focus.is_some() && app.drag.is_none() {
@@ -156,7 +176,10 @@ pub fn click(app: &mut App, h: Hit, m: Mods, win: Win) {
             let to = if app.page == Page::Settings { app.page_back } else { Page::Settings };
             app.go(to);
         }
-        Hit::SearchBtn => open_search(app),
+        Hit::Nav => {
+            app.prefs.nav_open = !app.prefs.nav_open;
+            app.save_prefs();
+        }
         Hit::FieldClear(f) => {
             if f == FieldId::Search && app.fields.text(f).is_empty() {
                 close_search(app);
@@ -675,12 +698,10 @@ pub fn open_search(app: &mut App) {
     if app.page == Page::Settings {
         app.go(app.page_back);
     }
-    app.search_open = true;
     app.focus_field(FieldId::Search);
 }
 
 pub fn close_search(app: &mut App) {
-    app.search_open = false;
     if app.focus == Some(FieldId::Search) {
         app.focus = None;
     }
@@ -828,7 +849,7 @@ pub fn key(app: &mut App, k: u16, m: Mods, win: Win) -> bool {
                 app.open_row(None);
             } else if !app.sel.is_empty() {
                 app.sel.clear();
-            } else if app.search_open {
+            } else if !app.query().is_empty() {
                 close_search(app);
             } else if app.page == Page::Settings {
                 app.go(app.page_back);

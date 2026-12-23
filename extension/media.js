@@ -806,7 +806,9 @@
     const x = rtl
       ? Math.max(6, Math.min(vw - w - 6, r.left + 10))
       : Math.max(6, Math.min(vw - w - 6, r.right - w - 10));
-    const y = !opts.fullscreen && r.top >= 40
+    // On a video the button lies inside its corner: the way to it never leaves the video. A sound player is too low for
+    // that, so there it stands above.
+    const y = opts.audio && !opts.fullscreen && r.top >= 40
       ? Math.max(6, Math.min(vh - 40, r.top - 34))
       : Math.max(6, Math.min(vh - 40, r.top + 10));
     return { x: Math.round(x), y: Math.round(y) };

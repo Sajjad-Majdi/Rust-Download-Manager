@@ -16,7 +16,8 @@ pub fn ghosts(ui: &mut Ui, app: &App) {
     let th = ui.th.clone();
     let goal = app.anchors.get(&(Win::Main, Hit::Tab(Page::Finished))).copied().unwrap_or(R::new(200.0, 8.0, 80.0, 32.0));
     for g in &app.ghosts {
-        let dur = if g.done && !anim::reduced() { 0.55 } else { 0.22 };
+        // a removed row is gone before the next one slides into its place
+        let dur = if g.done && !anim::reduced() { 0.55 } else { 0.1 };
         let t = (ui.a.since(g.t0, dur) / dur).clamp(0.0, 1.0);
         if t >= 1.0 {
             continue;
@@ -45,7 +46,8 @@ pub fn ghosts(ui: &mut Ui, app: &App) {
 }
 
 /// Several selected rows: what can be done with all of them.
-pub fn bar(ui: &mut Ui, app: &mut App, w: f32, h: f32) {
+pub fn bar(ui: &mut Ui, app: &mut App, c: R) {
+    let (w, h) = (c.w, c.b());
     let on = app.sel.len() > 1 && app.page != Page::Settings;
     let o = ui.a.spring(key("bar"), if on { 100.0 } else { 0.0 }, Spring::Snappy) / 100.0;
     if o < 0.02 {
@@ -64,7 +66,7 @@ pub fn bar(ui: &mut Ui, app: &mut App, w: f32, h: f32) {
     let labels = full < w - 32.0;
     let bw = if labels { full } else { nw + 84.0 + acts.len() as f32 * 38.0 };
     let bw = ui.a.spring(key("barw"), bw, Spring::Snappy).min(w - 24.0);
-    let r = R::new((w - bw) / 2.0, h - 62.0 + 40.0 * (1.0 - o), bw, 46.0);
+    let r = R::new(c.cx() - bw / 2.0, h - 62.0 + 40.0 * (1.0 - o), bw, 46.0);
     ui.cv.push_opacity(o.clamp(0.0, 1.0));
     ui.cv.shadow(r, 14.0, 5.0, 18.0, if th.dark { 0.45 } else { 0.20 });
     ui.cv.fill_round(r, 14.0, th.raised);
@@ -93,7 +95,8 @@ pub fn bar(ui: &mut Ui, app: &mut App, w: f32, h: f32) {
     ui.cv.pop_layer();
 }
 
-pub fn toast(ui: &mut Ui, app: &mut App, w: f32, h: f32) {
+pub fn toast(ui: &mut Ui, app: &mut App, c: R) {
+    let (w, h) = (c.w, c.b());
     let Some(t) = app.toast.as_ref() else { return };
     let (text, undo, bad, t0, dur, leaving) = (t.text.clone(), t.undo, t.bad, t.t0, t.dur, t.leave);
     let th = ui.th.clone();
@@ -111,7 +114,7 @@ pub fn toast(ui: &mut Ui, app: &mut App, w: f32, h: f32) {
     let s = ui.middle(&text, max.min(520.0), 13.0, 500);
     let tw = ui.cv.measure(&s, 13.0, 500);
     let bw = tw + 36.0 + if undo { uw + 6.0 } else { 0.0 } + if bad { 26.0 } else { 0.0 };
-    let r = R::new((w - bw) / 2.0, h - 62.0 - up + 26.0 * (1.0 - k), bw, 44.0);
+    let r = R::new(c.cx() - bw / 2.0, h - 62.0 - up + 26.0 * (1.0 - k), bw, 44.0);
     ui.cv.push_opacity(k);
     ui.cv.shadow(r, 12.0, 5.0, 16.0, if th.dark { 0.45 } else { 0.18 });
     ui.cv.fill_round(r, 12.0, if bad { th.bad_bg } else { th.raised });
@@ -335,6 +338,8 @@ pub fn tooltip(ui: &mut Ui, w: f32, h: f32) {
     if y + 26.0 > h - 4.0 {
         y = r.y - 32.0;
     }
+    // the closed side bar: the name stands beside its icon
+    let (x, y) = if r.r() <= crate::view::NAV_W && r.y >= TITLE_H { (r.r() + 8.0, r.cy() - 13.0) } else { (x, y) };
     let b = R::new(x, y + 3.0 * (1.0 - k), tw, 26.0);
     ui.cv.shadow(b, 7.0, 2.0, 8.0, 0.18 * k);
     ui.cv.fill_round(b, 7.0, th.raised.fade(k));

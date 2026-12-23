@@ -230,6 +230,8 @@ pub struct App {
     theme_from: Theme,
     theme_t0: f64,
     pub page: Page,
+    /// The pages on the screen, the current one last (two while they slide).
+    pub shown: Vec<Page>,
     /// The page to go back to from the settings.
     pub page_back: Page,
     pub section: u8,
@@ -247,6 +249,10 @@ pub struct App {
     pub scroll: [f32; 4],
     pub scroll_max: [f32; 4],
     pub scroll_t: f64,
+    /// The row that was just opened still has to be scrolled into view.
+    pub show_open: bool,
+    /// Last frame of a drag that scrolls the list at its edge.
+    pub edge_t: f64,
     pub drag: Option<Drag>,
     pub popup: Option<Popup>,
     pub card: Option<Card>,
@@ -256,7 +262,6 @@ pub struct App {
     pub toast: Option<Toast>,
     pub undo: Vec<DownloadId>,
     pub ghosts: Vec<Ghost>,
-    pub search_open: bool,
     pub proxy_test: Option<(u64, Option<Result<u64, String>>)>,
     pub proxy_kind: u8,
     pub drop_on: bool,
@@ -308,6 +313,7 @@ impl App {
             theme,
             theme_t0: f64::MIN,
             page: Page::Now,
+            shown: Vec::new(),
             page_back: Page::Now,
             section: 0,
             ext_browser: 0,
@@ -322,6 +328,8 @@ impl App {
             scroll: [0.0; 4],
             scroll_max: [0.0; 4],
             scroll_t: f64::MIN,
+            show_open: false,
+            edge_t: 0.0,
             drag: None,
             popup: None,
             card: None,
@@ -331,7 +339,6 @@ impl App {
             toast: None,
             undo: vec![],
             ghosts: vec![],
-            search_open: false,
             proxy_test: None,
             proxy_kind: 0,
             drop_on: false,
@@ -360,7 +367,7 @@ impl App {
 
     /// The colours of this moment (they blend after a change); true while they still move.
     pub fn theme_now(&self, now: f64) -> (Theme, bool) {
-        let t = ((now - self.theme_t0) / 0.35) as f32;
+        let t = ((now - self.theme_t0) / 0.24) as f32;
         if t >= 1.0 { (self.theme.clone(), false) } else { (self.theme_from.mix(&self.theme, anim::ease(anim::Ease::InOut, t)), true) }
     }
 
@@ -433,7 +440,7 @@ impl App {
     }
 
     pub fn query(&self) -> String {
-        if self.search_open { self.fields.text(FieldId::Search).trim().to_string() } else { String::new() }
+        self.fields.text(FieldId::Search).trim().to_string()
     }
 
     pub fn matches(&self, i: &DownloadInfo) -> Option<Vec<(usize, usize)>> {
@@ -520,6 +527,7 @@ impl App {
             self.focus = None;
         }
         self.open = id;
+        self.show_open = id.is_some();
         if let Some(i) = id.and_then(|id| self.info(id)).cloned() {
             self.fields.set(FieldId::DetName, &model::display_name(&i));
             self.fields.set(FieldId::DetLink, &i.url);
@@ -730,7 +738,7 @@ impl App {
             Act::ToNow => (ic::PLAY, t.to_now, ""),
             Act::First => (ic::TOP, t.first, "Alt+Home"),
             Act::Last => (ic::BOTTOM, t.last, "Alt+End"),
-            Act::Remove => (ic::TRASH, t.remove, "Del"),
+            Act::Remove => (ic::TAKE_OUT, t.remove, "Del"),
             Act::RemoveFile => (ic::TRASH, t.remove_file, "Shift+Del"),
         }
     }
@@ -1003,7 +1011,15 @@ impl App {
                     c.named = true;
                 }
             }
-            FieldId::Search => self.scroll = [0.0; 4],
+            FieldId::Search => {
+                self.scroll = [0.0; 4];
+                // typing in the search leads back to the list
+                if self.page == Page::Settings && !self.query().is_empty() {
+                    let (f, back) = (self.focus, self.page_back);
+                    self.go(back);
+                    self.focus = f;
+                }
+            }
             _ => {}
         }
     }
