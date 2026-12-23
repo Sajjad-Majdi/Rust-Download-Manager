@@ -183,6 +183,7 @@ pub fn click(app: &mut App, h: Hit, m: Mods, win: Win) {
         Hit::WinMax => app.out.push(Out::MaxToggle),
         Hit::WinClose => app.out.push(Out::Close),
         Hit::Tab(p) => app.go(p),
+        Hit::NewVersion => app.show_update(),
         Hit::Gear => {
             let to = if app.page == Page::Settings { app.page_back } else { Page::Settings };
             app.go(to);
@@ -560,6 +561,7 @@ fn set(app: &mut App, s: Set, h: Hit, win: Win) {
             }
         }
         Set::ProxyTest => app.test_proxy(),
+        Set::Update => app.update_btn(),
         Set::Log => {
             let p = app.be.log_path();
             app.sys.open(&p);

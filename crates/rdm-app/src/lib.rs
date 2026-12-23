@@ -22,6 +22,7 @@ pub mod theme;
 pub mod tray_view;
 pub mod trayicon;
 pub mod ui;
+pub mod update;
 pub mod view;
 pub mod win;
 pub mod winsys;

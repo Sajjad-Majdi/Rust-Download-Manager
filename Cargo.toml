@@ -3,7 +3,7 @@ resolver = "3"
 members = ["crates/rdm-core", "crates/rdm-cli", "crates/rdm-control", "crates/rdm-ipc", "crates/rdm-host", "crates/rdm-app"]
 
 [workspace.package]
-version = "0.2.9"
+version = "1.0.0"
 edition = "2024"
 repository = "https://github.com/Sajjad-Majdi/Rust-Download-Manager"
 

@@ -43,6 +43,7 @@ VIAddVersionKey "LegalCopyright" "RDM contributors"
 
 !include "MUI2.nsh"
 !include "LogicLib.nsh"
+!include "FileFunc.nsh"
 
 !define MUI_ICON "..\crates\rdm-app\assets\rdm.ico"
 !define MUI_UNICON "..\crates\rdm-app\assets\rdm.ico"
@@ -163,6 +164,14 @@ Section "RDM" Main
   WriteRegDWORD HKCU "${UNINST_KEY}" "NoRepair" 1
   SectionGetSize ${Main} $0
   WriteRegDWORD HKCU "${UNINST_KEY}" "EstimatedSize" $0
+
+  ; Started by RDM itself to update it: open the new one.
+  ${GetParameters} $0
+  ClearErrors
+  ${GetOptions} $0 "/UPDATE" $1
+  ${IfNot} ${Errors}
+    Exec '"$INSTDIR\${EXE}"'
+  ${EndIf}
 SectionEnd
 
 ; Push haystack, push needle, Call StrContains, Pop result ("" = not found).

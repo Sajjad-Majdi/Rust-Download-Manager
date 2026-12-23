@@ -102,6 +102,18 @@ strings! {
     starts_at: "Starts", "شروع";
     file_missing: "File is gone", "فایل پیدا نشد";
     left_part: "left", "مانده";
+    average: "average speed", "میانگین سرعت";
+    took: "download time", "مدت دانلود";
+    version: "Version", "نسخه";
+    up_check: "Check for updates", "بررسی به‌روزرسانی";
+    up_checking: "Checking", "در حال بررسی";
+    up_newest: "This is the newest version", "این آخرین نسخه است";
+    up_unreachable: "Update server not reached", "سرور به‌روزرسانی در دسترس نیست";
+    up_ready: "is ready", "آماده است";
+    up_get: "Update", "به‌روزرسانی";
+    up_getting: "Downloading the update", "در حال دانلود به‌روزرسانی";
+    up_installing: "Installing, RDM starts again", "در حال نصب، RDM دوباره باز می‌شود";
+    up_failed: "The update did not work", "به‌روزرسانی انجام نشد";
     by: "by", "افزوده";
     of: "of", "از";
     try_word: "Try", "تلاش";

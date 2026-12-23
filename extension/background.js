@@ -159,7 +159,38 @@ function sendOnAuxPort(message, waitMs) {
   });
 }
 
+let nativeBusy = 0; // questions to RDM that are not answered yet
+let nativeAt = 0; // when the last one ended
+
 async function nativeCall(message, waitMs) {
+  nativeBusy++;
+  try {
+    return await nativeAsk(message, waitMs);
+  } finally {
+    nativeBusy--;
+    nativeAt = Date.now();
+  }
+}
+
+// An update of RDM also puts the new files of this extension in place, and the browser reads them only on a reload.
+// Once per version, and only while nothing is under way.
+let reloadTimer = 0;
+function reloadWhenNew() {
+  const num = (v) => String(v || "").split(".").map((n) => parseInt(n, 10) || 0);
+  const [a, b] = [num(rdmVersion), num(chrome.runtime.getManifest?.().version)];
+  const newer = a[0] - b[0] || (a[1] || 0) - (b[1] || 0) || (a[2] || 0) - (b[2] || 0);
+  if (newer <= 0 || reloadTimer || typeof chrome.runtime.reload !== "function") return;
+  reloadTimer = setTimeout(async () => {
+    reloadTimer = 0;
+    if (nativeBusy || Date.now() - nativeAt < 3000) return reloadWhenNew();
+    const { reloadedFor } = await chrome.storage.local.get({ reloadedFor: "" });
+    if (reloadedFor === rdmVersion) return;
+    await chrome.storage.local.set({ reloadedFor: rdmVersion });
+    chrome.runtime.reload();
+  }, 4000);
+}
+
+async function nativeAsk(message, waitMs) {
   const mayStart = message && message.type !== "ping";
 
   // Serialize cold-start so concurrent requests NEVER spawn multiple RDM instances (F-14).
@@ -249,7 +280,10 @@ function recordPingData(reply) {
     rdmFeatures = new Set();
     rdmFeaturesKnown = true;
   }
-  if (d.version != null) rdmVersion = String(d.version);
+  if (d.version != null) {
+    rdmVersion = String(d.version);
+    reloadWhenNew();
+  }
   if (d.protocol != null) rdmProtocol = Number(d.protocol);
   flushSession();
   if (rdmFeatures.has("catch_settings") && Date.now() - catchSettingsSyncedAt > 10000) {

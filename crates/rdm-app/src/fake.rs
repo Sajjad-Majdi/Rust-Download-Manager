@@ -231,6 +231,8 @@ impl Backend for FakeBackend {
         self.0.borrow_mut().probes.push((req, tag));
     }
     fn test_proxy(&self, _proxy: ProxyConfig, _tag: u64) {}
+    fn check_update(&self) {}
+    fn get_update(&self, _offer: crate::update::Offer) {}
     fn log_path(&self) -> PathBuf {
         PathBuf::from("engine.log")
     }
@@ -315,6 +317,7 @@ pub fn info(id: u64, name: &str, cat: &str, total: Option<u64>, done: u64, statu
         speed_limit: 0,
         added_at: chrono::Local::now().timestamp() - 3600,
         completed_at: None,
+        active_ms: 0,
     }
 }
 
@@ -386,7 +389,7 @@ pub fn sample() -> Vec<DownloadInfo> {
     v.push(l2);
     // history
     let fin = [
-        (20, "Rust Taskbar setup 0.4.19.exe", "program", 3 * MB, now - 1200, false, Some(true)),
+        (20, "Rust Taskbar setup 0.4.19.exe", "program", 3 * MB, now - 1200, false, Some(true)), // time not known
         (21, "Vazirmatn-v33.003.zip", "archive", 31 * MB, now - 5400, false, None),
         (22, "سخنرانی کامل.mp3", "music", 64 * MB, now - 86_400 - 3600, false, None),
         (23, "wallpaper-isfahan-8k.jpg", "image", 22 * MB, now - 86_400 * 3, false, None),
@@ -397,6 +400,7 @@ pub fn sample() -> Vec<DownloadInfo> {
         let mut i = info(id, n, cat, Some(size), size, Status::Completed);
         i.completed_at = Some(at);
         i.added_at = at - 300;
+        i.active_ms = if id == 20 { 0 } else { size / (2100 + id * 410) };
         i.file_missing = missing;
         i.checksum_ok = ck;
         if ck.is_some() {

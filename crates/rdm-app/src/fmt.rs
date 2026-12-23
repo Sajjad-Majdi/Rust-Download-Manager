@@ -130,6 +130,15 @@ pub fn eta(secs: u64, lang: Lang) -> String {
     }
 }
 
+/// `3 min 20 s` / `۳ دقیقه و ۲۰ ثانیه`: a time that is over, so to the second under an hour.
+pub fn took(secs: u64, lang: Lang) -> String {
+    let (h, m, s) = (secs / 3600, (secs % 3600) / 60, secs % 60);
+    let names = if lang.fa() { ["ساعت", "دقیقه", "ثانیه"] } else { ["h", "min", "s"] };
+    let (big, small) = if h > 0 { ((h, names[0]), (m, names[1])) } else if m > 0 { ((m, names[1]), (s, names[2])) } else { ((s.max(1), names[2]), (0, "")) };
+    let one = |(n, name): (u64, &str)| format!("{} {name}", int(n as i64, lang));
+    if small.0 == 0 { one(big) } else { format!("{}{}{}", one(big), if lang.fa() { " و " } else { " " }, one(small)) }
+}
+
 /// `02:30` / `۰۲:۳۰`.
 pub fn clock(minutes: i64, lang: Lang) -> String {
     let m = minutes.rem_euclid(24 * 60);

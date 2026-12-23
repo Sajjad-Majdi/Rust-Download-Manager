@@ -10,6 +10,7 @@ use rdm_app::fake::{self, FakeBackend, FakeState, FakeSys};
 use rdm_app::gfx::{Canvas, Dev, Offscreen, save_png};
 use rdm_app::tray_view;
 use rdm_app::ui::{FieldId, Hit, Input, Page};
+use rdm_app::update::{Offer, State};
 use rdm_app::view;
 use rdm_core::DownloadInfo;
 
@@ -139,6 +140,12 @@ fn main() {
         c.caught = links.len() == 1;
         s.what = What::Ask(c.id);
     };
+    let notes = vec!["Average speed and time of each download".to_string(), "Built-in updates".to_string()];
+    let offer = Offer { version: "1.1.0".into(), url: String::new(), size: 1_964_661, sha256: String::new(), notes };
+    go("a-set-version-fa", false, true, fake::sample(), (850.0, 580.0), 1.0, &|s| {
+        s.app.on_update(State::Ready(offer.clone()));
+        s.app.show_update();
+    });
     for (th, dark) in [("light", false), ("dark", true)] {
         go(&format!("1-now-{th}"), dark, false, fake::sample(), big, 1.0, &|_| {});
         go(&format!("1-now-icons-{th}"), dark, false, fake::sample(), big, 1.0, &|s| {
@@ -190,6 +197,12 @@ fn main() {
             go(&format!("a-set-{n}-{th}"), dark, false, fake::sample(), big, 1.0, &|s| {
                 s.app.go(Page::Settings);
                 s.app.section = k;
+            });
+        }
+        for (n, st) in [("quiet", State::Quiet), ("newest", State::Newest), ("ready", State::Ready(offer.clone())), ("getting", State::Getting(offer.clone(), 0.45))] {
+            go(&format!("a-set-version-{n}-{th}"), dark, false, fake::sample(), (850.0, 580.0), 1.0, &|s| {
+                s.app.on_update(st.clone());
+                s.app.show_update();
             });
         }
         go(&format!("a-set-agents-long-{th}"), dark, false, fake::sample(), (1040.0, 1240.0), 1.0, &|s| {

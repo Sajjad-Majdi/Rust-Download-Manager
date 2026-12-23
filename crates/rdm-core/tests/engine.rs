@@ -165,13 +165,15 @@ async fn pause_and_resume() {
     let data = body(4 * MB, 8);
     let srv = TestServer::start(data.clone(), Opts { throttle_bps: 1_000_000, ..Default::default() }).await;
     let e = engine(&root, |s| s.connections = 2);
+    let began = std::time::Instant::now();
     let id = e.add(AddRequest::new(srv.url("/p.bin"))).unwrap();
     wait_for(&e, id, 10, |i| i.downloaded > 600_000).await;
     e.pause(id).unwrap();
     let paused = wait_for(&e, id, 10, |i| i.status == Status::Paused).await;
-    tokio::time::sleep(Duration::from_millis(300)).await;
+    tokio::time::sleep(Duration::from_millis(700)).await;
     let still = e.get(id).unwrap();
     assert_eq!(still.downloaded, paused.downloaded, "no progress while paused");
+    assert_eq!(still.active_ms, paused.active_ms, "a pause is no download time");
     assert!(still.downloaded > 0 && still.downloaded < data.len() as u64);
 
     // Keep a throttle: on loopback an unthrottled server pushes whole ranges
@@ -181,6 +183,9 @@ async fn pause_and_resume() {
     let info = wait_for(&e, id, 20, done).await;
     assert_eq!(info.status, Status::Completed, "{:?}", info.error);
     assert_eq!(read(&info), data);
+    let wall = began.elapsed().as_millis() as u64;
+    assert!(info.active_ms > paused.active_ms && info.active_ms + 650 < wall, "{} of {wall} ms", info.active_ms);
+    assert!(info.average_speed().unwrap() > 100_000.0);
     assert!(srv.sent() < data.len() as u64 * 13 / 10, "re-downloaded too much: {}", srv.sent());
     e.shutdown().await;
 }

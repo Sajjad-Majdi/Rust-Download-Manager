@@ -7,12 +7,14 @@ use std::sync::{Arc, Mutex};
 use rdm_core::{AddRequest, DownloadId, DownloadInfo, Engine, FileProbe, Lane, ProxyConfig, Queue, QueueId, QueueState, Route, Settings};
 
 use crate::api::Backend;
+use crate::update;
 
 /// Things for the UI thread; `wake` posts a message to the main window.
 pub enum Letter {
     Probe(u64, Result<FileProbe, String>),
     ProxyTest(u64, Result<u64, String>),
     Moved(Result<(), String>),
+    Update(crate::update::State),
     Ask(rdm_control::Ask, tokio::sync::oneshot::Sender<rdm_control::Answer>),
     Show,
     Quit,
@@ -165,6 +167,34 @@ impl Backend for EngineBackend {
             mail.send(Letter::ProxyTest(tag, r));
         });
     }
+    fn check_update(&self) {
+        let (engine, mail) = (self.engine.clone(), self.mail.clone());
+        self.rt.spawn(async move {
+            mail.send(Letter::Update(match update::check(&engine).await {
+                Ok(Some(o)) => update::State::Ready(o),
+                Ok(None) => update::State::Newest,
+                Err(_) => update::State::CheckFailed,
+            }));
+        });
+    }
+    fn get_update(&self, o: update::Offer) {
+        let (engine, mail) = (self.engine.clone(), self.mail.clone());
+        self.rt.spawn(async move {
+            let last = std::sync::atomic::AtomicU32::new(0);
+            let r = update::download(&engine, &o, |p| {
+                // a step of one percent is enough for the eye
+                let n = (p * 100.0) as u32;
+                if last.swap(n, std::sync::atomic::Ordering::Relaxed) != n {
+                    mail.send(Letter::Update(update::State::Getting(o.clone(), p)));
+                }
+            })
+            .await;
+            mail.send(Letter::Update(match r.and_then(|setup| update::install(&setup)) {
+                Ok(()) => update::State::Installing(o),
+                Err(_) => update::State::GetFailed(o),
+            }));
+        });
+    }
     fn log_path(&self) -> PathBuf {
         self.engine.log_path()
     }
@@ -209,6 +239,21 @@ pub fn pump_events(engine: &Engine, rt: &tokio::runtime::Handle, mail: Mail) {
                 Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => mail.send(Letter::Event(rdm_core::Event::Progress)),
                 Err(_) => break,
             }
+        }
+    });
+}
+
+/// Asks for a newer version a while after the start and once a day. Only a found one is shown, silence otherwise.
+pub fn watch_updates(engine: &Engine, rt: &tokio::runtime::Handle, mail: Mail) {
+    let engine = engine.clone();
+    rt.spawn(async move {
+        update::clean();
+        tokio::time::sleep(std::time::Duration::from_secs(20)).await;
+        loop {
+            if let Ok(Some(o)) = update::check(&engine).await {
+                mail.send(Letter::Update(update::State::Ready(o)));
+            }
+            tokio::time::sleep(std::time::Duration::from_secs(24 * 3600)).await;
         }
     });
 }

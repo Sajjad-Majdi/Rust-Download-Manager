@@ -274,11 +274,19 @@ pub struct DownloadInfo {
     pub speed_limit: u64,
     pub added_at: i64,
     pub completed_at: Option<i64>,
+    /// How long it has been downloading, in milliseconds, without waiting and pauses (0 = not known).
+    #[serde(default)]
+    pub active_ms: u64,
 }
 
 impl DownloadInfo {
     pub fn progress(&self) -> Option<f64> {
         self.total.map(|t| if t == 0 { 1.0 } else { self.downloaded as f64 / t as f64 })
+    }
+
+    /// Bytes per second over the whole download.
+    pub fn average_speed(&self) -> Option<f64> {
+        (self.active_ms > 0 && self.downloaded > 0).then(|| self.downloaded as f64 * 1000.0 / self.active_ms as f64)
     }
 }
 

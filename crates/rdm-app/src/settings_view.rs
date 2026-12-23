@@ -163,6 +163,53 @@ fn general(ui: &mut Ui, app: &mut App, p: &mut Pen) {
     sw(ui, p, t.n_finished, Set::NotifyFinished, app.prefs.notify_finished);
     sw(ui, p, t.n_failed, Set::NotifyFailed, app.prefs.notify_failed);
     sw(ui, p, t.n_later, Set::NotifyLater, app.prefs.notify_later);
+    version(ui, app, p);
+}
+
+/// The version of the app in small letters under everything, with the way to a newer one.
+fn version(ui: &mut Ui, app: &App, p: &mut Pen) {
+    use crate::update::{State, VERSION};
+    let t = ui.tr;
+    let th = ui.th.clone();
+    let l = app.lang;
+    let st = &app.update;
+    // the points of a version are no decimal points
+    let digits = |v: &str| v.split('.').map(|n| fmt::digits(n, l)).collect::<Vec<_>>().join(".");
+    p.y += 10.0;
+    let own = format!("RDM {}", digits(VERSION));
+    let (say, c) = match st {
+        State::Quiet => (String::new(), th.text2),
+        State::Checking => (t.up_checking.to_string(), th.text2),
+        State::Newest => (t.up_newest.to_string(), th.good),
+        State::CheckFailed => (t.up_unreachable.to_string(), th.bad_text),
+        State::Ready(o) => (format!("{} {} {}", t.version, digits(&o.version), t.up_ready), th.accent),
+        State::Getting(_, n) => (format!("{} {}", t.up_getting, fmt::percent(*n as f64, l)), th.text2),
+        State::Installing(_) => (t.up_installing.to_string(), th.text2),
+        State::GetFailed(_) => (t.up_failed.to_string(), th.bad_text),
+    };
+    let r = R::new(p.x + 4.0, p.y, p.w - 8.0, 34.0);
+    let (label, kind) = if st.offer().is_some() { (t.up_get, Btn::Primary) } else { (t.up_check, Btn::Plain) };
+    let bw = ui.btn_w(label, 0);
+    let dead = ui.dead;
+    ui.dead |= st.busy();
+    if st.busy() {
+        ui.spinner(r.r() - 17.0, r.cy(), 7.0, th.accent, 2.0);
+    } else {
+        ui.btn(Hit::Set(Set::Update), R::new(r.r() - bw, r.y, bw, r.h), 0, label, kind);
+    }
+    ui.dead = dead;
+    let own_w = ui.cv.measure(&own, 12.5, 500);
+    ui.cv.text(&own, r, 12.5, 500, Align::Left, th.text2);
+    ui.swap(key("upd"), &say, R::new(r.x + own_w + 14.0, r.y, r.w - own_w - bw - 24.0, r.h), 12.5, 500, Align::Left, c);
+    p.y += r.h;
+    // what the newer one brings
+    if let State::Ready(o) = st {
+        for n in &o.notes {
+            ui.cv.circle(r.x + 5.0, p.y + 11.0, 1.8, th.text3);
+            ui.cv.text(n, R::new(r.x + 14.0, p.y, r.w - 14.0, 22.0), 12.5, 400, Align::Left, th.text2);
+            p.y += 22.0;
+        }
+    }
 }
 
 fn downloads(ui: &mut Ui, app: &mut App, p: &mut Pen) {

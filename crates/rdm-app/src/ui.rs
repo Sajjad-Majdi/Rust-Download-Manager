@@ -170,6 +170,7 @@ pub enum Set {
     OpenExt,
     Proxy(u8),
     ProxyTest,
+    Update,
     SmartRoute,
     MinPart,
     NetTries,
@@ -209,6 +210,8 @@ pub enum Hit {
     /// Opens and closes the side bar.
     Nav,
     Gear,
+    /// A newer version is there.
+    NewVersion,
     Field(FieldId),
     FieldClear(FieldId),
     FieldEye(FieldId),

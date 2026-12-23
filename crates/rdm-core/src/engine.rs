@@ -212,6 +212,16 @@ struct Running {
     after_stop: Status,
     remove: Option<bool>,
     handle: Option<JoinHandle<()>>,
+    /// Up to here its time is in `Record::active_ms`.
+    counted: Instant,
+}
+
+/// The time since `counted`. A longer step means that the PC slept meanwhile, that is no download time.
+fn count_time(run: &mut Running, active_ms: &mut u64, now: Instant) {
+    let step = now.saturating_duration_since(run.counted);
+    let ms = step.as_millis() as u64;
+    *active_ms += ms.min(5000);
+    run.counted += Duration::from_millis(ms); // what is under a millisecond counts next time
 }
 
 #[derive(Serialize, Deserialize, Default)]
@@ -661,6 +671,7 @@ impl Engine {
             media: req.media,
             added_at: now_ts(),
             completed_at: None,
+            active_ms: 0,
         };
         self.inner.log.write(format!("#{} added {}", id.0, short_url(&rec.url)));
         st.order.push(id);
@@ -1201,6 +1212,26 @@ impl Engine {
             Some(a) => a.get_or_try_init(|| self.ask_server(req)).await.cloned(),
             None => self.ask_server(req).await,
         }
+    }
+
+    /// A small file of the web in memory (RDM's own update), at most `max` bytes, through the app's proxy setting.
+    pub async fn fetch(&self, url: &str, max: u64, progress: impl Fn(u64)) -> std::result::Result<Vec<u8>, String> {
+        let client = self.inner.state.lock().unwrap().client_for(&Route::Default);
+        let limit = Duration::from_secs(30);
+        let late = |_| "no answer".to_string();
+        let mut r = tokio::time::timeout(limit, client.get(url).send()).await.map_err(late)?.map_err(|e| e.to_string())?;
+        if !r.status().is_success() {
+            return Err(format!("the server answered {}", r.status().as_u16()));
+        }
+        let mut data = Vec::new();
+        while let Some(part) = tokio::time::timeout(limit, r.chunk()).await.map_err(late)?.map_err(|e| e.to_string())? {
+            if (data.len() + part.len()) as u64 > max {
+                return Err("the answer is too large".into());
+            }
+            data.extend_from_slice(&part);
+            progress(data.len() as u64);
+        }
+        Ok(data)
     }
 
     /// Asks the servers about these links in the background, a few at a time. A newer call replaces the older one.
@@ -1747,6 +1778,7 @@ impl Item {
             speed_limit: r.speed_limit,
             added_at: r.added_at,
             completed_at: r.completed_at,
+            active_ms: r.active_ms,
         }
     }
 }
@@ -1887,7 +1919,7 @@ impl Inner {
             let outcome = download::run(job).await;
             inner.finish(id, outcome);
         });
-        item.run = Some(Running { cancel, live, limiter, after_stop: Status::Paused, remove: None, handle: Some(handle) });
+        item.run = Some(Running { cancel, live, limiter, after_stop: Status::Paused, remove: None, handle: Some(handle), counted: Instant::now() });
         st.dirty = true;
         self.emit(Event::Changed(id));
     }
@@ -1896,7 +1928,8 @@ impl Inner {
         let mut st = self.state.lock().unwrap();
         let settings = st.settings.clone();
         let Some(item) = st.items.get_mut(&id) else { return };
-        let Some(run) = item.run.take() else { return };
+        let Some(mut run) = item.run.take() else { return };
+        count_time(&mut run, &mut item.rec.active_ms, Instant::now());
         item.speed = 0.0;
         if let Some(delete_file) = run.remove {
             self.take_out(&mut st, id, delete_file);
@@ -2057,8 +2090,9 @@ impl Inner {
         if tick {
             let now = Instant::now();
             for item in st.items.values_mut() {
-                let Some(run) = &item.run else { continue };
+                let Some(run) = &mut item.run else { continue };
                 any_running = true;
+                count_time(run, &mut item.rec.active_ms, now);
                 let bytes = run.live.downloaded.load(Ordering::Relaxed);
                 let dt = now.duration_since(item.last_at).as_secs_f64();
                 if dt > 0.05 {

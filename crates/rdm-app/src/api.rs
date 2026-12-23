@@ -41,6 +41,10 @@ pub trait Backend {
     fn probe(&self, req: AddRequest, tag: u64);
     /// Reach a known page through `proxy`; the answer comes back through a `Letter` (backend.rs).
     fn test_proxy(&self, proxy: ProxyConfig, tag: u64);
+    /// Ask for a newer version; the answer comes back through a `Letter`.
+    fn check_update(&self);
+    /// Download that version and start its setup; progress and errors come back through a `Letter`.
+    fn get_update(&self, offer: crate::update::Offer);
     fn log_path(&self) -> PathBuf;
     fn check_files(&self);
 }

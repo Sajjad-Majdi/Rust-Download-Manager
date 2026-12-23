@@ -15,6 +15,7 @@ use crate::i18n::{T, tr};
 use crate::model::{self, RowState, Sort};
 use crate::prefs::Prefs;
 use crate::theme::{self, Theme};
+use crate::update;
 use crate::ui::{Act, FPtr, FieldId, Fields, Hit, Page, ic};
 
 pub const MB: f64 = 1024.0 * 1024.0;
@@ -286,6 +287,7 @@ pub struct App {
     pub undo: Vec<DownloadId>,
     pub ghosts: Vec<Ghost>,
     pub proxy_test: Option<(u64, Option<Result<u64, String>>)>,
+    pub update: update::State,
     pub proxy_kind: u8,
     pub drop_on: bool,
     /// A link in the clipboard that is not in the list yet.
@@ -370,6 +372,7 @@ impl App {
             undo: vec![],
             ghosts: vec![],
             proxy_test: None,
+            update: update::State::Quiet,
             proxy_kind: 0,
             drop_on: false,
             clip: None,
@@ -1813,6 +1816,40 @@ impl App {
         self.tags += 1;
         self.proxy_test = Some((self.tags, None));
         self.be.test_proxy(p, self.tags);
+    }
+
+    // ---- a newer RDM
+
+    /// The one button: looks for a newer version, or gets the one that was found.
+    pub fn update_btn(&mut self) {
+        if self.update.busy() {
+            return;
+        }
+        match self.update.offer().cloned() {
+            Some(o) => {
+                self.update = update::State::Getting(o.clone(), 0.0);
+                self.be.get_update(o);
+            }
+            None => {
+                self.update = update::State::Checking;
+                self.be.check_update();
+            }
+        }
+    }
+
+    pub fn on_update(&mut self, s: update::State) {
+        // the daily look does not disturb an update that is under way
+        if matches!(s, update::State::Ready(_)) && matches!(self.update, update::State::Getting(..) | update::State::Installing(_)) {
+            return;
+        }
+        self.update = s;
+    }
+
+    /// From the side bar: the line about the version at the end of the first section.
+    pub fn show_update(&mut self) {
+        self.go(Page::Settings);
+        self.section = 0;
+        self.scroll[3] = 10_000.0; // the page keeps it within its end
     }
 
     pub fn save_agent(&mut self) {

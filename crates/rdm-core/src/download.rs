@@ -146,6 +146,9 @@ pub(crate) struct Record {
     pub speed_limit: u64,
     pub added_at: i64,
     pub completed_at: Option<i64>,
+    /// How long it has been downloading, in milliseconds: only the time it ran, without waiting and pauses.
+    #[serde(default)]
+    pub active_ms: u64,
 }
 
 impl Record {

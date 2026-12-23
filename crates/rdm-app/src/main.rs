@@ -137,6 +137,7 @@ fn main() {
     // the browser bridge's entries point at this install (never from a test copy with its own data folder)
     if std::env::var_os("RDM_DATA").is_none() {
         os::repair_browser_host(&data);
+        rdm_app::backend::watch_updates(&engine, rt.handle(), mail.clone());
     }
     let be = EngineBackend { engine: engine.clone(), rt: rt.handle().clone(), mail: mail.clone() };
     let sys = rdm_app::winsys::WinSys { data_dir: data.clone() };

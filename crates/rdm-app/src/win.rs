@@ -887,6 +887,7 @@ impl Shell {
                         self.app.proxy_test = Some((tag, Some(r)));
                     }
                 }
+                Letter::Update(s) => self.app.on_update(s),
                 Letter::Moved(r) => {
                     refresh = true;
                     if let Err(e) = r {

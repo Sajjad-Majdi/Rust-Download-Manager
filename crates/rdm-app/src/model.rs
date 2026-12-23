@@ -442,8 +442,12 @@ pub fn still_text(i: &DownloadInfo, s: RowState, lang: Lang, line_pos: Option<us
             with(a, size)
         }
         RowState::Done => {
-            let at = i.completed_at.map(|at| fmt::time_of(at, lang));
-            with(size.unwrap_or_else(|| fmt::size(i.downloaded, lang)), at)
+            // size, average speed and the whole time; without them the hour it was finished
+            let a = size.unwrap_or_else(|| fmt::size(i.downloaded, lang));
+            match i.average_speed() {
+                Some(v) => format!("{a} · {} · {}", fmt::speed(v, lang), fmt::took(i.active_ms.div_ceil(1000), lang)),
+                None => with(a, i.completed_at.map(|at| fmt::time_of(at, lang))),
+            }
         }
         RowState::Missing => t.file_missing.to_string(),
         RowState::Connecting => t.connecting.to_string(),
@@ -506,6 +510,7 @@ mod tests {
             speed_limit: 0,
             added_at: 1_765_000_000 + id as i64,
             completed_at: None,
+            active_ms: 0,
         }
     }
 
@@ -643,6 +648,15 @@ mod tests {
         let mut r = info(5, Status::Running);
         r.retry = Some(RetryInfo { attempt: 3, of: 8, in_secs: 8, whole: true });
         assert_eq!(still_text(&r, RowState::Retrying, Lang::En, None, Some(&s), false), "Try 3 of 8 in 8 s");
+        // a finished one: how fast it was and how long it took, when that is known
+        let mut d = info(6, Status::Completed);
+        d.total = Some(140 << 20);
+        d.downloaded = 140 << 20;
+        let plain = still_text(&d, RowState::Done, Lang::En, None, None, false);
+        assert_eq!(plain, "140 MB");
+        d.active_ms = 200_000;
+        assert_eq!(still_text(&d, RowState::Done, Lang::En, None, None, false), "140 MB · 717 KB/s · 3 min 20 s");
+        assert_eq!((fmt::took(3_660, Lang::En), fmt::took(59, Lang::En), fmt::took(120, Lang::En)), ("1 h 1 min".into(), "59 s".into(), "2 min".into()));
         let on = Schedule { enabled: true, ..Schedule::default() };
         w.lane = Lane::Later;
         assert_eq!(still_text(&w, RowState::Later, Lang::En, None, Some(&on), false), "Starts 02:00 · 140 MB");

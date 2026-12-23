@@ -226,6 +226,27 @@ fn nav(ui: &mut Ui, app: &mut App, w: f32, h: f32) -> R {
         ui.ring(hit, r, 8.0);
         ui.hit(r, hit);
     }
+    // a newer version waits over the settings
+    if app.update.offer().is_some() {
+        let r = R::new(4.0, h - 8.0 - IH * 2.0 - 4.0, nw - 8.0, IH);
+        let hit = Hit::NewVersion;
+        let (hv, pr) = ui.hot(hit);
+        let o = ui.a.appear(key("newv"), true, SLOW);
+        ui.cv.fill_round(r, 8.0, th.accent.a((0.12 + 0.08 * hv) * o));
+        let old = ui.cv.push_scale(1.0 - 0.02 * pr, r.cx(), r.cy());
+        ui.cv.glyph(ic::TOP, R::new(r.x, r.y, 40.0, r.h), 16.0, th.accent.fade(o));
+        if names > 0.01 {
+            ui.cv.clip(r);
+            ui.cv.text(t.up_get, R::new(r.x + 42.0, r.y, r.w - 46.0, r.h), 13.5, 600, Align::Left, th.accent.fade(names * o));
+            ui.cv.unclip();
+        }
+        ui.cv.set_transform(old);
+        if !open {
+            ui.tip(hit, r, t.up_get);
+        }
+        ui.ring(hit, r, 8.0);
+        ui.hit(r, hit);
+    }
     // the mark at the left edge glides to the page
     let sel = items.iter().find(|i| i.0 == app.page).map(|i| i.2 + IH / 2.0).unwrap_or(y0);
     let my = ui.a.spring(key("navy"), sel, Spring::Snappy);
@@ -790,8 +811,23 @@ fn row(ui: &mut Ui, app: &mut App, page: Page, i: &DownloadInfo, st: RowState, r
             ui.cv.fill_round(R::new(b.x, b.y, w.max(5.0), b.h), 2.5, th.still);
             xr = b.x - 18.0;
         }
+        // a finished one: how fast it was and how long it took, in two columns; a narrow row says it in its line
+        let speed = i.average_speed().filter(|_| st == RowState::Done && x1 - x0 > 380.0);
+        if let Some(v) = speed {
+            const W: f32 = 118.0;
+            let took = fmt::took(i.active_ms.div_ceil(1000), app.lang);
+            for (n, value, label) in [(2.0, fmt::speed(v, app.lang), ui.tr.average), (1.0, took, ui.tr.took)] {
+                let c = R::new(x1 - W * n, r.y + 7.0, W - 10.0, 21.0);
+                ui.cv.text_num(&value, c, 13.5, 600, Align::Right, th.text);
+                ui.cv.text(label, R { y: r.y + 28.0, h: 18.0, ..c }, 12.0, 400, Align::Right, th.text2);
+            }
+            xr = x1 - W * 2.0 - 8.0;
+        }
         ui.name(&name, R::new(x0, r.y + 7.0, xr - x0, 21.0), 14.0, 500, if st == RowState::Missing { th.text2 } else { th.text }, &marks, th.accent);
-        let mut s = app.still(i, st, line);
+        let mut s = match speed {
+            Some(_) => app.still(&DownloadInfo { active_ms: 0, ..i.clone() }, st, line),
+            None => app.still(i, st, line),
+        };
         if i.source.kind == rdm_core::SourceKind::Agent && !model::finished(st) {
             // the name keeps its own direction inside a Persian line
             s = format!("{s}{}{} \u{2068}{}\u{2069}", fmt::sep(app.lang), ui.tr.src_agent, i.source.by.as_deref().unwrap_or("AI"));
