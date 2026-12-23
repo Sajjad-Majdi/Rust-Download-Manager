@@ -322,7 +322,7 @@ function buildQualityButtons(qs, tab, li, baseTitle) {
         approx: !!q.approx,
         media: q.media || null,
       });
-      const cancelled = res && res.outcome === "declined" && res.reason === "user";
+      const cancelled = res && res.outcome === "declined" && /^(user|cancelled)$/.test(res.reason);
       b.className = res && res.taken ? "sent" : cancelled ? "ghost" : "fail";
       if (!res || (!res.taken && !cancelled)) {
         const msg = replyErrText(res);
@@ -418,7 +418,7 @@ async function media() {
           size: m.size || 0,
           media: mediaHint,
         });
-        const cancelled = r && r.outcome === "declined" && r.reason === "user";
+        const cancelled = r && r.outcome === "declined" && /^(user|cancelled)$/.test(r.reason);
         go.className = r && r.taken ? "sent" : cancelled ? "ghost" : "fail";
         const msg = r && r.taken ? t("sent") : cancelled ? t("cancelled") : replyErrText(r);
         swapText(txt, r && r.taken ? t("sent") : cancelled ? t("cancelled") : t("failed"));
@@ -598,7 +598,7 @@ $("all-links").addEventListener("click", async () => {
     swapText(txt, t("sent"));
     setTimeout(() => window.close(), 600);
   } else {
-    const cancelled = r && r.outcome === "declined" && r.reason === "user";
+    const cancelled = r && r.outcome === "declined" && /^(user|cancelled)$/.test(r.reason);
     b.className = cancelled ? "ghost" : "fail";
     swapText(txt, cancelled ? t("cancelled") : replyErrText(r));
   }

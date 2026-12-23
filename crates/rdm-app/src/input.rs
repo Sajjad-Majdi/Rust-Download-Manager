@@ -394,6 +394,7 @@ fn tray_menu(app: &mut App, what: u8) {
 fn card(app: &mut App, id: u64, c: CardHit, win: Win) {
     let owner = Hit::Card(id, c);
     match c {
+        CardHit::Close if matches!(win, Win::Ask(_)) => app.cancel_ask(id),
         CardHit::Close => app.close_card(),
         CardHit::Start => app.finish_card(id, StartMode::Now),
         CardHit::Queue => {
@@ -843,7 +844,7 @@ pub fn key(app: &mut App, k: u16, m: Mods, win: Win) -> bool {
                 true
             }
             vk::ESCAPE => {
-                app.decline(id);
+                app.cancel_ask(id);
                 true
             }
             _ => false,
@@ -997,7 +998,7 @@ fn field_key(app: &mut App, f: FieldId, k: u16, m: Mods, win: Win) -> bool {
                     app.focus = None;
                 }
                 FieldId::CardName(id) | FieldId::CardLimit(id) | FieldId::CardSum(id) => {
-                    if matches!(win, Win::Ask(_)) { app.decline(id) } else { app.close_card() }
+                    if matches!(win, Win::Ask(_)) { app.cancel_ask(id) } else { app.close_card() }
                 }
                 FieldId::DetName | FieldId::DetLink | FieldId::DetSum => {
                     // what was typed is given up

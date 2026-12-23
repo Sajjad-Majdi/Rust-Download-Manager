@@ -13,7 +13,7 @@ pub enum Letter {
     Probe(u64, Result<FileProbe, String>),
     ProxyTest(u64, Result<u64, String>),
     Moved(Result<(), String>),
-    Ask(rdm_control::Ask, tokio::sync::oneshot::Sender<Vec<AddRequest>>),
+    Ask(rdm_control::Ask, tokio::sync::oneshot::Sender<rdm_control::Answer>),
     Show,
     Quit,
     Event(rdm_core::Event),

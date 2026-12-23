@@ -1,6 +1,8 @@
 //! The add form: everything the server said about a link, filled in and ready. It stands where the new row will be;
 //! the browser's question shows the same form in a small window of its own.
 
+use std::path::PathBuf;
+
 use rdm_core::DownloadId;
 
 use crate::anim::{NORMAL, Spring, key};
@@ -85,7 +87,7 @@ pub fn draw(ui: &mut Ui, app: &mut App, id: u64, r: R) {
         }
     }
     let Some(c) = app.card_ref(id) else { return };
-    let (many, more, asking, picked, n, chosen, conns, withdrawn, new_queue, from_browser) = (c.many(), c.more, c.asking(), c.picked(), c.links.len(), c.dir.is_some(), c.conns, c.withdrawn.is_some(), c.new_queue, c.from_browser);
+    let (many, more, asking, picked, n, chosen, conns, withdrawn, new_queue, caught) = (c.many(), c.more, c.asking(), c.picked(), c.links.len(), c.dir.is_some(), c.conns, c.withdrawn.is_some(), c.new_queue, c.caught);
     let free = c.free.as_ref().and_then(|f| f.1);
     let size = c.size();
     let failed = c.links.iter().filter(|l| matches!(l.probe, Probe::Failed)).count();
@@ -117,7 +119,7 @@ pub fn draw(ui: &mut Ui, app: &mut App, id: u64, r: R) {
         let n = app.fields.text(FieldId::CardName(id));
         model::cat_of_ext(n.rsplit_once('.').map(|x| x.1).unwrap_or("")).to_string()
     });
-    let close = if ask { 0.0 } else { 40.0 };
+    let close = 40.0;
     tile(ui, id | 1 << 60, R::new(x, y, 40.0, 40.0), if many { "other" } else { &cat }, RowState::Running, 1.0);
     if many {
         let s = format!("{} {}", fmt::int(n as i64, lang), t.links);
@@ -131,9 +133,7 @@ pub fn draw(ui: &mut Ui, app: &mut App, id: u64, r: R) {
     } else {
         field(ui, app, FieldId::CardName(id), R::new(ix, y + 2.0, iw - close, 36.0), FieldOpts { size: 14.5, ..Default::default() });
     }
-    if !ask {
-        ui.icon_btn(Hit::Card(id, CardHit::Close), R::new(x + w - 34.0, y + 3.0, 34.0, 34.0), ic::X, 12.0, th.text2, t.close);
-    }
+    ui.icon_btn(Hit::Card(id, CardHit::Close), R::new(x + w - 34.0, y + 3.0, 34.0, 34.0), ic::X, 12.0, th.text2, if ask { t.cancel } else { t.close });
     y += 40.0;
 
     // what the server says
@@ -236,7 +236,14 @@ pub fn draw(ui: &mut Ui, app: &mut App, id: u64, r: R) {
     label(ui, y, t.folder);
     let fs = free.map(|f| format!("{} {}", fmt::size(f, lang), t.free)).unwrap_or_default();
     let fw = ui.cv.measure(&fs, 12.5, 400) + 14.0;
-    let ds = if many && !chosen && app.settings.sort_by_type { t.by_type.to_string() } else { dir.display().to_string() };
+    // files of one kind all go to one folder: name it; else each kind has its own
+    let mut dirs: Vec<PathBuf> = app.card_ref(id).map(|c| c.links.iter().filter(|l| l.on).filter_map(|l| if let Probe::Ok(p) = &l.probe { Some(p.folder.clone()) } else { None }).collect()).unwrap_or_default();
+    dirs.dedup();
+    let ds = if many && !chosen && app.settings.sort_by_type {
+        if let [one] = &dirs[..] { one.display().to_string() } else { t.by_folder.to_string() }
+    } else {
+        dir.display().to_string()
+    };
     let dw = (iw - fw).max(120.0);
     let ds = ui.middle(&ds, dw - 66.0, 13.0, 400);
     let fh = Hit::Card(id, CardHit::Folder);
@@ -296,7 +303,7 @@ pub fn draw(ui: &mut Ui, app: &mut App, id: u64, r: R) {
     }
 
     // the answer
-    if from_browser {
+    if caught {
         let bw = ui.btn_w(t.to_browser, 0);
         ui.btn(Hit::Card(id, CardHit::ToBrowser), R::new(x - 6.0, by, bw, 36.0), 0, t.to_browser, Btn::Plain);
     } else {
@@ -315,7 +322,7 @@ pub fn draw(ui: &mut Ui, app: &mut App, id: u64, r: R) {
     let bw = ui.btn_w(t.later, 0).max(84.0);
     xr -= bw;
     ui.btn_a(Hit::Card(id, CardHit::Later), R::new(xr, by, bw, 36.0), 0, t.later, Btn::Tonal, dim);
-    if from_browser {
+    if caught {
         xr -= 44.0;
         ui.icon_btn(Hit::Card(id, CardHit::More), R::new(xr, by, 36.0, 36.0), ic::TUNE, 15.0, th.text2, t.more);
     }

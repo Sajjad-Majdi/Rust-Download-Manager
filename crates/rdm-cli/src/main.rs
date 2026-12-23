@@ -102,7 +102,7 @@ fn exit_code(r: &Reply) -> i32 {
         Some(reason::NOT_FOUND) => EXIT_NOT_FOUND,
         Some(reason::TIMEOUT) => EXIT_TIMEOUT,
         Some(reason::NOT_RUNNING) | Some(reason::CLOSING) => EXIT_UNREACHABLE,
-        Some(reason::INVALID) | Some(reason::PROTOCOL) | Some(reason::USER) | Some(reason::UNSUPPORTED)
+        Some(reason::INVALID) | Some(reason::PROTOCOL) | Some(reason::USER) | Some(reason::CANCELLED) | Some(reason::UNSUPPORTED)
         | Some(reason::DISABLED) | Some(reason::BUSY) => EXIT_REFUSED,
         _ => EXIT_FAILED,
     }

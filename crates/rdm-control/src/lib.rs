@@ -37,7 +37,24 @@ pub struct Ask {
 
 /// The user's answer: the downloads to add, as the user set them up
 /// (name, folder, Now or Later). Empty = declined.
-pub type AskAnswer = tokio::sync::oneshot::Receiver<Vec<AddRequest>>;
+pub type AskAnswer = tokio::sync::oneshot::Receiver<Answer>;
+
+/// What the user said in the Add window.
+#[derive(Debug)]
+pub enum Answer {
+    /// Download these.
+    Take(Vec<AddRequest>),
+    /// The browser shall do it.
+    Browser,
+    /// Nobody shall: the browser drops its copy too.
+    Cancel,
+}
+
+impl Answer {
+    fn no(&self) -> Reply {
+        Reply::declined(if matches!(self, Answer::Cancel) { reason::CANCELLED } else { reason::USER })
+    }
+}
 
 /// What the host of the engine can do besides the engine itself.
 pub trait Host: Send + Sync + 'static {
@@ -62,7 +79,7 @@ pub trait Host: Send + Sync + 'static {
 }
 
 /// Waits for the user's answer, or for the sender to give up.
-async fn ask_user(host: &std::sync::Arc<dyn Host>, call: &mut Call, ask: Ask) -> Option<Vec<AddRequest>> {
+async fn ask_user(host: &std::sync::Arc<dyn Host>, call: &mut Call, ask: Ask) -> Option<Answer> {
     let rx = host.ask(ask)?;
     tokio::select! {
         r = rx => r.ok(),
@@ -282,15 +299,18 @@ pub async fn answer(engine: &Engine, host: &std::sync::Arc<dyn Host>, call: Call
             let src = source_of(*source, by.clone());
             tokio::spawn(async move {
                 let mut call = call;
-                let Some(reqs) = ask_user(&host, &mut call, ask).await else {
+                let Some(answer) = ask_user(&host, &mut call, ask).await else {
                     let r = Reply::declined(reason::USER).with_error("nobody to ask: no RDM window");
                     call.answer(r).await;
                     return;
                 };
-                if reqs.is_empty() {
-                    call.answer(Reply::declined(reason::USER)).await;
-                    return;
-                }
+                let reqs = match answer {
+                    Answer::Take(reqs) if !reqs.is_empty() => reqs,
+                    no => {
+                        call.answer(no.no()).await;
+                        return;
+                    }
+                };
                 let mut ids = vec![];
                 let mut errors = vec![];
                 for req in reqs {
@@ -942,7 +962,7 @@ async fn offer(
         };
         match ask_user(host, call, q).await {
             // The user's choices (name, folder, Later) on top of the browser's request.
-            Some(mut reqs) if !reqs.is_empty() => {
+            Some(Answer::Take(mut reqs)) if !reqs.is_empty() => {
                 let chosen = reqs.remove(0);
                 AddRequest {
                     file_name: chosen.file_name.or(base.file_name.clone()),
@@ -956,7 +976,8 @@ async fn offer(
                     ..base
                 }
             }
-            _ => return (Reply::declined(reason::USER), None),
+            Some(no) => return (no.no(), None),
+            None => return (Reply::declined(reason::USER), None),
         }
     } else {
         base

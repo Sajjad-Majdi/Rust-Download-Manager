@@ -62,6 +62,19 @@ test("Step 1: buttonPlace puts the bar on the player's top edge at its right cor
   assert.equal(audio.y, 70, "supports compact <audio> players");
 });
 
+test("Several links: the card stands past the end of the marked text, and names the file types", () => {
+  const box = { left: 100, right: 500, top: 200, bottom: 400 };
+  const size = { w: 210, h: 54, vw: 1280, vh: 720 };
+  assert.deepEqual(RDMMedia.cardPlace(box, { x: 300, y: 395 }, size), { above: false, gap: 16, dx: 95 });
+  assert.equal(RDMMedia.cardPlace(box, { x: 300, y: 205 }, size).above, true, "marked upwards: above it");
+  assert.equal(RDMMedia.cardPlace({ ...box, bottom: 700 }, { x: 300, y: 690 }, size).above, true, "no room below");
+  assert.equal(RDMMedia.cardPlace(box, { x: 5, y: 395 }, size).dx, 12 - 100, "stays in the window");
+  const urls = (...u) => u.map((url) => ({ url }));
+  assert.equal(RDMMedia.linkKinds(urls("https://a.b/x.part01.rar", "https://a.b/x.part02.rar?t=1")), "RAR");
+  assert.equal(RDMMedia.linkKinds(urls("https://a.b/1.zip", "https://a.b/2.zip", "https://a.b/3.pdf", "https://a.b/4.mp4")), "ZIP · PDF +1");
+  assert.equal(RDMMedia.linkKinds(urls("https://www.a.b/get/1", "https://www.a.b/get.php")), "a.b");
+});
+
 test("YouTube: a card's or preview's own video counts, not the page's", () => {
   const link = (href) => ({ getAttribute: () => href });
   const card = { tagName: "DIV", querySelectorAll: () => [link("/watch?v=AAAAAAAAAAA&t=5s"), link("/watch?v=AAAAAAAAAAA")], parentElement: null };

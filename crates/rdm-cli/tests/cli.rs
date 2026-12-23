@@ -27,6 +27,8 @@ impl Rdm {
             // notifications on the tester's screen and never reads the clipboard
             .env("RDM_NO_TRAY", "1")
             .env("RDM_TEST_NO_CLIPBOARD", "1")
+            // the end action of a queue is written here, never done (it put the real laptop to sleep, 2026-12-23)
+            .env("RDM_TEST_POWER_LOG", self.data.with_extension("power.log"))
             .output()
             .expect("rdm runs");
         let text = String::from_utf8_lossy(&out.stdout).to_string();
@@ -197,10 +199,10 @@ fn queues_cli_and_move_and_schedule_work() {
     assert_eq!(v["data"]["queue"]["name"], "Movies");
     let movies_id = v["data"]["queue"]["id"].as_u64().unwrap();
 
-    let (code, v) = rdm.run(&["queue", "set", "Movies", r#"{"max_active":3,"end_action":"sleep"}"#]);
+    let (code, v) = rdm.run(&["queue", "set", "Movies", r#"{"max_active":3,"end_action":"exit"}"#]);
     assert_eq!(code, 0, "{v}");
     assert_eq!(v["data"]["queue"]["max_active"], 3);
-    assert_eq!(v["data"]["queue"]["end_action"], "sleep");
+    assert_eq!(v["data"]["queue"]["end_action"], "exit");
     assert_eq!(v["data"]["queue"]["name"], "Movies");
 
     // `rdm schedule` keeps working on queue 1.

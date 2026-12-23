@@ -98,3 +98,26 @@ fn queues_from_links_to_delete() {
     assert_eq!(app.order().len(), n);
     let _ = std::fs::remove_dir_all(dir);
 }
+
+/// The browser's question can be given up: by its close button and by Esc, and the browser is told to drop it too.
+#[test]
+fn a_question_can_be_cancelled() {
+    let state = Rc::new(RefCell::new(FakeState { list: vec![], settings: fake::settings(), ..Default::default() }));
+    let dir = std::env::temp_dir().join(format!("rdm-ui-cancel-{}", std::process::id()));
+    let _ = std::fs::create_dir_all(&dir);
+    let mut app = App::new(Box::new(FakeBackend(state.clone())), Box::new(FakeSys::default()), dir.clone());
+    for by_key in [false, true] {
+        app.open_ask_local(vec!["https://e.org/1.rar".into(), "https://e.org/2.rar".into()]);
+        let id = app.asks.last().expect("the question").id;
+        if by_key {
+            input::key(&mut app, vk::ESCAPE, Mods::default(), Win::Ask(id));
+        } else {
+            input::click(&mut app, Hit::Card(id, CardHit::Close), Mods::default(), Win::Ask(id));
+        }
+        assert!(matches!(app.ask_answers.pop(), Some((x, rdm_control::Answer::Cancel)) if x == id));
+        assert!(app.asks.last().is_some_and(|c| c.leave.is_some()));
+        app.asks.clear();
+    }
+    assert!(app.infos.is_empty());
+    let _ = std::fs::remove_dir_all(dir);
+}

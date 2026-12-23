@@ -211,6 +211,7 @@ strings! {
     n_failed: "Failed", "ناموفق";
     n_later: "Queue done", "پایان صف";
     dl_folder: "Download folder", "پوشه دانلود";
+    by_folder: "A folder for each type", "پوشه جدا برای هر نوع";
     sort_type: "Sort into folders by type", "پوشه جدا برای هر نوع";
     at_once: "At the same time", "دانلود همزمان";
     per_download: "Connections per download", "اتصال برای هر دانلود";

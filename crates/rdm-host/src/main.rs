@@ -58,7 +58,10 @@ fn main() {
     let mut stdout = std::io::stdout().lock();
     while let Some(msg) = read_message(&mut stdin) {
         let reply = match msg {
-            Ok(bytes) => handle(&bytes, &rdm_ipc::endpoint(), true),
+            Ok(bytes) => {
+                rdm_ipc::allow_foreground();
+                handle(&bytes, &rdm_ipc::endpoint(), true)
+            }
             Err(reply) => reply_value(reply),
         };
         if write_message(&mut stdout, &reply).is_err() {

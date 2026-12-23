@@ -108,9 +108,9 @@
   };
 
   const CSS_TEXT = [
-    ":host { --acc: #05757f; --acch: #02636b; --on: #f4fcfd; --bg: #f4fbfb; --fg: #0a282b; --fg2: #305458; --line: #cee0e3; --hov: #c5e7eb99; --bad: #a72120; --badbg: #fde7e6; --ok: #0b7643; --okbg: #0b76431f; --b1: #fbfefe; --b2: #d3e3e5; --be: #9db7bb; --bh: #ffffff; --k1: #1391a0; --k2: #04626b; --ke: #034a51; --kh: rgba(255, 255, 255, .38); }",
+    ":host { --acc: #05757f; --acch: #02636b; --on: #f4fcfd; --bg: #f4fbfb; --fg: #0a282b; --fg2: #305458; --line: #cee0e3; --hov: #c5e7eb99; --bad: #a72120; --badbg: #fde7e6; --ok: #0b7643; --okbg: #0b76431f; --b1: #fbfefe; --b2: #d3e3e5; --be: #9db7bb; --bh: #ffffff; --s1: #c3d8db; --s2: #aac6ca; --se: #8dabb0; --k1: #1391a0; --k2: #04626b; --ke: #034a51; --kh: rgba(255, 255, 255, .38); }",
     "@media (prefers-color-scheme: dark) {",
-    "  :host { --acc: #4cd1df; --acch: #76e1ed; --on: #001f23; --bg: #1b2e30; --fg: #ebf4f5; --fg2: #aec2c4; --line: #385659; --hov: #1e494e; --bad: #fba29b; --badbg: #3e2423; --ok: #71df9c; --okbg: #71df9c24; --b1: #35494c; --b2: #182629; --be: #0b1517; --bh: rgba(255, 255, 255, .17); --k1: #83e6f1; --k2: #35b5c4; --ke: #1b7f8b; --kh: rgba(255, 255, 255, .6); }",
+    "  :host { --acc: #4cd1df; --acch: #76e1ed; --on: #001f23; --bg: #1b2e30; --fg: #ebf4f5; --fg2: #aec2c4; --line: #385659; --hov: #1e494e; --bad: #fba29b; --badbg: #3e2423; --ok: #71df9c; --okbg: #71df9c24; --b1: #35494c; --b2: #182629; --be: #0b1517; --bh: rgba(255, 255, 255, .17); --s1: #41626a; --s2: #35525a; --se: #6b9098; --k1: #83e6f1; --k2: #35b5c4; --ke: #1b7f8b; --kh: rgba(255, 255, 255, .6); }",
     "}",
     "* { box-sizing: border-box; }",
     ".wrap { font: 500 12.5px/1.3 'Segoe UI Variable Text', 'Segoe UI', Vazirmatn, system-ui, Tahoma, sans-serif; color: var(--fg); position: relative; }",
@@ -136,8 +136,37 @@
     "button.x:active { scale: .9; }",
     "button.x svg { width: 12px; height: 12px; }",
     ".bar.small .lbl:not(.keep), .bar.small .chev { display: none; }",
-    ".bar.free { height: 32px; border-radius: 10px; border-bottom-width: 1px; box-shadow: inset 0 1px 0 var(--bh), 0 6px 18px rgba(0, 20, 23, .34); }",
-    ".bar.on { opacity: 1; translate: 0 0; }",
+    // several links: a small pile of cards that floats beside the marked text
+    ".stack { position: fixed; height: 54px; pointer-events: none; opacity: 0; scale: .94; transition: opacity .14s ease-out, scale .24s cubic-bezier(.2,1.2,.3,1); }",
+    ".stack.on { opacity: 1; scale: 1; pointer-events: auto; }",
+    ".sheet { position: absolute; inset: 0; border-radius: 14px; border: 1px solid var(--se); box-shadow: 0 6px 16px rgba(0, 20, 23, .22); transition: transform .28s cubic-bezier(.2,1.1,.3,1); }",
+    ".sheet.s1 { background: var(--s1); }",
+    ".sheet.s2 { background: var(--s2); }",
+    ".sheet.s1 { transform: translate(14px, 12px) rotate(5deg); }",
+    ".sheet.s2 { transform: translate(-14px, 14px) rotate(-6deg); }",
+    ".stack.on .sheet.s1 { transform: translate(0, 6px) scaleX(.95); }",
+    ".stack.on .sheet.s2 { transform: translate(0, 12px) scaleX(.9); }",
+    ".stack.on:has(.card:hover) .sheet.s1 { transform: translate(5px, 6px) rotate(2.2deg); }",
+    ".stack.on:has(.card:hover) .sheet.s2 { transform: translate(-5px, 9px) rotate(-2.4deg); }",
+    "button.card { all: unset; box-sizing: border-box; position: relative; cursor: pointer; display: flex; align-items: center; gap: 11px; height: 54px; padding: 0 16px 0 7px; border-radius: 14px; white-space: nowrap; color: var(--fg);",
+    "  background: linear-gradient(180deg, var(--b1), var(--b2)); border: 1px solid var(--be); box-shadow: inset 0 1px 0 var(--bh), 0 8px 22px rgba(0, 20, 23, .34); transition: translate .1s; }",
+    ".stack[dir=rtl] button.card { padding: 0 7px 0 16px; }",
+    "button.card:active { translate: 0 2px; }",
+    "button.card:focus-visible { outline: 2px solid var(--acc); outline-offset: 2px; }",
+    "button.card b { display: grid; place-items: center; min-width: 40px; height: 40px; padding: 0 7px; border-radius: 10px; font: 700 20px/1 'Segoe UI Variable Display', 'Segoe UI', Vazirmatn, system-ui, Tahoma, sans-serif; font-variant-numeric: tabular-nums;",
+    "  color: var(--on); background: linear-gradient(180deg, var(--k1), var(--k2)); border: 1px solid var(--ke); box-shadow: inset 0 1px 0 var(--kh); transition: filter .12s; }",
+    "button.card b.long { font-size: 16px; }",
+    "button.card:hover b { filter: brightness(1.07) saturate(1.05); }",
+    "button.card span { display: flex; flex-direction: column; gap: 3px; font: 600 13px/1.2 'Segoe UI Variable Text', 'Segoe UI', Vazirmatn, system-ui, Tahoma, sans-serif; }",
+    "button.card small { font-size: 11px; font-weight: 500; color: var(--fg2); max-width: 170px; overflow: hidden; text-overflow: ellipsis; }",
+    ".stack[dir=rtl] small { text-align: right; }",
+    "button.card svg { width: 17px; height: 17px; flex: none; margin-inline-start: 3px; color: var(--acc); transition: transform .2s ease-out; }",
+    "button.card:hover svg { transform: translateY(2px); }",
+    ".stack button.x { position: absolute; top: -8px; inset-inline-end: -8px; border-radius: 50%; background: var(--b1); border: 1px solid var(--be); box-shadow: 0 2px 6px rgba(0, 20, 23, .28); }",
+    ".stack button.x:hover { background: var(--b2); }",
+    ".stack button.x svg { width: 10px; height: 10px; }",
+    ".mark { position: fixed; box-sizing: border-box; border: 1.5px solid var(--acc); border-radius: 6px; pointer-events: none; animation: markin .16s ease-out both; }",
+    "@keyframes markin { from { opacity: 0; scale: 1.03; } }",
     ".pill svg { width: 15px; height: 15px; flex: none; transition: transform .2s ease-out; }",
     ".pill:hover svg { transform: translateY(1px); }",
     ".pill .chev { width: 11px; height: 11px; opacity: .85; transition: transform .2s ease-out; }",
@@ -1178,7 +1207,7 @@
             if (!host.matches(":hover")) hide(false);
           }
         }, 1100);
-      } else if (reply && reply.outcome === "declined" && reply.reason === "user") {
+      } else if (reply && reply.outcome === "declined" && /^(user|cancelled)$/.test(reply.reason)) {
         b.classList.remove("sending", "sent", "fail");
         sl.textContent = t("cancelled");
         setIcon("go");
@@ -1765,7 +1794,8 @@
   } catch {}
 
   let chipHost = null;
-  let chipBar = null;
+  let chipCard = null;
+  let chipMarks = null;
   let chipLinks = [];
   let chipShown = false;
 
@@ -1773,7 +1803,8 @@
     chipLinks = [];
     if (!chipHost || !chipShown) return;
     chipShown = false;
-    chipBar.classList.remove("on");
+    markLinks(false);
+    chipCard.classList.remove("on");
     setTimeout(() => {
       if (chipShown) return;
       try { if (typeof chipHost.hidePopover === "function") chipHost.hidePopover(); } catch {}
@@ -1782,31 +1813,62 @@
   }
 
   // At the top right corner of the selection, as far as it is on the screen.
-  function placeChip() {
-    if (!chipShown) return;
+  // Where the card stands, from the nearest corner of the marked text: it goes along when the page scrolls.
+  let chipAt = null;
+  let chipPoint = null;
+
+  function selectionBox() {
     const sel = getSelection();
-    if (!sel || !sel.rangeCount || sel.isCollapsed) return hideChip();
-    let left = Infinity, right = -Infinity, top = Infinity, bottom = -Infinity;
+    if (!sel || !sel.rangeCount || sel.isCollapsed) return null;
+    const b = { left: Infinity, right: -Infinity, top: Infinity, bottom: -Infinity };
     const rects = sel.getRangeAt(0).getClientRects();
     for (let i = 0; i < rects.length && i < 4000; i++) {
       const r = rects[i];
       if (r.width < 2 || r.height < 2) continue;
-      top = Math.min(top, r.top);
-      bottom = Math.max(bottom, r.bottom);
-      if (r.bottom < 0 || r.top > innerHeight) continue;
-      left = Math.min(left, r.left);
-      right = Math.max(right, r.right);
+      b.top = Math.min(b.top, r.top);
+      b.bottom = Math.max(b.bottom, r.bottom);
+      b.left = Math.min(b.left, r.left);
+      b.right = Math.max(b.right, r.right);
     }
-    if (right < 0 || bottom < 0 || top > innerHeight) {
-      chipHost.style.visibility = "hidden"; // scrolled away: it comes back with the selection
-      return;
+    return b.right > b.left ? b : null;
+  }
+
+  function placeChip() {
+    if (!chipShown) return;
+    const b = selectionBox();
+    if (!b) return hideChip();
+    markLinks(false);
+    const out = b.right < 0 || b.bottom < 0 || b.top > innerHeight;
+    chipHost.style.visibility = out ? "hidden" : ""; // scrolled away: it comes back with the selection
+    if (out) return;
+    const w = chipCard.offsetWidth || 210;
+    const h = chipCard.offsetHeight || 54;
+    if (!chipAt) chipAt = M.cardPlace(b, chipPoint, { w, h, vw: innerWidth, vh: innerHeight });
+    const y = chipAt.above ? b.top - h - chipAt.gap : b.bottom + chipAt.gap;
+    const x = b.left + chipAt.dx;
+    chipCard.style.left = Math.round(Math.max(12, Math.min(innerWidth - w - 12, x))) + "px";
+    chipCard.style.top = Math.round(Math.max(14, Math.min(innerHeight - h - 20, y))) + "px";
+  }
+
+  // A thin line around every link that is meant, while the pointer is on the card.
+  function markLinks(on) {
+    if (!chipMarks) return;
+    chipMarks.replaceChildren();
+    if (!on) return;
+    const sel = getSelection();
+    if (!sel || !sel.rangeCount) return;
+    let n = 0;
+    for (const a of queryAllDeep("a[href]")) {
+      if (n >= 200) break;
+      if (!markedIn(sel, a)) continue;
+      const r = a.getBoundingClientRect();
+      if (r.width < 4 || r.height < 4 || r.bottom < 0 || r.top > innerHeight || r.right < 0 || r.left > innerWidth) continue;
+      const m = document.createElement("i");
+      m.className = "mark";
+      m.style.cssText = `left:${Math.round(r.left) - 3}px;top:${Math.round(r.top) - 2}px;width:${Math.round(r.width) + 6}px;height:${Math.round(r.height) + 4}px;animation-delay:${Math.min(n, 12) * 14}ms`;
+      chipMarks.append(m);
+      n++;
     }
-    chipHost.style.visibility = "";
-    const w = chipBar.offsetWidth || 190;
-    const h = chipBar.offsetHeight || 32;
-    const x = Math.max(6, Math.min(innerWidth - w - 6, right - w));
-    const y = Math.max(6, Math.min(innerHeight - h - 6, top - h - 4));
-    chipHost.style.transform = `translate(${Math.round(x)}px, ${Math.round(y)}px)`;
   }
 
   function showChip(links) {
@@ -1823,14 +1885,26 @@
       const cr = chipHost.attachShadow({ mode: "closed" });
       const cs = document.createElement("style");
       cs.textContent = CSS_TEXT;
-      chipBar = document.createElement("div");
-      chipBar.className = "bar free";
-      chipBar.dir = fa ? "rtl" : "ltr";
+      chipMarks = document.createElement("div");
+      chipCard = document.createElement("div");
+      chipCard.className = "stack";
+      chipCard.dir = fa ? "rtl" : "ltr";
+      const sheets = ["s2", "s1"].map((n) => {
+        const s = document.createElement("i");
+        s.className = "sheet " + n;
+        return s;
+      });
       const btn = document.createElement("button");
       btn.type = "button";
-      btn.className = "pill";
-      const lbl = document.createElement("span");
-      btn.append(ICONS.dl(), lbl);
+      btn.className = "card";
+      const num = document.createElement("b");
+      const txt = document.createElement("span");
+      const main = document.createElement("span");
+      main.textContent = t("downloadLinks");
+      const kinds = document.createElement("small");
+      kinds.dir = "ltr";
+      txt.append(main, kinds);
+      btn.append(num, txt, ICONS.dl());
       btn.addEventListener("click", async (ev) => {
         ev.preventDefault();
         ev.stopPropagation();
@@ -1839,6 +1913,7 @@
         hideChip();
         const r = await safeSend({ type: "download-links-batch", items: batch, page: location.href });
         if (r && r.ok) showToast(t("sent"), "ok");
+        else if (r && r.outcome === "declined" && /^(user|cancelled)$/.test(r.reason)) showToast(t("cancelled"), "info");
         else showToast(errorText(r), "err");
       });
       const x = document.createElement("button");
@@ -1851,21 +1926,27 @@
         ev.stopPropagation();
         hideChip();
       });
-      chipBar.append(btn, x);
-      // a press on the button must not take the selection away
-      chipBar.addEventListener("mousedown", (ev) => ev.preventDefault());
-      cr.append(cs, chipBar);
-      chipHost._lbl = lbl;
+      btn.addEventListener("mouseenter", () => markLinks(true));
+      btn.addEventListener("mouseleave", () => markLinks(false));
+      chipCard.append(...sheets, btn, x);
+      // a press on the card must not take the selection away
+      chipCard.addEventListener("mousedown", (ev) => ev.preventDefault());
+      cr.append(cs, chipMarks, chipCard);
+      chipCard._num = num;
+      chipCard._kinds = kinds;
     }
-    const countStr = fa ? String(links.length).replace(/\d/g, (d) => "۰۱۲۳۴۵۶۷۸۹"[d]) : String(links.length);
-    chipHost._lbl.textContent = chrome.i18n?.getMessage?.("selectionChipLabel", [countStr]) || `Download ${countStr} links`;
+    const n = String(links.length);
+    chipCard._num.textContent = fa ? n.replace(/\d/g, (d) => "۰۱۲۳۴۵۶۷۸۹"[d]) : n;
+    chipCard._num.className = n.length > 2 ? "long" : "";
+    chipCard._kinds.textContent = M.linkKinds(links);
     if (!chipHost.isConnected) parent.appendChild(chipHost);
     if (typeof chipHost.showPopover === "function") {
       try { if (!chipHost.matches(":popover-open")) chipHost.showPopover(); } catch {}
     }
     chipShown = true;
+    chipAt = null;
     placeChip();
-    requestAnimationFrame(() => chipShown && chipBar.classList.add("on"));
+    requestAnimationFrame(() => chipShown && chipCard.classList.add("on"));
   }
 
   const checkSelection = () => {
@@ -1879,6 +1960,7 @@
     (e) => {
       if (e.button !== 0 || !e.isTrusted) return;
       if (chipHost && e.composedPath().includes(chipHost)) return;
+      chipPoint = { x: e.clientX, y: e.clientY };
       setTimeout(checkSelection, 20);
     },
     { capture: true, passive: true, signal: ac.signal }
@@ -1896,6 +1978,14 @@
     "mousedown",
     (e) => {
       if (chipShown && !e.composedPath().includes(chipHost)) hideChip();
+    },
+    { capture: true, passive: true, signal: ac.signal }
+  );
+  document.addEventListener(
+    "keydown",
+    (e) => {
+      if (e.isTrusted && e.key === "Escape" && chipShown) hideChip();
+      else if (e.isTrusted) chipPoint = null; // marked with the keyboard: no pointer to stand beside
     },
     { capture: true, passive: true, signal: ac.signal }
   );

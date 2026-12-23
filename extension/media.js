@@ -899,6 +899,34 @@
     return n + " " + units[u];
   };
 
+  // The card for several marked links: beside the point where the mouse was let go, past the end of the marked text, so
+  // it covers none of it. Kept as a distance from the text, which moves when the page scrolls.
+  RDMMedia.cardPlace = function (box, point, { w, h, vw, vh, gap = 16 }) {
+    const p = point || { x: box.left + w / 2, y: box.bottom };
+    let above = p.y - box.top < box.bottom - p.y;
+    if (!above && box.bottom + gap + h + 14 > vh && box.top - gap - h > 14) above = true;
+    else if (above && box.top - gap - h < 14 && box.bottom + gap + h + 14 < vh) above = false;
+    const x = Math.max(12, Math.min(vw - w - 12, p.x - w / 2));
+    return { above, gap, dx: x - box.left };
+  };
+
+  // "RAR", "RAR · PDF", "RAR · PDF +2", or the site when no link shows its type.
+  RDMMedia.linkKinds = function (links) {
+    const kinds = new Map();
+    let host = "";
+    for (const l of links) {
+      try {
+        const u = new URL(l.url);
+        host = host || u.hostname.replace(/^www\./, "");
+        const e = /\.([a-z0-9]{2,5})$/i.exec(decodeURIComponent(u.pathname));
+        if (e && /[a-z]/i.test(e[1]) && !/^(html?|php|aspx?|jsp)$/i.test(e[1])) kinds.set(e[1].toUpperCase(), (kinds.get(e[1].toUpperCase()) || 0) + 1);
+      } catch {}
+    }
+    const all = [...kinds].sort((a, b) => b[1] - a[1]).map((k) => k[0]);
+    if (!all.length) return host;
+    return all.slice(0, 2).join(" · ") + (all.length > 2 ? ` +${all.length - 2}` : "");
+  };
+
   if (typeof module !== "undefined" && module.exports) module.exports = RDMMedia;
   root.RDMMedia = RDMMedia;
 })(typeof globalThis !== "undefined" ? globalThis : this);

@@ -4,6 +4,7 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
+use rdm_control::Answer;
 use rdm_core::{AddRequest, DownloadId, DownloadInfo, FileProbe, LaterEndAction, Lane, ProxyConfig, Queue, QueueId, QueueState, Settings, Source, SourceKind, StartMode, Status};
 
 use crate::anim;
@@ -74,6 +75,8 @@ pub struct Card {
     /// The user typed a name: what the server says does not change it any more.
     pub named: bool,
     pub from_browser: bool,
+    /// The browser stopped this download to ask: it can have it back. Other links are only a wish so far.
+    pub caught: bool,
     pub source: Source,
     pub dups: Vec<DownloadInfo>,
     pub free: Option<(PathBuf, Option<u64>)>,
@@ -273,7 +276,7 @@ pub struct App {
     pub popup: Option<Popup>,
     pub card: Option<Card>,
     pub asks: Vec<Card>,
-    pub ask_answers: Vec<(u64, Vec<AddRequest>)>,
+    pub ask_answers: Vec<(u64, Answer)>,
     pub ask_local: Vec<u64>,
     pub toast: Option<Toast>,
     pub undo: Vec<DownloadId>,
@@ -1103,6 +1106,7 @@ impl App {
             more: false,
             named: false,
             from_browser: false,
+            caught: false,
             source: Source::default(),
             dups,
             free: None,
@@ -1269,7 +1273,7 @@ impl App {
             self.go(Page::Now);
             self.open_tab(into.unwrap_or(rdm_core::DEFAULT_QUEUE));
         } else {
-            self.ask_answers.push((id, reqs));
+            self.ask_answers.push((id, Answer::Take(reqs)));
             self.close_ask(id);
         }
     }
@@ -1297,7 +1301,13 @@ impl App {
 
     /// The question of the browser is answered with "you take it".
     pub fn decline(&mut self, id: u64) {
-        self.ask_answers.push((id, vec![]));
+        self.ask_answers.push((id, Answer::Browser));
+        self.close_ask(id);
+    }
+
+    /// No download at all, neither here nor in the browser.
+    pub fn cancel_ask(&mut self, id: u64) {
+        self.ask_answers.push((id, Answer::Cancel));
         self.close_ask(id);
     }
 

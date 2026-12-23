@@ -125,6 +125,7 @@ fn main() {
         }
         let c = s.app.asks.last_mut().expect("the form");
         c.from_browser = true;
+        c.caught = links.len() == 1;
         s.what = What::Ask(c.id);
     };
     for (th, dark) in [("light", false), ("dark", true)] {

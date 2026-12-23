@@ -6,7 +6,7 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
 
-use rdm_core::{AddRequest, Event, LaterEndAction, Status};
+use rdm_core::{Event, LaterEndAction, Status};
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Dwm::*;
 use windows::Win32::Graphics::Gdi::*;
@@ -20,6 +20,8 @@ use windows::Win32::UI::Shell::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::Win32::System::Ole::OleInitialize;
 use windows::core::{BOOL, w};
+
+use rdm_control::Answer;
 
 use crate::anim::{self, Anims};
 use crate::app::{App, Out, PickFor, Probe, Win};
@@ -45,6 +47,7 @@ const T_WAKE: usize = 1;
 const T_TRAY: usize = 2;
 const T_BATCH: usize = 3;
 const T_TESTANSWER: usize = 4;
+const T_OUTSIDE: usize = 5;
 const ASK_W: f32 = 520.0;
 
 static MAIN_HWND: AtomicIsize = AtomicIsize::new(0);
@@ -232,7 +235,9 @@ pub struct Shell {
     main: Surf,
     pops: Vec<Surf>,
     mail: Mail,
-    senders: HashMap<u64, tokio::sync::oneshot::Sender<Vec<AddRequest>>>,
+    senders: HashMap<u64, tokio::sync::oneshot::Sender<Answer>>,
+    /// The system's folder window is open.
+    picking: bool,
     tray_added: bool,
     tray_key: (i32, u8),
     tray_hicon: Option<HICON>,
@@ -357,6 +362,7 @@ pub fn run_with(s: Start, asks: Vec<u64>) -> windows::core::Result<()> {
         pops: vec![],
         mail: s.mail,
         senders: HashMap::new(),
+        picking: false,
         tray_added: false,
         tray_key: (-2, 255),
         tray_hicon: None,
@@ -403,7 +409,7 @@ pub fn run_with(s: Start, asks: Vec<u64>) -> windows::core::Result<()> {
     let shell = SHELL.with(|c| c.borrow_mut().take());
     if let Some(sh) = shell {
         for (_, tx) in sh.senders {
-            let _ = tx.send(vec![]);
+            let _ = tx.send(Answer::Browser);
         }
     }
     Ok(())
@@ -522,8 +528,16 @@ fn run_fx(fx: Vec<Fx>) {
                     _ => sh.app.settings.download_dir.clone(),
                 })
                 .unwrap_or_default();
+                with_shell(|sh| sh.picking = true);
                 let p = if offscreen() { None } else { crate::os::pick_folder(&start) };
                 with_shell(|sh| {
+                    sh.picking = false;
+                    // its clicks do not count as clicks beside the question
+                    for k in [VK_LBUTTON, VK_RBUTTON, VK_ESCAPE] {
+                        unsafe {
+                            let _ = GetAsyncKeyState(k.0 as i32);
+                        }
+                    }
                     sh.app.picked(f, p);
                     start_anim();
                 });
@@ -596,6 +610,11 @@ fn open_ask(card: u64) {
             unsafe {
             let _ = ShowWindow(hwnd, SW_SHOW);
             let _ = SetForegroundWindow(hwnd);
+            // a click elsewhere or Esc gives a question up; what was pressed before does not count
+            for k in [VK_LBUTTON, VK_RBUTTON, VK_ESCAPE] {
+                let _ = GetAsyncKeyState(k.0 as i32);
+            }
+            let _ = SetTimer(Some(HWND(MAIN_HWND.load(Ordering::SeqCst) as *mut _)), T_OUTSIDE, 50, None);
             // the browser had the foreground: when Windows keeps it, flash instead of stealing it
             if GetForegroundWindow() != hwnd {
                 let mut fi = FLASHWINFO { cbSize: size_of::<FLASHWINFO>() as u32, hwnd, dwFlags: FLASHW_TRAY | FLASHW_TIMERNOFG, uCount: 3, dwTimeout: 0 };
@@ -894,9 +913,9 @@ impl Shell {
         fx
     }
 
-    fn on_ask(&mut self, ask: rdm_control::Ask, tx: tokio::sync::oneshot::Sender<Vec<AddRequest>>) -> Option<Fx> {
+    fn on_ask(&mut self, ask: rdm_control::Ask, tx: tokio::sync::oneshot::Sender<Answer>) -> Option<Fx> {
         let Some(first) = ask.items.first().cloned() else {
-            let _ = tx.send(vec![]);
+            let _ = tx.send(Answer::Browser);
             return None;
         };
         let browser = matches!(ask.source, rdm_ipc::Source::Download | rdm_ipc::Source::Link | rdm_ipc::Source::Media);
@@ -911,6 +930,8 @@ impl Shell {
             .collect();
         let mut card = self.app.new_card(links);
         card.from_browser = browser;
+        card.caught = matches!(ask.source, rdm_ipc::Source::Download);
+        card.queue = rdm_core::DEFAULT_QUEUE;
         card.source = rdm_core::Source {
             kind: if browser {
                 rdm_core::SourceKind::Browser
@@ -942,7 +963,7 @@ impl Shell {
             let id = card.id;
             self.app.asks.push(card);
             let start = if ans == "later" { rdm_core::StartMode::Later } else { rdm_core::StartMode::Now };
-            let reqs = if ans == "decline" { vec![] } else { self.app.requests(id, start).unwrap_or_default() };
+            let reqs = if ans == "decline" { Answer::Browser } else { Answer::Take(self.app.requests(id, start).unwrap_or_default()) };
             self.app.asks.retain(|c| c.id != id);
             let _ = tx.send(reqs);
             return None;
@@ -1014,6 +1035,10 @@ impl Shell {
             if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(p) {
                 let _ = writeln!(f, "{action:?}");
             }
+            return;
+        }
+        // An RDM with its own pipe or data folder is a test run: it never touches the power of the real PC.
+        if action != LaterEndAction::Exit && (std::env::var_os("RDM_PIPE").is_some() || std::env::var_os("RDM_DATA").is_some()) {
             return;
         }
         let r = match action {
@@ -1180,17 +1205,17 @@ impl Shell {
     fn drain_out(&mut self) -> Vec<Fx> {
         let mut fx = vec![];
         // Add windows that answered
-        for (card, reqs) in std::mem::take(&mut self.app.ask_answers) {
+        for (card, answer) in std::mem::take(&mut self.app.ask_answers) {
             if let Some(pos) = self.app.ask_local.iter().position(|x| *x == card) {
                 self.app.ask_local.remove(pos);
-                for r in reqs {
+                for r in if let Answer::Take(v) = answer { v } else { vec![] } {
                     if let Err(e) = self.app.be.add(r) {
                         self.app.error(&e);
                     }
                 }
                 self.app.refresh();
             } else if let Some(tx) = self.senders.remove(&card) {
-                let _ = tx.send(reqs);
+                let _ = tx.send(answer);
             }
         }
         // a sender that gave up: the form says so, then closes
@@ -1234,7 +1259,7 @@ impl Shell {
                 Out::CloseTray => fx.push(Fx::CloseTray),
                 Out::CloseAsk(card) => {
                     if let Some(tx) = self.senders.remove(&card) {
-                        let _ = tx.send(vec![]);
+                        let _ = tx.send(Answer::Browser);
                     }
                     self.app.asks.retain(|a| a.id != card);
                     self.app.ask_local.retain(|x| *x != card);
@@ -1247,6 +1272,46 @@ impl Shell {
             }
         }
         fx
+    }
+
+    /// A question about links the user picked closes when they click elsewhere or press Esc, even when Windows left the
+    /// keyboard with the browser. A download the browser has stopped waits for a real answer.
+    fn look_outside(&mut self) -> Vec<Fx> {
+        let light: Vec<u64> = self.app.asks.iter().filter(|c| !c.caught && c.leave.is_none()).map(|c| c.id).collect();
+        // pressed now, or since the last look
+        let pressed = |k: VIRTUAL_KEY| unsafe { GetAsyncKeyState(k.0 as i32) } as u16 & 0x8001 != 0;
+        let (click, esc) = (pressed(VK_LBUTTON) | pressed(VK_RBUTTON), pressed(VK_ESCAPE));
+        if light.is_empty() {
+            unsafe {
+                let _ = KillTimer(Some(self.main.hwnd), T_OUTSIDE);
+            }
+            return vec![];
+        }
+        if self.picking || !(click || esc) {
+            return vec![];
+        }
+        let ours = |h: HWND| unsafe {
+            let mut pid = 0;
+            GetWindowThreadProcessId(h, Some(&mut pid));
+            pid == std::process::id()
+        };
+        let outside = unsafe {
+            if click {
+                let mut pt = POINT::default();
+                GetCursorPos(&mut pt).is_ok() && !ours(WindowFromPoint(pt))
+            } else {
+                // (with the keyboard here, the window has seen the key itself)
+                !ours(GetForegroundWindow())
+            }
+        };
+        if !outside {
+            return vec![];
+        }
+        for id in light {
+            self.app.cancel_ask(id);
+        }
+        start_anim();
+        self.drain_out()
     }
 
     // ---------------------------------------------------------------------------------------------------------
@@ -1746,6 +1811,10 @@ unsafe extern "system" fn wndproc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                         .unwrap_or_default();
                         run_fx(fx);
                     }
+                    T_OUTSIDE => {
+                        let fx = with_shell(|sh| sh.look_outside()).unwrap_or_default();
+                        run_fx(fx);
+                    }
                     T_BATCH => {
                         let _ = KillTimer(Some(h), T_BATCH);
                         with_shell(|sh| sh.flush_finished());
@@ -1821,7 +1890,7 @@ unsafe extern "system" fn wndproc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                     match card {
                         Some(Kind::Ask(c)) => {
                             let fx = with_shell(|sh| {
-                                sh.app.decline(c);
+                                sh.app.cancel_ask(c);
                                 sh.drain_out()
                             })
                             .unwrap_or_default();

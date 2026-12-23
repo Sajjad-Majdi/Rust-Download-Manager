@@ -53,6 +53,15 @@ pub const MAX_MANIFEST: usize = 512 * 1024;
 /// Feature flags advertised in the `ping` reply.
 pub const FEATURES: &[&str] = &["post", "media", "formats", "component", "catch_settings", "proxy", "queues"];
 
+/// Lets RDM bring its question to the front. Only a program the browser in front has started may allow that, so the
+/// host calls it before it passes a message on.
+pub fn allow_foreground() {
+    #[cfg(windows)]
+    unsafe {
+        windows_sys::Win32::UI::WindowsAndMessaging::AllowSetForegroundWindow(windows_sys::Win32::UI::WindowsAndMessaging::ASFW_ANY);
+    }
+}
+
 /// How long the browser waits for an offer by default: long enough for the
 /// user to answer the Add window.
 pub const DEFAULT_OFFER_WAIT: Duration = Duration::from_secs(120);
@@ -63,6 +72,8 @@ const MAX_OFFER_WAIT: Duration = Duration::from_secs(600);
 pub mod reason {
     /// The user said no (Cancel / "Use browser" in the Add window).
     pub const USER: &str = "user";
+    /// The user wants no download at all: the browser drops its copy too.
+    pub const CANCELLED: &str = "cancelled";
     /// Nobody answered in time.
     pub const TIMEOUT: &str = "timeout";
     /// RDM could not fetch the link (network, 4xx/5xx, needs a login).
@@ -109,7 +120,7 @@ pub mod reason {
     /// Plain user-facing explanation for any reply reason code.
     pub fn message(code: &str) -> &'static str {
         match code {
-            USER => "Cancelled by user.",
+            USER | CANCELLED => "Cancelled by user.",
             TIMEOUT => "RDM did not answer in time.",
             PROBE_FAILED => "RDM could not read the link from the server.",
             NOT_A_FILE => "The link returned a web page instead of a file.",

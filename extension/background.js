@@ -1200,6 +1200,12 @@ chrome.downloads?.onDeterminingFilename?.addListener((item, suggest) => {
         await maybeCloseBlankTab(tabId);
       } else {
         doneSuggest();
+        // "no download at all": neither RDM nor the browser
+        if (result.reason === "cancelled") {
+          if (!after || after.state !== "complete") await dropBrowserCopy(item.id);
+          await maybeCloseBlankTab(tabId);
+          return;
+        }
         if (after && after.state === "interrupted" && after.error === "USER_CANCELED") return;
         await giveBack(item, method);
       }
@@ -1890,7 +1896,7 @@ chrome.contextMenus.onClicked.addListener(async (info, tab) => {
   if (info.menuItemId === "rdm-all" || info.menuItemId === "rdm-selected") {
     const r = await downloadAll(tab, info.menuItemId === "rdm-selected" || !!info.selectionText);
     if (r && r.ok) showTabToast(tabId, tMsg("sent"), "ok");
-    else if (r && r.outcome === "declined" && r.reason === "user") showTabToast(tabId, tMsg("cancelled"), "info");
+    else if (r && r.outcome === "declined" && /^(user|cancelled)$/.test(r.reason)) showTabToast(tabId, tMsg("cancelled"), "info");
     else showTabToast(tabId, tMsg(RDMMedia.errorKey(r)), "err");
     return;
   }
@@ -1920,7 +1926,7 @@ chrome.contextMenus.onClicked.addListener(async (info, tab) => {
   const storeId = await storeIdForTab(tabId, incognito);
   const r = await offer(await toItem({ url, fileName, referrer: ref, storeId, incognito }), { ask: true, source: "link" });
   if (r && r.taken) showTabToast(tabId, tMsg("sent"), "ok");
-  else if (r && r.outcome === "declined" && r.reason === "user") showTabToast(tabId, tMsg("cancelled"), "info");
+  else if (r && r.outcome === "declined" && /^(user|cancelled)$/.test(r.reason)) showTabToast(tabId, tMsg("cancelled"), "info");
   else showTabToast(tabId, tMsg(RDMMedia.errorKey(r)), "err");
 });
 async function injectExistingTabs() {
