@@ -571,7 +571,7 @@ fn parse_h264_sps_dims(sps: &[u8]) -> Option<(u32, u32)> {
                     let mut next = 8i32;
                     for _ in 0..size {
                         if next != 0 {
-                            next = (last + b.se()? + 256) % 256;
+                            next = (last as i64 + b.se()? as i64).rem_euclid(256) as i32;
                         }
                         last = if next == 0 { last } else { next };
                     }
@@ -594,27 +594,32 @@ fn parse_h264_sps_dims(sps: &[u8]) -> Option<(u32, u32)> {
     }
     let _max_ref = b.ue()?;
     b.read(1)?;
-    let pic_w_mbs = b.ue()? + 1;
-    let pic_h_map_units = b.ue()? + 1;
+    let pic_w_mbs = b.ue()?.checked_add(1)?;
+    let pic_h_map_units = b.ue()?.checked_add(1)?;
     let frame_mbs_only = b.read(1)?;
     if frame_mbs_only == 0 {
         b.read(1)?;
     }
     b.read(1)?; // direct_8x8
-    let mut crop_l = 0;
-    let mut crop_r = 0;
-    let mut crop_t = 0;
-    let mut crop_b = 0;
+    let mut crop_l = 0u32;
+    let mut crop_r = 0u32;
+    let mut crop_t = 0u32;
+    let mut crop_b = 0u32;
     if b.read(1)? != 0 {
         crop_l = b.ue()?;
         crop_r = b.ue()?;
         crop_t = b.ue()?;
         crop_b = b.ue()?;
     }
-    let sub_w = if chroma_format_idc == 1 || chroma_format_idc == 2 { 2 } else { 1 };
-    let sub_h = if chroma_format_idc == 1 { 2 } else { 1 };
-    let w = (pic_w_mbs * 16).saturating_sub((crop_l + crop_r) * sub_w);
-    let h = ((2 - frame_mbs_only) * pic_h_map_units * 16).saturating_sub((crop_t + crop_b) * sub_h * (2 - frame_mbs_only));
+    let sub_w = if chroma_format_idc == 1 || chroma_format_idc == 2 { 2u32 } else { 1u32 };
+    let sub_h = if chroma_format_idc == 1 { 2u32 } else { 1u32 };
+    let raw_w = pic_w_mbs.checked_mul(16)?;
+    let cw = crop_l.checked_add(crop_r)?.checked_mul(sub_w)?;
+    let mbs_factor = 2u32.checked_sub(frame_mbs_only)?;
+    let raw_h = mbs_factor.checked_mul(pic_h_map_units)?.checked_mul(16)?;
+    let ch = crop_t.checked_add(crop_b)?.checked_mul(sub_h)?.checked_mul(mbs_factor)?;
+    let w = raw_w.saturating_sub(cw);
+    let h = raw_h.saturating_sub(ch);
     (w > 0 && h > 0).then_some((w, h))
 }
 

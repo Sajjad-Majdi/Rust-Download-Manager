@@ -21,6 +21,8 @@ pub trait Backend {
     fn set_lane(&self, id: DownloadId, lane: Lane) -> Result<(), String>;
     fn move_to(&self, id: DownloadId, index: usize) -> Result<(), String>;
     fn rename(&self, id: DownloadId, name: &str) -> Result<(), String>;
+    /// Move a stopped download to another folder (runs off the UI thread; errors return via `Letter::Moved`).
+    fn move_to_folder(&self, id: DownloadId, dir: PathBuf);
     fn set_link(&self, id: DownloadId, url: &str) -> Result<(), String>;
     fn set_speed_limit(&self, id: DownloadId, bps: u64) -> Result<(), String>;
     fn set_global_limit(&self, bps: u64) -> Result<(), String>;

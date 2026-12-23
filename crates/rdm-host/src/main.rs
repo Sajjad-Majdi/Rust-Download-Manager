@@ -250,8 +250,10 @@ fn failure(e: std::io::Error, started: bool) -> Reply {
 
 fn app_path() -> Option<PathBuf> {
     let dir = std::env::current_exe().ok()?.parent()?.to_path_buf();
+    // Check `rdm-app.exe` before `RDM.exe`: on Windows' case-insensitive filesystem,
+    // `RDM.exe` would otherwise match the CLI binary `rdm.exe` in dev/target folders.
     let names: &[&str] = if cfg!(windows) {
-        &["RDM.exe", "rdm-app.exe"]
+        &["rdm-app.exe", "RDM.exe"]
     } else {
         &["rdm-app", "RDM"]
     };

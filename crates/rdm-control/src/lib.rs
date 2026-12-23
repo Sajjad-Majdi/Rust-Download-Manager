@@ -592,6 +592,24 @@ async fn watch(engine: &Engine, call: Call, ids: Vec<u64>) {
     }
 }
 
+fn url_origin(u: &str) -> Option<(String, String, u16)> {
+    let (scheme, rest) = u.split_once("://")?;
+    let scheme = scheme.to_ascii_lowercase();
+    let authority = rest.split(['/', '?', '#']).next()?;
+    let hostport = authority.rsplit_once('@').map(|(_, hp)| hp).unwrap_or(authority);
+    let (host, port) = if let Some(h) = hostport.strip_prefix('[') {
+        let (addr, tail) = h.split_once(']')?;
+        let port = tail.strip_prefix(':').and_then(|p| p.parse::<u16>().ok());
+        (addr.to_ascii_lowercase(), port)
+    } else if let Some((h, p)) = hostport.rsplit_once(':') {
+        (h.to_ascii_lowercase(), p.parse::<u16>().ok())
+    } else {
+        (hostport.to_ascii_lowercase(), None)
+    };
+    let port = port.unwrap_or(if scheme == "https" { 443 } else { 80 });
+    Some((scheme, host, port))
+}
+
 /// What is known about an item that must not be asked for again (a POST, a page, tracks to join).
 pub fn known_without_asking(item: &Item, settings: &rdm_core::Settings) -> Option<rdm_core::FileProbe> {
     (item.method.eq_ignore_ascii_case("POST") || item.media.is_some()).then(|| probe_from_browser(item, None, settings))
@@ -677,12 +695,26 @@ async fn offer(
             Ok(d) => d,
             Err(e) => {
                 if let Some(fb_url) = req_base.first_url.as_deref().filter(|u| *u != req_base.url.as_str()) {
-                    let fb_req = AddRequest {
-                        headers: if req_base.first_headers.is_empty() {
+                    let fb_headers = if !req_base.first_headers.is_empty() {
+                        req_base.first_headers.clone()
+                    } else {
+                        let same = match (url_origin(&req_base.url), url_origin(fb_url)) {
+                            (Some(a), Some(b)) => a == b,
+                            _ => false,
+                        };
+                        if same {
                             req_base.headers.clone()
                         } else {
-                            req_base.first_headers.clone()
-                        },
+                            req_base
+                                .headers
+                                .iter()
+                                .filter(|(k, _)| !matches!(k.to_ascii_lowercase().as_str(), "cookie" | "authorization" | "proxy-authorization"))
+                                .cloned()
+                                .collect()
+                        }
+                    };
+                    let fb_req = AddRequest {
+                        headers: fb_headers,
                         ..AddRequest { url: fb_url.to_string(), ..req_base.clone() }
                     };
                     match engine.inspect_detailed(&fb_req).await {

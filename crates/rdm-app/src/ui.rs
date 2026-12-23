@@ -219,6 +219,7 @@ pub enum Hit {
     Det(Act),
     DetBody,
     DetSaveLink,
+    DetMoveFolder,
     // the Later page
     SchedOn,
     /// A digit pair of the alarm clock: 0 from-hour, 1 from-minute, 2 to-hour, 3 to-minute; the change per click.

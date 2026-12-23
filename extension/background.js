@@ -69,6 +69,18 @@ function armSharedIdle() {
   }, SHARED_IDLE_MS);
 }
 
+function armHeadTimer() {
+  const head = sharedQueue[0];
+  if (!head || head.timer) return;
+  head.timer = setTimeout(() => {
+    const idx = sharedQueue.indexOf(head);
+    if (idx >= 0) sharedQueue.splice(idx, 1);
+    // A timed-out message on a sequential stdin/stdout port desynchronizes FIFO: recycle port cleanly.
+    resetSharedPort({ ok: false, outcome: "declined", reason: "timeout" });
+    head.resolve({ ok: false, outcome: "declined", reason: "timeout" });
+  }, head.waitMs + 2000);
+}
+
 function ensureSharedPort() {
   if (sharedPort) return { port: sharedPort };
   let port;
@@ -86,6 +98,7 @@ function ensureSharedPort() {
       if (m && m.ok) rdmRunning = true;
       job.resolve(m || {});
     }
+    armHeadTimer();
     armSharedIdle();
   });
   port.onDisconnect.addListener(() => {
@@ -101,17 +114,9 @@ function sendOnSharedPort(message, waitMs) {
     clearTimeout(sharedIdleTimer);
     const opened = ensureSharedPort();
     if (opened.error) return resolve(opened.error);
-    const job = {
-      resolve,
-      timer: setTimeout(() => {
-        const idx = sharedQueue.indexOf(job);
-        if (idx >= 0) sharedQueue.splice(idx, 1);
-        // A timed-out message on a sequential stdin/stdout port desynchronizes FIFO: recycle port cleanly.
-        resetSharedPort({ ok: false, outcome: "declined", reason: "timeout" });
-        resolve({ ok: false, outcome: "declined", reason: "timeout" });
-      }, waitMs + 2000),
-    };
+    const job = { resolve, waitMs, timer: 0 };
     sharedQueue.push(job);
+    armHeadTimer();
     try {
       opened.port.postMessage(message);
     } catch (e) {
@@ -155,7 +160,6 @@ function sendOnAuxPort(message, waitMs) {
 }
 
 async function nativeCall(message, waitMs) {
-  const isInteractive = message && (message.type === "offer" || message.type === "add");
   const mayStart = message && message.type !== "ping";
 
   // Serialize cold-start so concurrent requests NEVER spawn multiple RDM instances (F-14).
@@ -176,8 +180,9 @@ async function nativeCall(message, waitMs) {
       void g;
     }
   }
-  // If RDM is already running and the shared port is waiting on a user Add dialog, use an aux port for fast requests.
-  if (rdmRunning && sharedQueue.length > 0 && !isInteractive) {
+  // If RDM is already running and the shared port is occupied (e.g. an open Add dialog), use an aux port so
+  // neither fast calls nor a second interactive offer stall/time out behind the first.
+  if (rdmRunning && sharedQueue.length > 0) {
     return sendOnAuxPort(message, waitMs);
   }
   const reply = await sendOnSharedPort(message, waitMs);
@@ -192,13 +197,18 @@ function missing(e) {
 // ───── Cached settings, RDM catch_settings sync & feature capabilities ─────
 
 let cachedSettings = { ...RDM.DEFAULTS };
+let settingsLoaded = false;
 let applyingRemoteSettings = false;
 const settingsReady = RDM.load()
   .then((s) => {
     cachedSettings = { ...RDM.DEFAULTS, ...(s || {}) };
+    settingsLoaded = true;
     return cachedSettings;
   })
-  .catch(() => cachedSettings);
+  .catch(() => {
+    settingsLoaded = true;
+    return cachedSettings;
+  });
 
 const SYNCED_KEYS = new Set(["catchDownloads", "minSizeMB", "fileTypes", "excludeSites", "askEach"]);
 
@@ -213,8 +223,12 @@ chrome.storage?.onChanged?.addListener((changes, area) => {
       hasSyncedChange = true;
     }
   }
-  if (hasSyncedChange && !applyingRemoteSettings && hasFeature("catch_settings")) {
-    pushCatchSettingsToRdm(delta).catch(() => {});
+  if (hasSyncedChange && !applyingRemoteSettings) {
+    hydrateSession()
+      .then(() => {
+        if (hasFeature("catch_settings")) return pushCatchSettingsToRdm(delta);
+      })
+      .catch(() => {});
   }
 });
 
@@ -278,7 +292,7 @@ async function pushCatchSettingsToRdm(changes) {
   if ("excludeSites" in changes) set.exclude_sites = String(changes.excludeSites ?? "");
   if ("askEach" in changes) set.ask_each = !!changes.askEach;
   if (!Object.keys(set).length) return { ok: true };
-  return nativeCall({ v: PROTOCOL, type: "catch_settings", set }, 4000);
+  return nativeCall({ v: PROTOCOL, type: "catch_settings", set }, 5000 + START_SLACK);
 }
 
 const ping = async () => {
@@ -316,7 +330,7 @@ function readBrowserProxy() {
   });
 }
 
-readBrowserProxy();
+const proxyReady = readBrowserProxy();
 chrome.proxy?.settings?.onChange?.addListener((details) => {
   cachedProxyConfig = details && details.value ? details.value : null;
 });
@@ -368,7 +382,10 @@ function proxyForUrl(url) {
     if (!rule || !rule.host) return null;
     const scheme = String(rule.scheme || "http").toLowerCase();
     const mode = scheme.startsWith("socks") ? "socks5" : "http";
-    return { mode, host: String(rule.host), port: Number(rule.port) || 0 };
+    const defaultPort = scheme === "https" ? 443 : scheme.startsWith("socks") ? 1080 : 80;
+    const port = rule.port != null && rule.port !== "" ? Number(rule.port) : defaultPort;
+    if (!Number.isInteger(port) || port < 1 || port > 65535) return null;
+    return { mode, host: String(rule.host), port };
   }
   return null;
 }
@@ -418,15 +435,16 @@ function hydrateSession() {
 
 function flushSession() {
   if (sessionFlushTimer) return;
-  sessionFlushTimer = setTimeout(() => {
+  sessionFlushTimer = setTimeout(async () => {
     sessionFlushTimer = 0;
+    await hydrateSession();
     const now = Date.now();
     const capObj = {};
     let capCount = 0;
-    // Persist non-GET first, then most recent entries (up to 120) without huge bodies.
+    // Persist non-GET first, then most recent entries (up to 120) without huge bodies or Incognito entries.
     const entries = Array.from(captured.entries()).reverse();
     for (const [k, v] of entries) {
-      if (now - v.at >= CAPTURE_TTL) continue;
+      if (v.incognito || k.startsWith("inc:") || now - v.at >= CAPTURE_TTL) continue;
       if (v.method !== "GET" && capCount < 120) {
         capObj[k] = { method: v.method, headers: v.headers, first_url: v.first_url, first_headers: v.first_headers, has_body: v.has_body, bodyUnreadable: v.bodyUnreadable, content_type: v.content_type, at: v.at };
         capCount++;
@@ -434,7 +452,7 @@ function flushSession() {
     }
     for (const [k, v] of entries) {
       if (capCount >= 120) break;
-      if (k in capObj || now - v.at >= CAPTURE_TTL) continue;
+      if (v.incognito || k.startsWith("inc:") || k in capObj || now - v.at >= CAPTURE_TTL) continue;
       capObj[k] = { method: v.method, headers: v.headers, first_url: v.first_url, first_headers: v.first_headers, mime: v.mime, size: v.size, compressed: v.compressed, disposition: v.disposition, cdFilename: v.cdFilename, at: v.at };
       capCount++;
     }
@@ -472,6 +490,14 @@ const clickHints = new Map();
 const modKeys = { prevent: false, force: false, at: 0 };
 // Tabs paused by the user (reset on cross-host navigation).
 const tabDisabled = new Map();
+// Track per-tab incognito flag so captured headers/cookies never cross between Normal and Incognito.
+const tabIncognito = new Map();
+chrome.tabs?.query?.({})?.then?.((tabs) => {
+  for (const t of tabs || []) if (t && t.id != null) tabIncognito.set(t.id, !!t.incognito);
+})?.catch?.(() => {});
+chrome.tabs?.onCreated?.addListener?.((t) => { if (t && t.id != null) tabIncognito.set(t.id, !!t.incognito); });
+chrome.tabs?.onUpdated?.addListener?.((id, _ci, t) => { if (t && id != null) tabIncognito.set(id, !!t.incognito); });
+chrome.tabs?.onRemoved?.addListener?.((id) => { tabIncognito.delete(id); });
 // Newly opened tabs from target="_blank" that may exist solely for a download.
 const blankTabs = new Map();
 
@@ -527,10 +553,18 @@ function encodeRequestBody(rb) {
   return { body: null, has_body: false, unreadable: false };
 }
 
-function remember(url, entry) {
-  const key = RDMMedia.stripFragment(url);
+function captureKey(url, incognito = false) {
+  const base = url && RDMMedia.stripFragment(url);
+  if (!base) return "";
+  return (incognito ? "inc:" : "std:") + base;
+}
+
+function remember(url, entry, incognito = false) {
+  const key = captureKey(url, incognito);
+  if (!key) return;
+  const stored = incognito ? { ...entry, incognito: true } : entry;
   captured.delete(key);
-  captured.set(key, entry);
+  captured.set(key, stored);
   if (captured.size > CAPTURE_MAX) {
     // Prefer evicting old GET entries before non-GET entries so POST metadata isn't lost.
     let evicted = false;
@@ -543,12 +577,12 @@ function remember(url, entry) {
     }
     if (!evicted) captured.delete(captured.keys().next().value);
   }
-  flushSession();
+  if (!incognito) flushSession();
 }
 
-function recall(url) {
-  const key = url && RDMMedia.stripFragment(url);
-  const e = key && captured.get(key);
+function recall(url, incognito = false) {
+  const key = captureKey(url, incognito);
+  const e = (key && captured.get(key)) || (!incognito && url ? captured.get(RDMMedia.stripFragment(url)) : null);
   return e && Date.now() - e.at < CAPTURE_TTL ? e : null;
 }
 
@@ -590,7 +624,15 @@ chrome.webRequest?.onBeforeRequest?.addListener(
     const prev = reqById.get(d.requestId);
     const hint = clickHints.get(d.url) || null;
     if (prev) {
-      // Redirect hop: preserve first_url, first_headers, original POST body, modifier snapshot, and click hint.
+      // Redirect hop: preserve first_url, first_headers, modifier snapshot, and click hint;
+      // if POST redirected to GET (PRG 301/302/303), switch method and drop the POST body.
+      if (prev.method === "POST" && method !== "POST") {
+        prev.method = method;
+        prev.body = null;
+        prev.has_body = !/^(GET|HEAD)$/.test(method);
+        prev.bodyUnreadable = false;
+        prev.content_type = null;
+      }
       prev.url = d.url;
       prev.at = Date.now();
       return;
@@ -683,9 +725,10 @@ chrome.webRequest?.onBeforeSendHeaders?.addListener(
       content_type: rec.content_type,
       at: Date.now(),
     };
-    remember(d.url, entry);
+    const inc = d.tabId >= 0 && !!tabIncognito.get(d.tabId);
+    remember(d.url, entry, inc);
     const yt = RDMMedia.parseYouTubeUrl(d.url);
-    if (yt && !yt.unsupported && yt.url !== d.url) remember(yt.url, entry);
+    if (yt && !yt.unsupported && yt.url !== d.url) remember(yt.url, entry, inc);
   },
   { urls: ["http://*/*", "https://*/*"], types: TRACKED_REQ_TYPES },
   extraBeforeSend ? ["requestHeaders", extraBeforeSend] : ["requestHeaders"]
@@ -715,9 +758,10 @@ chrome.webRequest?.onSendHeaders?.addListener(
       content_type: rec ? rec.content_type : contentType,
       at: Date.now(),
     };
-    remember(d.url, entry);
+    const inc = d.tabId >= 0 && !!tabIncognito.get(d.tabId);
+    remember(d.url, entry, inc);
     const yt = RDMMedia.parseYouTubeUrl(d.url);
-    if (yt && !yt.unsupported && yt.url !== d.url) remember(yt.url, entry);
+    if (yt && !yt.unsupported && yt.url !== d.url) remember(yt.url, entry, inc);
   },
   { urls: ["http://*/*", "https://*/*"], types: TRACKED_REQ_TYPES },
   extraHeaders ? ["requestHeaders", extraHeaders] : ["requestHeaders"]
@@ -801,11 +845,14 @@ function sameOrigin(a, b) {
 // agent are filled in when the request was not seen.
 async function toItem({ url, finalUrl, fileName, referrer, sourceUrl, rec = null, storeId = undefined, incognito = false, mime = null, size = null, media = null }) {
   await hydrateSession();
+  await proxyReady;
   const baseUrl = RDMMedia.stripFragment(url);
-  let seen = rec || recall(baseUrl);
-  if (!seen && finalUrl) seen = recall(finalUrl);
-  if (!seen && sourceUrl && sameOrigin(baseUrl, sourceUrl)) {
-    seen = recall(sourceUrl);
+  const targetUrl = (finalUrl && RDMMedia.stripFragment(finalUrl)) || baseUrl;
+  let seen = rec && sameOrigin(rec.url, targetUrl) ? rec : null;
+  if (!seen && finalUrl) seen = recall(finalUrl, incognito);
+  if (!seen && (!finalUrl || sameOrigin(baseUrl, targetUrl))) seen = recall(baseUrl, incognito);
+  if (!seen && sourceUrl && sameOrigin(targetUrl, sourceUrl)) {
+    seen = recall(sourceUrl, incognito);
   }
   const headers = seen && Array.isArray(seen.headers) ? seen.headers.slice() : [];
   const has = (n) => headers.some(([k]) => k.toLowerCase() === n);
@@ -948,7 +995,7 @@ async function giveBack(item, method = "GET") {
     await chrome.downloads.resume(item.id);
     return;
   } catch {}
-  if (method !== "GET") return;
+  if (method !== "GET" || item.incognito) return;
   // The server dropped the paused connection and the browser can't resume:
   // start it again in the browser (GET only).
   try {
@@ -1079,7 +1126,8 @@ chrome.downloads?.onDeterminingFilename?.addListener((item, suggest) => {
   const tabId = state.tabId >= 0 ? state.tabId : rec && rec.tabId >= 0 ? rec.tabId : -1;
 
   const reason = keepReason(item, cachedSettings, { method, rec, force, prevent, tabId });
-  if (reason) {
+  const settingsDependent = reason === "off" || reason === "incognito" || reason === "site" || reason === "small" || reason === "type";
+  if (reason && (settingsLoaded || !settingsDependent)) {
     dlStates.delete(item.id);
     safeSuggest(suggest);
     if (state.pausedByUs) chrome.downloads.resume(item.id).catch(() => {});
@@ -1510,14 +1558,28 @@ async function offerMedia(tabId, url, pageUrl, chosen = null, incognito = false)
   const storeId = await storeIdForTab(tabId, incognito);
   // Build CONTRACT.md media descriptor when supported (or when features haven't ruled it out).
   let mediaPayload = null;
-  if (chosen && chosen.media && (!rdmFeaturesKnown || rdmFeatures.has("media") || isPageKind)) {
-    mediaPayload = { ...chosen.media };
-    if (!mediaPayload.manifest && known && known.manifest) {
-      mediaPayload.manifest = known.manifest.slice(0, 512 * 1024);
+  if (!rdmFeaturesKnown || rdmFeatures.has("media") || isPageKind) {
+    if (chosen && chosen.media) {
+      mediaPayload = { ...chosen.media };
+    } else if (known && (known.manifest || known.type === "video/hls" || known.type === "video/dash")) {
+      mediaPayload = {
+        kind: known.type === "video/dash" ? "dash" : known.type === "video/hls" ? "hls" : "direct",
+        video: null,
+        audio: null,
+        audio_only: !!known.audioOnly,
+        height: known.height || 0,
+        format: known.format || (known.type === "video/dash" ? "DASH" : known.type === "video/hls" ? "HLS" : ""),
+        title: (chosen && chosen.name) || known.name || "",
+      };
     }
-    if (mediaPayload.audio_url && (!mediaPayload.audio_headers || !mediaPayload.audio_headers.length)) {
-      const aSeen = recall(mediaPayload.audio_url);
-      if (aSeen && aSeen.headers.length) mediaPayload.audio_headers = aSeen.headers.slice();
+    if (mediaPayload) {
+      if (!mediaPayload.manifest && known && known.manifest) {
+        mediaPayload.manifest = known.manifest.slice(0, 512 * 1024);
+      }
+      if (mediaPayload.audio_url && (!mediaPayload.audio_headers || !mediaPayload.audio_headers.length)) {
+        const aSeen = recall(mediaPayload.audio_url, incognito);
+        if (aSeen && aSeen.headers.length) mediaPayload.audio_headers = aSeen.headers.slice();
+      }
     }
   }
   // Per CONTRACT.md: for HLS/DASH, item.url is the master/manifest URL when structured media is used (fragments still work).
@@ -1553,9 +1615,9 @@ const MANIFEST_TTL = 30 * 1000;
 const MANIFEST_MAX = 50;
 let dnrRuleSeq = 20000;
 
-function fetchText(url, { timeoutMs = 5000, tabId = null, frameId = 0, referrer = null } = {}) {
-  const cacheKey = `${tabId ?? "sw"}:${frameId}:${url}`;
-  const cached = manifestCache.get(cacheKey) || manifestCache.get(url);
+function fetchText(url, { timeoutMs = 5000, tabId = null, frameId = 0, referrer = null, incognito = false } = {}) {
+  const cacheKey = `${incognito ? "inc:" : ""}${tabId ?? "sw"}:${frameId}:${url}`;
+  const cached = manifestCache.get(cacheKey) || (!incognito ? manifestCache.get(url) : null);
   if (cached && Date.now() - cached.at < MANIFEST_TTL) {
     return Promise.resolve(cached.text);
   }
@@ -1577,8 +1639,14 @@ function fetchText(url, { timeoutMs = 5000, tabId = null, frameId = 0, referrer 
       } catch {}
     }
 
+    // Never fall back to SW fetch with Normal-profile cookies for Incognito tabs.
+    if (incognito) {
+      manifestInflight.delete(cacheKey);
+      throw new Error("cannot fetch incognito manifest outside frame");
+    }
+
     // 2) Fallback: Service Worker fetch with captured Referer/Origin via session DNR rule + Authorization header.
-    const seen = recall(url);
+    const seen = recall(url, false);
     const auth = seen && seen.headers.find(([k]) => k.toLowerCase() === "authorization");
     const refHdr = (seen && seen.headers.find(([k]) => k.toLowerCase() === "referer")?.[1]) || referrer;
     const origHdr = seen && seen.headers.find(([k]) => k.toLowerCase() === "origin")?.[1];
@@ -1668,6 +1736,8 @@ function showTabToast(tabId, text, kind = "info") {
 // Items for a batch of rich links ({ url, download, page } or string URL):
 // cookies read once per site in the tab's cookie store, each link keeps its own frame referrer & download name.
 async function itemsFor(links, fallbackPageUrl, storeId = undefined, incognito = false) {
+  await hydrateSession();
+  await proxyReady;
   const cookies = new Map();
   const out = [];
   for (const raw of links) {
@@ -1872,7 +1942,7 @@ chrome.runtime.onInstalled.addListener(async (details) => {
     if (s.hideWelcome) return;
     const r = await ping();
     if (!r || !r.ok) {
-      const reason = r && (r.missing || r.reason === "rdm_missing")
+      const reason = r && (r.missing || r.reason === "missing" || r.reason === "rdm_missing")
         ? "missing"
         : r && (r.reason === "protocol" || r.reason === "old_version")
           ? "old_version"
@@ -2005,7 +2075,7 @@ chrome.runtime.onMessage.addListener((msg, sender, respond) => {
             title: RDMMedia.cleanTitle(msg.title || sender.tab?.title || ""),
           },
         });
-        return nativeCall({ v: PROTOCOL, type: "formats", item }, 30000 + START_SLACK);
+        return nativeCall({ v: PROTOCOL, type: "formats", item }, 60000 + START_SLACK);
       }
       case "component": {
         const action = msg.action === "install" ? "install" : "status";
@@ -2019,9 +2089,10 @@ chrome.runtime.onMessage.addListener((msg, sender, respond) => {
         if (!/^https?:/i.test(e.url || "") && !e.manifest) return { qualities: [] };
         const tabId = msg.tabId ?? sender.tab?.id ?? null;
         const frameId = e.frameId ?? sender.frameId ?? 0;
+        const incognito = !!(sender.tab ? sender.tab.incognito : msg.incognito);
         const referrer = e.frameUrl || (sender.url && /^https?:/i.test(sender.url) ? sender.url : null) || sender.tab?.url || null;
         try {
-          return await RDMMedia.inspectEntry(e, (u, o) => fetchText(u, { ...(o || {}), tabId, frameId, referrer }));
+          return await RDMMedia.inspectEntry(e, (u, o) => fetchText(u, { ...(o || {}), tabId, frameId, referrer, incognito }));
         } catch (err) {
           return { qualities: [], error: String((err && err.message) || err) };
         }

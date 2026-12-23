@@ -483,9 +483,6 @@ fn reset_for_restart(job: &mut Job) {
 }
 
 async fn run_once(job: &mut Job) -> Result<(), Stop> {
-    if job.rec.stream.is_some() {
-        return run_stream(job, None).await;
-    }
     if job.rec.media.as_ref().is_some_and(|m| m.kind == crate::types::MediaKind::Page) {
         let dd = job.data_dir.clone();
         match crate::site::run_page(job, &dd).await {
@@ -498,6 +495,9 @@ async fn run_once(job: &mut Job) -> Result<(), Stop> {
             }
             Err(f) => return Err(Stop::Fatal(f)),
         }
+    }
+    if job.rec.stream.is_some() {
+        return run_stream(job, None).await;
     }
     if job.rec.mux.is_some()
         || job.rec.media.as_ref().is_some_and(|m| m.audio_url.is_some())
@@ -728,9 +728,12 @@ async fn probe(job: &mut Job) -> Result<Probe, Stop> {
                     && let Some(first_u) = job.rec.first_url.clone()
                 {
                     tried_first_fallback = true;
-                    job.rec.url = first_u;
+                    let old_u = std::mem::replace(&mut job.rec.url, first_u);
                     if !job.rec.first_headers.is_empty() {
                         job.rec.headers = job.rec.first_headers.clone();
+                    } else if !http::same_origin(&old_u, &job.rec.url) {
+                        // Never leak final_url's credentials to a different-origin first_url.
+                        job.rec.headers.retain(|(k, _)| http::forwardable(k, true));
                     }
                     continue;
                 }

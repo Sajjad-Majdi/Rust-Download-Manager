@@ -12,6 +12,7 @@ use crate::api::Backend;
 pub enum Letter {
     Probe(u64, Result<FileProbe, String>),
     ProxyTest(u64, Result<u64, String>),
+    Moved(Result<(), String>),
     Ask(rdm_control::Ask, tokio::sync::oneshot::Sender<Vec<AddRequest>>),
     Show,
     Quit,
@@ -88,6 +89,13 @@ impl Backend for EngineBackend {
     }
     fn rename(&self, id: DownloadId, name: &str) -> Result<(), String> {
         self.engine.rename(id, name).map_err(e2s)
+    }
+    fn move_to_folder(&self, id: DownloadId, dir: PathBuf) {
+        let (engine, mail) = (self.engine.clone(), self.mail.clone());
+        self.rt.spawn_blocking(move || {
+            let r = engine.move_to_folder(id, dir).map_err(e2s);
+            mail.send(Letter::Moved(r));
+        });
     }
     fn set_link(&self, id: DownloadId, url: &str) -> Result<(), String> {
         self.engine.set_url(id, url).map_err(e2s)

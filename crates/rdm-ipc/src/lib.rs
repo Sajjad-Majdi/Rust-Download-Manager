@@ -1478,7 +1478,7 @@ fn spawn_via_shell_parent(app: &Path, arg: &str) -> std::io::Result<()> {
         }
         let mut size: usize = 0;
         InitializeProcThreadAttributeList(null_mut(), 1, 0, &mut size);
-        let mut attr_buf = vec![0u8; size.max(64)];
+        let mut attr_buf = vec![0u64; size.div_ceil(8).max(8)];
         let attr_list = attr_buf.as_mut_ptr() as LPPROC_THREAD_ATTRIBUTE_LIST;
         if InitializeProcThreadAttributeList(attr_list, 1, 0, &mut size) == 0 {
             CloseHandle(parent);
@@ -1506,6 +1506,22 @@ fn spawn_via_shell_parent(app: &Path, arg: &str) -> std::io::Result<()> {
         si.lpAttributeList = attr_list;
         let mut pi: PROCESS_INFORMATION = std::mem::zeroed();
 
+        const CREATE_UNICODE_ENVIRONMENT: u32 = 0x0000_0400;
+        let mut env_pairs: Vec<(std::ffi::OsString, std::ffi::OsString)> = std::env::vars_os().collect();
+        env_pairs.sort_by(|a, b| {
+            a.0.to_string_lossy()
+                .to_ascii_lowercase()
+                .cmp(&b.0.to_string_lossy().to_ascii_lowercase())
+        });
+        let mut env_block: Vec<u16> = Vec::new();
+        for (k, v) in env_pairs {
+            env_block.extend(k.encode_wide());
+            env_block.push(b'=' as u16);
+            env_block.extend(v.encode_wide());
+            env_block.push(0);
+        }
+        env_block.push(0);
+
         let app_w = wide(app.as_os_str());
         let cmdline_str = format!("\"{}\" {}", app.display(), arg);
         let mut cmdline_w = wide(OsStr::new(&cmdline_str));
@@ -1515,8 +1531,11 @@ fn spawn_via_shell_parent(app: &Path, arg: &str) -> std::io::Result<()> {
             null(),
             null(),
             0, // bInheritHandles = FALSE
-            EXTENDED_STARTUPINFO_PRESENT | DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP,
-            null(),
+            EXTENDED_STARTUPINFO_PRESENT
+                | DETACHED_PROCESS
+                | CREATE_NEW_PROCESS_GROUP
+                | CREATE_UNICODE_ENVIRONMENT,
+            env_block.as_ptr() as *const _,
             null(),
             &si.StartupInfo,
             &mut pi,

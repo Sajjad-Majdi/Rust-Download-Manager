@@ -444,13 +444,17 @@ fn parse_media(text: &str, base: &Url) -> Result<Media, Failure> {
         } else if !line.starts_with('#') && in_piece {
             in_piece = false;
             let url = join(base, line)?;
-            let r = range.take().map(|(o, l)| {
-                let off = if o == u64::MAX { *prev_end.get(&url).unwrap_or(&0) } else { o };
-                prev_end.insert(url.clone(), off + l);
-                (off, l)
-            });
+            let r = match range.take() {
+                Some((o, l)) => {
+                    let off = if o == u64::MAX { *prev_end.get(&url).unwrap_or(&0) } else { o };
+                    let end = off.checked_add(l).ok_or_else(|| Failure::new(ErrorKind::Other, "invalid playlist byte range"))?;
+                    prev_end.insert(url.clone(), end);
+                    Some((off, l))
+                }
+                None => None,
+            };
             m.pieces.push(Piece { url, range: r, key: key.clone(), seq, track: 0, offset_secs: 0.0 });
-            seq += 1;
+            seq = seq.wrapping_add(1);
         }
     }
     Ok(m)
@@ -480,7 +484,13 @@ async fn fetch_inner(
     let limit = Duration::from_secs(job.settings.read_timeout_secs);
     let mut attempt = 0;
     loop {
-        let r = range.map(|(o, l)| (o, Some(o + l - 1)));
+        let r = match range {
+            Some((o, l)) => {
+                let end = o.checked_add(l - 1).ok_or_else(|| Failure::new(ErrorKind::Other, "invalid byte range"))?;
+                Some((o, Some(end)))
+            }
+            None => None,
+        };
         let req = http::request_with_origin(
             &job.client,
             url,
@@ -680,7 +690,8 @@ pub(crate) async fn run(job: &mut Job, first_text: Option<String>) -> Result<boo
     } else if let Some(a_url) = state.audio_url.clone() {
         plan_hls_av(job, &state.media_url, &a_url).await?
     } else {
-        let text = match spec.as_ref().and_then(|s| s.manifest.clone()) {
+        let use_inline = fresh || strip_frag(&state.media_url) == strip_frag(&job.rec.url);
+        let text = match spec.as_ref().filter(|_| use_inline).and_then(|s| s.manifest.clone()) {
             Some(t) => t,
             None => fetch_text(job, strip_frag(&state.media_url)).await?,
         };
@@ -1129,7 +1140,13 @@ impl JobView {
         let limit = Duration::from_secs(self.settings.read_timeout_secs);
         let mut attempt = 0;
         loop {
-            let r = range.map(|(o, l)| (o, Some(o + l - 1)));
+            let r = match range {
+                Some((o, l)) => {
+                    let end = o.checked_add(l - 1).ok_or_else(|| Failure::new(ErrorKind::Other, "invalid byte range"))?;
+                    Some((o, Some(end)))
+                }
+                None => None,
+            };
             let req = http::request_with_origin(
                 &self.client,
                 url,

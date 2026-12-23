@@ -44,6 +44,7 @@ pub enum Out {
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum PickFor {
     Card(u64),
+    Row(DownloadId),
     Setting,
 }
 
@@ -240,8 +241,8 @@ pub struct App {
     pub fields: Fields,
     pub focus: Option<FieldId>,
     pub fptr: Option<FPtr>,
-    /// Where things were in the last frame (window coordinates).
-    pub anchors: HashMap<Hit, R>,
+    /// Where things were in the last frame (window coordinates, per window).
+    pub anchors: HashMap<(Win, Hit), R>,
     pub rects: HashMap<DownloadId, R>,
     pub scroll: [f32; 4],
     pub scroll_max: [f32; 4],
@@ -638,7 +639,7 @@ impl App {
     pub fn reveal(&mut self, id: DownloadId) {
         let Some(r) = self.rects.get(&id).copied() else { return };
         let p = self.page.index();
-        let (top, bottom) = self.anchors.get(&Hit::Scrollbar).map(|v| (v.y, v.b())).unwrap_or((60.0, 600.0));
+        let (top, bottom) = self.anchors.get(&(Win::Main, Hit::Scrollbar)).map(|v| (v.y, v.b())).unwrap_or((60.0, 600.0));
         if r.y < top + 8.0 {
             self.scroll[p] = (self.scroll[p] - (top + 40.0 - r.y)).max(0.0);
         } else if r.b() > bottom - 8.0 {
@@ -835,7 +836,7 @@ impl App {
             }
             Act::Limit => {
                 let owner = if self.open == Some(ids[0]) { Hit::Det(Act::Limit) } else { Hit::Bar(Act::Limit) };
-                let at = if self.anchors.contains_key(&owner) { None } else { self.rects.get(&ids[0]).map(|r| (r.r() - 300.0, r.cy())) };
+                let at = if self.anchors.contains_key(&(Win::Main, owner)) { None } else { self.rects.get(&ids[0]).map(|r| (r.r() - 300.0, r.cy())) };
                 self.show_popup(PopKind::Limit(LimitOf::Rows(ids.to_vec())), owner, at, Win::Main);
                 return;
             }
@@ -1266,6 +1267,12 @@ impl App {
                 if let Some(c) = self.card_mut(id) {
                     c.dir = Some(p);
                 }
+            }
+            PickFor::Row(id) => {
+                self.prefs.remember_dir(&p);
+                self.save_prefs();
+                self.be.move_to_folder(id, p);
+                self.refresh();
             }
             PickFor::Setting => self.change(|s| s.download_dir = p),
         }

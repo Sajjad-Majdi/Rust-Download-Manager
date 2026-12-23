@@ -174,7 +174,7 @@
     "message": "RDM needs an extra component to read qualities on this site."
   },
   "reasonForbidden": {
-    "message": "Access was denied by the site"
+    "message": "The browser blocked access to the RDM bridge"
   },
   "reasonStarting": {
     "message": "RDM is starting…"

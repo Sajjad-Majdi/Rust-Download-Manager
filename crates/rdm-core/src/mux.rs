@@ -183,10 +183,10 @@ pub(crate) async fn run(job: &mut Job) -> Result<bool, Failure> {
         .audio_url
         .clone()
         .ok_or_else(|| Failure::new(ErrorKind::Other, "missing audio_url"))?;
-    let audio_headers = if media.audio_headers.is_empty() {
-        job.rec.headers.clone()
+    let (audio_headers, audio_origin) = if media.audio_headers.is_empty() {
+        (job.rec.headers.clone(), job.rec.url.clone())
     } else {
-        media.audio_headers.clone()
+        (media.audio_headers.clone(), audio_url.clone())
     };
 
     let mut state = job.rec.mux.clone().unwrap_or_default();
@@ -196,7 +196,7 @@ pub(crate) async fn run(job: &mut Job) -> Result<bool, Failure> {
         let v_url = job.rec.final_url.clone().unwrap_or_else(|| job.rec.url.clone());
         let (vp, ap) = tokio::try_join!(
             probe_track(job, &v_url, &job.rec.headers, &job.rec.url),
-            probe_track(job, &audio_url, &audio_headers, &audio_url)
+            probe_track(job, &audio_url, &audio_headers, &audio_origin)
         )?;
         let vc = container_from_hints(&vp.final_url, vp.mime.as_deref(), &vp.head);
         let ac = container_from_hints(&ap.final_url, ap.mime.as_deref(), &ap.head);
@@ -295,7 +295,7 @@ pub(crate) async fn run(job: &mut Job) -> Result<bool, Failure> {
         }
     }
     if !state.audio.done {
-        let ok = download_track(job, &mut state, false, &a_path, &audio_headers, &audio_url).await?;
+        let ok = download_track(job, &mut state, false, &a_path, &audio_headers, &audio_origin).await?;
         if !ok {
             return Ok(false);
         }
@@ -611,7 +611,20 @@ async fn fetch_range_to_file(
                 let kind = if http::retryable_status(code) { ErrorKind::Server } else { ErrorKind::LinkExpired };
                 return Err(Failure::new(kind, http::status_text(code)));
             }
-            // If server ignored Range (200), skip leading bytes and stop at seg.1.
+            if code == 200 && if_range.is_some() {
+                return Err(Failure::new(ErrorKind::FileChanged, "the file changed on the server"));
+            }
+            if code == 206 {
+                let cr = resp
+                    .headers()
+                    .get(reqwest::header::CONTENT_RANGE)
+                    .and_then(|v| v.to_str().ok())
+                    .and_then(http::parse_content_range);
+                if cr.is_none_or(|(s, _, _)| s != seg.0) {
+                    return Err(Failure::new(ErrorKind::Network, "the server sent the wrong part"));
+                }
+            }
+            // If server ignored Range (200 without If-Range), skip leading bytes and stop at seg.1.
             let mut skip = if code == 200 { seg.0 } else { 0 };
             let mut written = 0u64;
             while written < want {

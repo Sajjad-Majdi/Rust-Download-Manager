@@ -4,6 +4,15 @@
 // runs from document_start across all frames (including about:blank/srcdoc/blob and Shadow DOM), handles
 // pointer-events:none players, dynamic players, and fullscreen top-layer/idle-hide.
 (() => {
+  // Skip non-HTML documents (XML/RSS, SVG) where custom element style / Shadow DOM throw.
+  if (
+    typeof document !== "undefined" &&
+    document.documentElement &&
+    document.documentElement.namespaceURI &&
+    document.documentElement.namespaceURI !== "http://www.w3.org/1999/xhtml"
+  ) {
+    return;
+  }
   // If re-injected after an extension update/reload, tear down any stale instance cleanly.
   if (typeof window.__rdmPillTeardown === "function") {
     try {
@@ -1084,14 +1093,19 @@
             btn.textContent = t("installingComponent");
             const inst = await safeSend({ type: "component", action: "install" });
             if (target !== el || !open || seq !== panelSeq) return;
-            if (inst && inst.ok) {
+            const d = inst && inst.data;
+            const isInstalled = !!(inst && inst.ok && (!d || d.installed === true || (d.loading === undefined && d.installed === undefined)));
+            const isLoading = !!(inst && (inst.reason === "component_loading" || (d && d.loading)));
+            if (isInstalled) {
               await loadPageFormats();
-            } else if (inst && inst.reason === "component_loading") {
+            } else if (isLoading) {
+              const pct = d && typeof d.percent === "number" ? ` ${Math.round(d.percent)}%` : "";
+              msgEl.textContent = t("reasonComponentLoading") + pct;
               pollComponent(msgEl, btn);
             } else {
               btn.disabled = false;
               btn.textContent = t("installComponent");
-              msgEl.textContent = errorText(inst);
+              msgEl.textContent = (d && d.error) || errorText(inst);
             }
           });
           box.append(msgEl, btn);
@@ -1123,12 +1137,15 @@
           if (target !== el || !open || seq !== panelSeq) return;
           const st = await safeSend({ type: "component", action: "status" });
           if (target !== el || !open || seq !== panelSeq) return;
-          if (st && st.ok && st.reason !== "component_loading" && st.reason !== "needs_component") {
+          const d = st && st.data;
+          const isInstalled = !!(st && st.ok && st.reason !== "component_loading" && st.reason !== "needs_component" && (!d || d.installed === true || (d.loading === undefined && d.installed === undefined)));
+          const isLoading = !!(st && (st.reason === "component_loading" || (d && d.loading)));
+          if (isInstalled) {
             await loadPageFormats();
             return;
           }
-          if (st && st.reason === "component_loading") {
-            const pct = st.data && typeof st.data.percent === "number" ? ` ${Math.round(st.data.percent)}%` : "";
+          if (isLoading) {
+            const pct = d && typeof d.percent === "number" ? ` ${Math.round(d.percent)}%` : "";
             msgEl.textContent = t("reasonComponentLoading") + pct;
             setTimeout(tick, 900);
             return;
@@ -1137,7 +1154,7 @@
             btn.disabled = false;
             btn.textContent = t("installComponent");
           }
-          msgEl.textContent = errorText(st);
+          msgEl.textContent = (d && d.error) || errorText(st);
         };
         setTimeout(tick, 900);
       };

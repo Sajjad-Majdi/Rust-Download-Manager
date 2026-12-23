@@ -762,7 +762,7 @@
       if (!q.fromMaster && (q.kind === "hls" || q.kind === "dash") && masterUrls.has(RDMMedia.stripFragment(q.url))) continue;
       // If a master playlist expanded to variants, drop unlabelled standalone HLS/DASH media playlists from the same page.
       if (hasMasterStream && !q.fromMaster && (q.kind === "hls" || q.kind === "dash") && !q.height && !q.bitrate && !q.size) continue;
-      const urlKey = /#rdm-(?:video|audio)=/i.test(q.url) ? q.url : RDMMedia.stripFragment(q.url);
+      const urlKey = /#rdm-(?:hls-)?(?:video|audio)=/i.test(q.url) ? q.url : RDMMedia.stripFragment(q.url);
       const prev = byUrl.get(urlKey);
       if (!prev || qualityScore(q) > qualityScore(prev)) {
         byUrl.set(urlKey, q);

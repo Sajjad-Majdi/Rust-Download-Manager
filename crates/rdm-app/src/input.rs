@@ -58,7 +58,7 @@ pub fn press(app: &mut App, hit: Option<Hit>, x: f32, y: f32, m: Mods, double: b
             }
         }
         Hit::PopBody | Hit::MenuRow(_) | Hit::Preset(_) | Hit::LimitSet | Hit::Det(Act::Checksum) | Hit::DetSaveLink | Hit::LimitBtn => {}
-        Hit::Scrollbar if app.anchors.get(&Hit::Scrollbar).is_some_and(|v| x > v.r() - 14.0) => {
+        Hit::Scrollbar if app.anchors.get(&(Win::Main, Hit::Scrollbar)).is_some_and(|v| x > v.r() - 14.0) => {
             app.drag = Some(Drag::Scroll { y0: y, s0: app.scroll[app.page.index()] });
         }
         Hit::Row(id) => {
@@ -85,7 +85,7 @@ pub fn drag(app: &mut App, x: f32, y: f32) -> bool {
     match &mut app.drag {
         Some(Drag::Scroll { y0, s0 }) => {
             let (y0, s0) = (*y0, *s0);
-            let Some(v) = app.anchors.get(&Hit::Scrollbar).copied() else { return false };
+            let Some(v) = app.anchors.get(&(Win::Main, Hit::Scrollbar)).copied() else { return false };
             let p = app.page.index();
             let max = app.scroll_max[p];
             let h = (v.h * v.h / (v.h + max)).max(32.0);
@@ -242,6 +242,13 @@ pub fn click(app: &mut App, h: Hit, m: Mods, win: Win) {
             }
         }
         Hit::DetSaveLink => app.save_link(),
+        Hit::DetMoveFolder => {
+            if let Some(id) = app.open
+                && app.acts(&[id]).contains(&Act::Rename)
+            {
+                app.out.push(Out::PickFolder(PickFor::Row(id)));
+            }
+        }
         Hit::SchedOn => app.change(|s| s.schedule.enabled = !s.schedule.enabled),
         Hit::ClockStep(k, d) => app.step_clock(k, d as i32),
         Hit::SchedDay(d) => app.toggle_day(d),
@@ -693,6 +700,9 @@ pub fn key(app: &mut App, k: u16, m: Mods, win: Win) -> bool {
                 let p = app.popup.as_mut().unwrap_or_else(|| unreachable!());
                 if let PopKind::Menu(v) = &p.kind {
                     let n = v.len();
+                    if n == 0 {
+                        return true;
+                    }
                     if k == vk::RETURN {
                         if let Some(c) = p.cur {
                             pick(app, c);

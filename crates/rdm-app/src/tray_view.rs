@@ -115,7 +115,7 @@ pub fn panel(app: &mut App, cv: &Canvas<'static>, a: &mut Anims, inp: &Input, t0
     ui.btn(Hit::TrayOpen, R::new(r.r() - w - 10.0, by, w, 36.0), 0, tr.open_rdm, Btn::Tonal);
     over::tooltip(&mut ui, inp.size.0, inp.size.1);
     cv.pop_layer();
-    finish(ui, app)
+    finish(ui, app, Win::Tray)
 }
 
 pub fn menu_size(app: &App) -> (f32, f32) {
@@ -152,7 +152,7 @@ pub fn menu(app: &mut App, cv: &Canvas<'static>, a: &mut Anims, inp: &Input, t0:
         y += 36.0;
     }
     cv.pop_layer();
-    finish(ui, app)
+    finish(ui, app, Win::TrayMenu)
 }
 
 /// The browser's question. Returns the height its form wants, too.
@@ -165,7 +165,7 @@ pub fn ask(app: &mut App, cv: &Canvas<'static>, a: &mut Anims, inp: &Input, id: 
     }
     let mut ui = Ui::new(cv, a, th, app.lang, *inp);
     cv.clear(C(0.0, 0.0, 0.0, 0.0));
-    let Some((t0, leave)) = app.card_ref(id).map(|c| (c.t0, c.leave)) else { return (finish(ui, app), 0.0) };
+    let Some((t0, leave)) = app.card_ref(id).map(|c| (c.t0, c.leave)) else { return (finish(ui, app, Win::Ask(id)), 0.0) };
     let w = inp.size.0 - 2.0 * MARGIN;
     let want = card::height(&ui, app, id, w);
     let h = ui.a.spring(key("askh"), want, Spring::Snappy);
@@ -187,6 +187,6 @@ pub fn ask(app: &mut App, cv: &Canvas<'static>, a: &mut Anims, inp: &Input, id: 
     over::tooltip(&mut ui, inp.size.0, inp.size.1);
     cv.set_transform(old);
     cv.pop_layer();
-    // a button of a second window must not become the anchor of the first one's menus
-    (finish(ui, app), want)
+    // each window keeps its own anchors so menus always open under the right control
+    (finish(ui, app, Win::Ask(id)), want)
 }

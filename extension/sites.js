@@ -207,7 +207,8 @@
           if (!node || typeof node !== "object") return;
           const id = node.pk || node.id || node.video_id || node.code || node.shortcode || "";
           const code = node.code || node.shortcode || "";
-          const title = (node.caption && node.caption.text) || node.title || "";
+          const rawTitle = (node.caption && node.caption.text) || node.title || "";
+          const title = typeof rawTitle === "string" ? rawTitle : "";
           const entries = [];
           if (typeof node.video_dash_manifest === "string" && node.video_dash_manifest.includes("MPD")) {
             const xml = unescapeXml(node.video_dash_manifest);
@@ -497,7 +498,7 @@
         const vid = node.video;
         if (!vid || typeof vid !== "object") return;
         const id = node.id || node.aweme_id || "";
-        const title = (node.desc || "").slice(0, 90);
+        const title = (typeof node.desc === "string" ? node.desc : "").slice(0, 90);
         const dur = Number(vid.duration) || 0;
         const entries = [];
         if (Array.isArray(vid.bitrateInfo)) {
@@ -677,7 +678,9 @@
     onApi(apiUrl, text, pageUrl) {
       const adapter = this.match(pageUrl) || this.match(apiUrl);
       if (adapter && typeof adapter.parseApi === "function") {
-        return adapter.parseApi(text, pageUrl);
+        try {
+          return adapter.parseApi(text, pageUrl);
+        } catch {}
       }
       return 0;
     },

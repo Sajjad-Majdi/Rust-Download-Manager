@@ -511,7 +511,17 @@ fn run_fx(fx: Vec<Fx>) {
             }
             Fx::Pick(f) => {
                 // the system dialog runs its own message loop: nothing of ours may be held meanwhile
-                let start = with_shell(|sh| sh.app.settings.download_dir.clone()).unwrap_or_default();
+                let start = with_shell(|sh| match f {
+                    PickFor::Row(id) => sh
+                        .app
+                        .info(id)
+                        .and_then(|i| i.path.as_ref())
+                        .and_then(|p| p.parent())
+                        .map(std::path::Path::to_path_buf)
+                        .unwrap_or_else(|| sh.app.settings.download_dir.clone()),
+                    _ => sh.app.settings.download_dir.clone(),
+                })
+                .unwrap_or_default();
                 let p = if offscreen() { None } else { crate::os::pick_folder(&start) };
                 with_shell(|sh| {
                     sh.app.picked(f, p);
@@ -636,7 +646,12 @@ fn open_tray(menu: bool) {
     } else {
         ((pt.x - pw / 2).clamp(wa.left, wa.right - pw), wa.bottom - ph)
     };
-    let Some(hwnd) = popup_window(pw, ph, x, y, WS_EX_TOOLWINDOW | WS_EX_TOPMOST) else { return };
+    let (ex, x, y) = if offscreen() {
+        (WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, -20000, -18000)
+    } else {
+        (WS_EX_TOOLWINDOW | WS_EX_TOPMOST, x, y)
+    };
+    let Some(hwnd) = popup_window(pw, ph, x, y, ex) else { return };
     let t0 = anim::now();
     with_shell(|sh| {
         if let Some(mut s) = Surf::new(sh.dev, hwnd, Kind::Tray { menu, t0 }) {
@@ -645,8 +660,12 @@ fn open_tray(menu: bool) {
         }
     });
     unsafe {
-        let _ = ShowWindow(hwnd, SW_SHOW);
-        let _ = SetForegroundWindow(hwnd);
+        if offscreen() {
+            let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+        } else {
+            let _ = ShowWindow(hwnd, SW_SHOW);
+            let _ = SetForegroundWindow(hwnd);
+        }
     }
     with_shell(|sh| sh.paint_pop(hwnd));
 }
@@ -822,7 +841,7 @@ impl Shell {
     fn place_ime(&self) {
         // the IME window opens next to the omnibox / focused field
         let Some(f) = self.app.focus else { return };
-        let Some(r) = self.app.anchors.get(&Hit::Field(f)).copied() else { return };
+        let Some(r) = self.app.anchors.get(&(Win::Main, Hit::Field(f))).copied() else { return };
         unsafe {
             let himc = ImmGetContext(self.main.hwnd);
             if !himc.is_invalid() {
@@ -847,6 +866,12 @@ impl Shell {
                 Letter::ProxyTest(tag, r) => {
                     if self.app.proxy_test.as_ref().is_some_and(|p| p.0 == tag) {
                         self.app.proxy_test = Some((tag, Some(r)));
+                    }
+                }
+                Letter::Moved(r) => {
+                    refresh = true;
+                    if let Err(e) = r {
+                        self.app.error(&e);
                     }
                 }
                 Letter::Show => fx.push(Fx::ShowMain),
@@ -1212,6 +1237,7 @@ impl Shell {
                     }
                     self.app.asks.retain(|a| a.id != card);
                     self.app.ask_local.retain(|x| *x != card);
+                    self.app.anchors.retain(|(w, _), _| *w != Win::Ask(card));
                     if self.app.popup.as_ref().is_some_and(|p| p.win == Win::Ask(card)) {
                         self.app.popup = None;
                     }

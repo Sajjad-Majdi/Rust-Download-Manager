@@ -147,6 +147,7 @@ impl std::fmt::Display for SiteError {
 
 struct InstallTracker {
     loading: AtomicBool,
+    updating: AtomicBool,
     percent: AtomicU8,
     error: Mutex<Option<String>>,
 }
@@ -159,6 +160,7 @@ fn tracker_for(dir: &Path) -> Arc<InstallTracker> {
         .or_insert_with(|| {
             Arc::new(InstallTracker {
                 loading: AtomicBool::new(false),
+                updating: AtomicBool::new(false),
                 percent: AtomicU8::new(0),
                 error: Mutex::new(None),
             })
@@ -319,7 +321,7 @@ pub async fn maybe_check_update(
     }
 
     let tr = tracker_for(data_dir);
-    if tr.loading.compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst).is_err() {
+    if tr.updating.compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst).is_err() {
         return false;
     }
     let updated = match download_verified(client, &sources.ytdlp, &yt_dst, Some(&expected), |_| {}).await {
@@ -330,7 +332,7 @@ pub async fn maybe_check_update(
         }
         Err(_) => false,
     };
-    tr.loading.store(false, Ordering::SeqCst);
+    tr.updating.store(false, Ordering::SeqCst);
     updated
 }
 
@@ -352,8 +354,7 @@ pub fn parse_sha256_sum(text: &str, filename: &str) -> Option<String> {
     for line in text.lines() {
         let line = line.trim();
         let mut parts = line.split_whitespace();
-        let hash = parts.next()?;
-        let name = parts.next()?;
+        let (Some(hash), Some(name)) = (parts.next(), parts.next()) else { continue };
         let clean = name.trim_start_matches('*');
         if clean.eq_ignore_ascii_case(filename)
             && hash.len() == 64
@@ -431,8 +432,18 @@ async fn download_verified(
                     last_err = format!("checksum mismatch for {} (expected {exp}, got {actual})", dst.display());
                     continue;
                 }
-                let _ = std::fs::remove_file(dst);
-                std::fs::rename(&part, dst).map_err(|e| format!("can't place tool file: {e}"))?;
+                let backup = dst.with_extension("exe.old");
+                let _ = std::fs::remove_file(&backup);
+                if dst.exists() {
+                    let _ = std::fs::rename(dst, &backup);
+                }
+                if let Err(e) = std::fs::rename(&part, dst) {
+                    if !dst.exists() && backup.exists() {
+                        let _ = std::fs::rename(&backup, dst);
+                    }
+                    return Err(format!("can't place tool file: {e}"));
+                }
+                let _ = std::fs::remove_file(&backup);
                 return Ok(actual);
             }
             Ok(Err(e)) => last_err = e,
@@ -519,7 +530,6 @@ impl TempCookieFile {
         }
         let parsed = reqwest::Url::parse(page_url).ok()?;
         let host = parsed.host_str()?;
-        let domain = cookie_domain(host);
         let secure = if parsed.scheme() == "https" { "TRUE" } else { "FALSE" };
         let mut lines = String::from("# Netscape HTTP Cookie File\n");
         let mut count = 0usize;
@@ -530,7 +540,7 @@ impl TempCookieFile {
             if k.is_empty() || k.contains('\t') || k.contains('\n') || v.contains('\t') || v.contains('\n') {
                 continue;
             }
-            lines.push_str(&format!("{domain}\tTRUE\t/\t{secure}\t0\t{k}\t{v}\n"));
+            lines.push_str(&format!("{host}\tFALSE\t/\t{secure}\t0\t{k}\t{v}\n"));
             count += 1;
         }
         if count == 0 {
@@ -549,15 +559,6 @@ impl TempCookieFile {
 impl Drop for TempCookieFile {
     fn drop(&mut self) {
         let _ = std::fs::remove_file(&self.path);
-    }
-}
-
-fn cookie_domain(host: &str) -> String {
-    let parts: Vec<&str> = host.split('.').collect();
-    if parts.len() >= 2 && !host.chars().all(|c| c.is_ascii_digit() || c == '.') {
-        format!(".{}.{}", parts[parts.len() - 2], parts[parts.len() - 1])
-    } else {
-        host.to_string()
     }
 }
 
@@ -1294,6 +1295,9 @@ pub(crate) async fn run_page(job: &mut Job, data_dir: &Path) -> Result<bool, Fai
         (Some(f), None) | (None, Some(f)) if f.is_hls() => {
             job.rec.url = f.url.clone();
             job.rec.headers = f.headers.clone();
+            if let Some(ref mut st) = job.rec.stream {
+                st.media_url = f.url.clone();
+            }
             job.rec.media = Some(MediaSpec {
                 kind: MediaKind::Hls,
                 title: Some(info.title.clone()),
@@ -1480,7 +1484,24 @@ async fn run_ytdlp_fallback(
     if !status.success() {
         return Err(site_err_to_failure(classify_ytdlp_stderr(&err_text)));
     }
-    let final_size = std::fs::metadata(&part).map(|m| m.len()).unwrap_or(0);
+    if !part.is_file() {
+        // yt-dlp may append an extension (e.g. .mp4/.mkv) when merging formats.
+        if let (Some(parent), Some(prefix)) = (part.parent(), part.file_name().and_then(|n| n.to_str()))
+            && let Ok(rd) = std::fs::read_dir(parent)
+        {
+            let prefix_dot = format!("{prefix}.");
+            if let Some(found) = rd
+                .flatten()
+                .map(|e| e.path())
+                .find(|p| p.is_file() && p.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.starts_with(&prefix_dot)))
+            {
+                let _ = std::fs::rename(&found, &part);
+            }
+        }
+    }
+    let final_size = std::fs::metadata(&part)
+        .map_err(|_| Failure::new(ErrorKind::Other, "yt-dlp finished without writing the expected file"))?
+        .len();
     job.rec.total = Some(final_size);
     job.rec.downloaded = final_size;
     job.rec.remaining.clear();
@@ -1704,7 +1725,7 @@ mod tests {
             )
             .unwrap();
             let txt = std::fs::read_to_string(&ck.path).unwrap();
-            assert!(txt.contains(".youtube.com\tTRUE\t/\tTRUE\t0\tSID\t123"), "{txt}");
+            assert!(txt.contains("www.youtube.com\tFALSE\t/\tTRUE\t0\tSID\t123"), "{txt}");
             ck.path.clone()
         };
         assert!(!p.exists(), "temp cookie file must be deleted on drop");

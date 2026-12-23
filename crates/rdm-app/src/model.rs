@@ -145,7 +145,7 @@ pub fn schedule_text(s: &Schedule, lang: Lang) -> String {
             .iter()
             .enumerate()
             .filter(|(_, d)| s.days.contains(d))
-            .map(|(i, _)| t.week[i])
+            .map(|(i, _)| t.week_long[i])
             .collect::<Vec<_>>()
             .join(if lang.fa() { "، " } else { " " })
     };

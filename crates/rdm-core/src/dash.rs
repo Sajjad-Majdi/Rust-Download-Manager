@@ -234,7 +234,7 @@ fn parse_duration(s: &str) -> Option<f64> {
 fn parse_range(s: &str) -> Option<(u64, u64)> {
     let (a, b) = s.trim().split_once('-')?;
     let (a, b): (u64, u64) = (a.trim().parse().ok()?, b.trim().parse().ok()?);
-    (b >= a).then(|| (a, b - a + 1))
+    b.checked_sub(a)?.checked_add(1).map(|len| (a, len))
 }
 
 /// Fills `$RepresentationID$`, `$Number%05d$`, `$Bandwidth$`, `$Time$`, `$$`.
@@ -250,7 +250,7 @@ fn fill(tpl: &str, id: &str, bandwidth: u64, number: u64, time: u64) -> String {
         };
         let tag = &after[..b];
         let (name, fmt) = tag.split_once('%').unwrap_or((tag, ""));
-        let width: usize = fmt.trim_start_matches('0').trim_end_matches(['d', 'u', 'x', 'X']).parse().unwrap_or(0);
+        let width: usize = fmt.trim_start_matches('0').trim_end_matches(['d', 'u', 'x', 'X']).parse().unwrap_or(0).min(64);
         let num = |v: u64| format!("{v:0width$}");
         match name {
             "" => out.push('$'),
@@ -452,7 +452,7 @@ async fn track(job: &Job, mpd_url: &str, mpd: &Node, rep: &Rep<'_>, period_secs:
                 };
                 for _ in 0..count {
                     list.push((n, t));
-                    n += 1;
+                    n = n.saturating_add(1);
                     t = t.saturating_add(d);
                     if list.len() > MAX_PIECES {
                         return Err(fail("the video list is too long"));
@@ -462,14 +462,14 @@ async fn track(job: &Job, mpd_url: &str, mpd: &Node, rep: &Rep<'_>, period_secs:
         } else {
             let d: u64 = get(&a, "duration").and_then(|v| v.parse().ok()).filter(|&d| d > 0).ok_or_else(|| fail("the video list has no piece length"))?;
             let count = match get(&a, "endNumber").and_then(|v| v.parse::<u64>().ok()) {
-                Some(e) if e >= start => e - start + 1,
+                Some(e) if e >= start => e.saturating_sub(start).saturating_add(1),
                 _ => end_ticks.ok_or_else(|| fail("the video list doesn't say how long the video is"))?.div_ceil(d),
             };
-            if count as usize > MAX_PIECES {
+            if count > MAX_PIECES as u64 {
                 return Err(fail("the video list is too long"));
             }
             for i in 0..count {
-                list.push((start + i, i * d));
+                list.push((start.saturating_add(i), i.saturating_mul(d)));
             }
         }
         let mut pieces = Vec::with_capacity(list.len());

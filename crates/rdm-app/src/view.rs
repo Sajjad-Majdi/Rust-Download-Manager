@@ -66,13 +66,14 @@ pub fn main(app: &mut App, cv: &Canvas<'static>, a: &mut Anims, inp: &Input) -> 
     over::drop_hint(&mut ui, app, w, h);
     over::popup(&mut ui, app, crate::app::Win::Main, w, h);
     over::tooltip(&mut ui, w, h);
-    finish(ui, app)
+    finish(ui, app, crate::app::Win::Main)
 }
 
 /// Remembers where everything was (menus open under their buttons, tests click there).
-pub fn finish(ui: Ui, app: &mut App) -> Painted {
+pub fn finish(ui: Ui, app: &mut App, win: crate::app::Win) -> Painted {
+    app.anchors.retain(|(w, _), _| *w != win);
     for (r, h) in &ui.hits {
-        app.anchors.insert(*h, *r);
+        app.anchors.insert((win, *h), *r);
     }
     Painted { hits: ui.hits, ibeam: ui.ibeam }
 }
@@ -203,7 +204,7 @@ fn list_page(ui: &mut Ui, app: &mut App, page: Page, body: R) {
     let view = R::new(body.x, body.y + head_h, body.w, body.h - head_h);
     if live {
         ui.hits.push((view, Hit::Scrollbar));
-        app.anchors.insert(Hit::Scrollbar, view);
+        app.anchors.insert((crate::app::Win::Main, Hit::Scrollbar), view);
     }
 
     let sc = ui.a.spring(key(("sc", page)), app.scroll[pi], Spring::Snappy);
@@ -823,9 +824,20 @@ fn details(ui: &mut Ui, app: &mut App, i: &DownloadInfo, st: RowState, r: R) {
     let c = cell(k);
     k += 1;
     lab(ui, c, t.folder);
-    let dir = i.path.as_ref().and_then(|p| p.parent()).map(|p| p.display().to_string()).unwrap_or_default();
-    let d = ui.middle(&dir, inner(c).w, 13.5, 400);
-    ui.cv.text_ltr(&d, inner(c), 13.5, 400, Align::Left, th.text);
+    let b = inner(c);
+    let can_move = app.acts(&[i.id]).contains(&Act::Rename);
+    let dir = i
+        .path
+        .as_ref()
+        .and_then(|p| p.parent())
+        .map(|p| p.display().to_string())
+        .unwrap_or_else(|| app.settings.download_dir.display().to_string());
+    let tw = if can_move { (b.w - 36.0).max(0.0) } else { b.w };
+    let d = ui.middle(&dir, tw, 13.5, 400);
+    ui.cv.text_ltr(&d, R::new(b.x, b.y, tw, b.h), 13.5, 400, Align::Left, th.text);
+    if can_move {
+        ui.icon_btn(Hit::DetMoveFolder, R::new(b.r() - 32.0, b.y + 1.0, 32.0, 32.0), ic::FOLDER, 14.0, th.text2, t.choose_folder);
+    }
     // checksum: type it, then check
     let c = cell(k);
     k += 1;

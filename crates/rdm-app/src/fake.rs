@@ -129,6 +129,18 @@ impl Backend for FakeBackend {
         i.file_name = Some(name.trim().into());
         Ok(())
     }
+    fn move_to_folder(&self, id: DownloadId, dir: PathBuf) {
+        let mut st = self.0.borrow_mut();
+        st.log.push(format!("move_folder {} {}", id.0, dir.display()));
+        if let Ok(i) = find(&mut st, id) {
+            let name = i
+                .file_name
+                .clone()
+                .or_else(|| i.path.as_ref().and_then(|p| p.file_name()).map(|n| n.to_string_lossy().into_owned()))
+                .unwrap_or_else(|| crate::model::name_from_url(&i.url));
+            i.path = Some(dir.join(name));
+        }
+    }
     fn set_link(&self, id: DownloadId, url: &str) -> Result<(), String> {
         let mut st = self.0.borrow_mut();
         find(&mut st, id)?.url = url.into();

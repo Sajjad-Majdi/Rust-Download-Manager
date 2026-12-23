@@ -62,11 +62,12 @@
     }
   }
 
-  function maybeInteresting(url, ct) {
+  function maybeInteresting(url, ct, cl) {
     if (!url || SEGMENT_RE.test(url)) return false;
     if (MANIFEST_CT_RE.test(ct || "") || MANIFEST_URL_RE.test(url) || API_URL_RE.test(url)) return true;
-    // Also inspect short XML/text responses that might be extensionless manifests.
-    if (ct && /^(?:text\/plain|text\/xml|application\/xml|application\/octet-stream)/i.test(ct)) return true;
+    // Only inspect generic XML/text/binary responses when small and bounded so we never buffer huge streams.
+    if (ct && /^(?:text\/xml|application\/xml)/i.test(ct) && (!cl || cl <= MAX_TEXT)) return true;
+    if (ct && /^(?:text\/plain|application\/octet-stream)/i.test(ct) && cl > 0 && cl <= MAX_TEXT) return true;
     return false;
   }
 
@@ -88,7 +89,7 @@
                 const ct = (res.headers && res.headers.get("content-type")) || "";
                 const cl = parseInt((res.headers && res.headers.get("content-length")) || "0", 10) || 0;
                 if (cl > 4 * 1024 * 1024) return;
-                if (!maybeInteresting(url, ct)) return;
+                if (!maybeInteresting(url, ct, cl)) return;
                 const copy = res.clone();
                 copy.text().then((txt) => inspectText(url, ct, txt)).catch(() => {});
               } catch {}
@@ -114,7 +115,8 @@
       if (!res || seenResp.has(res) || !res.ok || res.type === "opaque") return false;
       const url = res.url || "";
       const ct = (res.headers && res.headers.get("content-type")) || "";
-      return maybeInteresting(url, ct);
+      const cl = parseInt((res.headers && res.headers.get("content-length")) || "0", 10) || 0;
+      return maybeInteresting(url, ct, cl);
     } catch {
       return false;
     }
@@ -172,7 +174,9 @@
                       }
                       buf += dec.decode();
                       inspectText(url, ct, buf);
-                    } catch {}
+                    } catch {} finally {
+                      reader.cancel().catch(() => {});
+                    }
                   })();
                   return pageStream;
                 } catch {}

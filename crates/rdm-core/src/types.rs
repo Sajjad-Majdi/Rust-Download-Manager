@@ -169,7 +169,8 @@ pub struct MediaSpec {
     pub manifest: Option<String>,
     /// Second direct file URL (audio) to download and join with the video URL.
     pub audio_url: Option<String>,
-    /// Headers for `audio_url`.
+    /// Headers for `audio_url` (sealed on disk; cleared on finish).
+    #[serde(default, with = "crate::secret::headers")]
     pub audio_headers: Vec<(String, String)>,
 }
 

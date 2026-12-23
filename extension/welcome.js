@@ -22,7 +22,7 @@ async function check() {
     badge.className = "badge bad";
     stTxt.textContent = t("reasonForbidden");
     body.textContent = t("statusFixForbidden");
-  } else if (r && r.missing) {
+  } else if (r && (r.missing || r.reason === "missing" || r.reason === "rdm_missing")) {
     badge.className = "badge bad";
     stTxt.textContent = t("notInstalled");
     body.textContent = t("welcomeMissingBody");

@@ -281,7 +281,8 @@ pub(crate) fn fix_clusters(data: &[u8], track_num: u8, src_scale: u64, offset_ms
             match cid {
                 ID_TIMECODE => {
                     let raw = read_uint(&cslice[sub_body..sub_end]);
-                    let ms = ((raw as u128 * src_scale as u128) / 1_000_000) as u64 + offset_ms;
+                    let scaled = ((raw as u128 * src_scale as u128) / 1_000_000).min(u64::MAX as u128) as u64;
+                    let ms = scaled.saturating_add(offset_ms);
                     write_uint(&mut cbody, ID_TIMECODE, ms);
                     saw_tc = true;
                 }

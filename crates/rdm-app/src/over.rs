@@ -14,7 +14,7 @@ pub const PRESETS: [u64; 6] = [0, 512, 1024, 2048, 5120, 10240];
 
 pub fn ghosts(ui: &mut Ui, app: &App) {
     let th = ui.th.clone();
-    let goal = app.anchors.get(&Hit::Tab(Page::Finished)).copied().unwrap_or(R::new(200.0, 8.0, 80.0, 32.0));
+    let goal = app.anchors.get(&(Win::Main, Hit::Tab(Page::Finished))).copied().unwrap_or(R::new(200.0, 8.0, 80.0, 32.0));
     for g in &app.ghosts {
         let dur = if g.done && !anim::reduced() { 0.55 } else { 0.22 };
         let t = (ui.a.since(g.t0, dur) / dur).clamp(0.0, 1.0);
@@ -187,7 +187,7 @@ pub fn popup(ui: &mut Ui, app: &mut App, win: Win, w: f32, h: f32) {
         None => anim::ease(Ease::Out, (ui.a.since(t0, 0.18) / 0.18).clamp(0.0, 1.0)),
     };
     let (mut pw, ph) = pop_size(ui, app, &kind);
-    let anchor = app.anchors.get(&owner).copied();
+    let anchor = app.anchors.get(&(win, owner)).copied();
     if at.is_none() && let (Some(a), PopKind::Menu(_)) = (anchor, &kind) {
         pw = pw.max(a.w.min(460.0));
     }

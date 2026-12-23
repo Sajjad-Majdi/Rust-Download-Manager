@@ -208,6 +208,34 @@ async function renderPageFormatsRow(tab, siteRes, list) {
       li.append(box);
       return;
     }
+    const pollComponent = (btn, txt) => {
+      const tick = async () => {
+        if (!li.isConnected) return;
+        const st = await safeSend({ type: "component", action: "status" });
+        if (!li.isConnected) return;
+        const d = st && st.data;
+        const isInstalled = !!(st && st.ok && st.reason !== "component_loading" && st.reason !== "needs_component" && (!d || d.installed === true || (d.loading === undefined && d.installed === undefined)));
+        const isLoading = !!(st && (st.reason === "component_loading" || (d && d.loading)));
+        if (isInstalled) {
+          btn?.remove();
+          await load();
+          return;
+        }
+        if (isLoading) {
+          const pct = d && typeof d.percent === "number" ? ` ${Math.round(d.percent)}%` : "";
+          small.textContent = t("reasonComponentLoading") + pct;
+          setTimeout(tick, 900);
+          return;
+        }
+        if (btn && txt) {
+          btn.className = "fail";
+          swapText(txt, t("installComponent"));
+        }
+        setRowError(li, (d && d.error) || replyErrText(st));
+      };
+      setTimeout(tick, 900);
+    };
+
     if (r && r.reason === "needs_component") {
       small.textContent = t("needsComponentHint");
       const btn = document.createElement("button");
@@ -221,17 +249,30 @@ async function renderPageFormatsRow(tab, siteRes, list) {
         btn.className = "wait";
         swapText(txt, t("installingComponent"));
         const inst = await safeSend({ type: "component", action: "install" });
-        if (inst && inst.ok) {
+        const d = inst && inst.data;
+        const isInstalled = !!(inst && inst.ok && (!d || d.installed === true || (d.loading === undefined && d.installed === undefined)));
+        const isLoading = !!(inst && (inst.reason === "component_loading" || (d && d.loading)));
+        if (isInstalled) {
           btn.remove();
           await load();
+        } else if (isLoading) {
+          const pct = d && typeof d.percent === "number" ? ` ${Math.round(d.percent)}%` : "";
+          small.textContent = t("reasonComponentLoading") + pct;
+          pollComponent(btn, txt);
         } else {
           btn.className = "fail";
           swapText(txt, t("installComponent"));
-          setRowError(li, replyErrText(inst));
+          setRowError(li, (d && d.error) || replyErrText(inst));
         }
       });
       li.querySelector("button")?.remove();
       li.append(btn);
+      return;
+    }
+    if (r && r.reason === "component_loading") {
+      const pct = r.data && typeof r.data.percent === "number" ? ` ${Math.round(r.data.percent)}%` : "";
+      small.textContent = t("reasonComponentLoading") + pct;
+      pollComponent(null, null);
       return;
     }
     small.textContent = replyErrText(r);
@@ -348,6 +389,19 @@ async function media() {
         go.className = "wait";
         setRowError(li, "");
         swapText(txt, t("waiting"));
+        const mediaHint =
+          m.type === "video/hls" || m.type === "video/dash" || m.manifest
+            ? {
+                kind: m.type === "video/dash" ? "dash" : m.type === "video/hls" ? "hls" : "direct",
+                video: null,
+                audio: null,
+                audio_only: !!m.audioOnly,
+                height: m.height || 0,
+                format: m.format || (m.type === "video/dash" ? "DASH" : m.type === "video/hls" ? "HLS" : ""),
+                title: cleanName,
+                ...(m.manifest ? { manifest: m.manifest } : {}),
+              }
+            : null;
         const r = await safeSend({
           type: "offer-media",
           url: m.url,
@@ -357,6 +411,7 @@ async function media() {
           quality: true,
           name: cleanName,
           size: m.size || 0,
+          media: mediaHint,
         });
         const cancelled = r && r.outcome === "declined" && r.reason === "user";
         go.className = r && r.taken ? "sent" : cancelled ? "ghost" : "fail";

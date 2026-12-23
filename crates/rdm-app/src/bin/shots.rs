@@ -128,6 +128,25 @@ fn main() {
         go(&format!("c-tray-{th}"), dark, false, fake::sample(), (420.0, 520.0), 1.0, &|s| s.what = What::Tray);
         go(&format!("c-tray-menu-{th}"), dark, false, fake::sample(), (260.0, 320.0), 1.0, &|s| s.what = What::TrayMenu);
         go(&format!("d-limit-{th}"), dark, false, fake::sample(), big, 1.0, &|s| s.app.show_popup(PopKind::Limit(LimitOf::Total), Hit::LimitBtn, None, Win::Main));
+        go(&format!("d-row-menu-{th}"), dark, false, fake::sample(), big, 1.0, &|s| {
+            let id = s.app.infos[0].id;
+            rdm_app::input::right_click(&mut s.app, Hit::Row(id), 420.0, 180.0, Win::Main);
+        });
+        go(&format!("e-error-{th}"), dark, false, fake::sample(), big, 1.0, &|s| {
+            let mut fail = fake::info(91, "broken-archive-2026.tar.zst", "archive", Some(500_000_000), 120_000_000, rdm_core::Status::Failed);
+            fail.error_kind = Some(rdm_core::ErrorKind::DiskFull);
+            s.be.0.borrow_mut().list = vec![fail];
+            s.app.refresh();
+            s.app.error("Not enough free space on disk");
+        });
+        go(&format!("e-empty-{th}"), dark, false, vec![], big, 1.0, &|_| {});
+        go(&format!("e-long-name-{th}"), dark, false, vec![fake::info(1, "a very long name of a film that never ends and does not fit in any row of any window, not even in a wide one (2026) [1080p].mkv", "video", Some(4_000_000_000), 1_200_000_000, rdm_core::Status::Running)], (640.0, 440.0), 1.0, &|_| {});
+        go(&format!("2-open-paused-{th}"), dark, false, fake::sample(), big, 1.0, &|s| {
+            let id = rdm_core::DownloadId(9);
+            s.app.sel = vec![id];
+            s.app.open_row(Some(id));
+            s.app.scroll[0] = 400.0;
+        });
     }
     go("d-row-menu", false, false, fake::sample(), big, 1.0, &|s| {
         let id = s.app.infos[0].id;

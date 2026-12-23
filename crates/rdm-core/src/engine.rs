@@ -129,6 +129,8 @@ struct Item {
     net_check_at: Instant,
     net_checking: bool,
     file_missing: bool,
+    /// Target path while a file move/rename is running outside the state lock.
+    moving_to: Option<PathBuf>,
 }
 
 struct Running {
@@ -564,6 +566,9 @@ impl Engine {
         let inner = self.inner.clone();
         let mut st = inner.state.lock().unwrap();
         let item = st.items.get_mut(&id).ok_or(Error::NotFound(id))?;
+        if item.moving_to.is_some() {
+            return Err(Error::File("the file is being moved".into()));
+        }
         if item.run.is_some() || matches!(item.rec.status, Status::Completed | Status::Verifying) {
             return Ok(());
         }
@@ -604,6 +609,9 @@ impl Engine {
     pub fn remove(&self, id: DownloadId, delete_file: bool) -> Result<()> {
         let mut st = self.inner.state.lock().unwrap();
         let item = st.items.get_mut(&id).ok_or(Error::NotFound(id))?;
+        if item.moving_to.is_some() {
+            return Err(Error::File("the file is being moved".into()));
+        }
         if let Some(run) = &mut item.run {
             // Finished off in `finish` once the task lets go of the file.
             run.remove = Some(delete_file);
@@ -650,7 +658,7 @@ impl Engine {
         {
             let st = self.inner.state.lock().unwrap();
             let item = st.items.get(&id).ok_or(Error::NotFound(id))?;
-            if item.run.is_some() {
+            if item.run.is_some() || item.moving_to.is_some() {
                 return Err(Error::File("pause the download first".into()));
             }
         }
@@ -815,71 +823,118 @@ impl Engine {
     }
 
     fn relocate(&self, id: DownloadId, dir: Option<PathBuf>, name: Option<String>) -> Result<()> {
-        let mut st = self.inner.state.lock().unwrap();
-        let item = st.items.get_mut(&id).ok_or(Error::NotFound(id))?;
-        if item.run.is_some() || item.rec.status == Status::Verifying {
-            return Err(Error::File("pause the download first".into()));
+        struct MoveGuard<'a> {
+            inner: &'a Inner,
+            id: DownloadId,
+            armed: bool,
         }
-        let rec = &mut item.rec;
-        let Some(old) = rec.path.clone() else {
-            // Not started yet: just remember the wishes.
-            if let Some(d) = dir {
-                rec.dir = Some(d);
-            }
-            if let Some(n) = name {
-                rec.file_name = Some(n);
-                rec.name_from_user = true;
-            }
-            st.dirty = true;
-            drop(st);
-            self.inner.emit(Event::Changed(id));
-            return Ok(());
-        };
-        let new_dir = dir.clone().unwrap_or_else(|| old.parent().unwrap_or(Path::new(".")).to_path_buf());
-        let new_name = name.clone().unwrap_or_else(|| old.file_name().unwrap_or_default().to_string_lossy().into());
-        let target = new_dir.join(&new_name);
-        if target == old {
-            return Ok(());
-        }
-        let same_file_ci = cfg!(windows)
-            && old.parent() == Some(new_dir.as_path())
-            && old.file_name().is_some_and(|o| o.to_string_lossy().to_lowercase() == new_name.to_lowercase());
-        if !same_file_ci && (target.exists() || part_path(&target).exists()) {
-            return Err(Error::File(format!("{} already exists", target.display())));
-        }
-        let target_taken = st.items.values().any(|other| {
-            other.rec.id != id
-                && other.rec.status != Status::Completed
-                && other.rec.path.as_deref().is_some_and(|p| {
-                    if cfg!(windows) {
-                        p.to_string_lossy().eq_ignore_ascii_case(&target.to_string_lossy())
-                    } else {
-                        p == target
+        impl Drop for MoveGuard<'_> {
+            fn drop(&mut self) {
+                if self.armed {
+                    if let Ok(mut st) = self.inner.state.lock()
+                        && let Some(it) = st.items.get_mut(&self.id)
+                    {
+                        it.moving_to = None;
                     }
-                })
-        });
-        if !same_file_ci && target_taken {
-            return Err(Error::File(format!("{} is already used by another download", target.display())));
+                    self.inner.wake.notify_one();
+                }
+            }
         }
+
+        let same_path = |a: &Path, b: &Path| {
+            if cfg!(windows) {
+                a.to_string_lossy().eq_ignore_ascii_case(&b.to_string_lossy())
+            } else {
+                a == b
+            }
+        };
+
+        let (new_dir, new_name, target, done, from, to, is_mux) = {
+            let mut st = self.inner.state.lock().unwrap();
+            let item = st.items.get_mut(&id).ok_or(Error::NotFound(id))?;
+            if item.run.is_some() || item.rec.status == Status::Verifying {
+                return Err(Error::File("pause the download first".into()));
+            }
+            if item.moving_to.is_some() {
+                return Err(Error::File("the file is already being moved".into()));
+            }
+            let Some(old) = item.rec.path.clone() else {
+                // Not started yet: just remember the wishes.
+                if let Some(d) = dir {
+                    item.rec.dir = Some(d);
+                }
+                if let Some(n) = name {
+                    item.rec.file_name = Some(n);
+                    item.rec.name_from_user = true;
+                }
+                st.dirty = true;
+                drop(st);
+                self.inner.emit(Event::Changed(id));
+                return Ok(());
+            };
+            let new_dir = dir.clone().unwrap_or_else(|| old.parent().unwrap_or(Path::new(".")).to_path_buf());
+            let new_name = name.clone().unwrap_or_else(|| old.file_name().unwrap_or_default().to_string_lossy().into());
+            let target = new_dir.join(&new_name);
+            if target == old {
+                return Ok(());
+            }
+            let same_file_ci = cfg!(windows)
+                && old.parent() == Some(new_dir.as_path())
+                && old.file_name().is_some_and(|o| o.to_string_lossy().to_lowercase() == new_name.to_lowercase());
+            if !same_file_ci && (target.exists() || part_path(&target).exists()) {
+                return Err(Error::File(format!("{} already exists", target.display())));
+            }
+            let target_taken = st.items.values().any(|other| {
+                other.rec.id != id
+                    && ((other.rec.status != Status::Completed
+                        && other.rec.path.as_deref().is_some_and(|p| same_path(p, &target)))
+                        || other.moving_to.as_deref().is_some_and(|p| same_path(p, &target)))
+            });
+            if !same_file_ci && target_taken {
+                return Err(Error::File(format!("{} is already used by another download", target.display())));
+            }
+            let item = st.items.get_mut(&id).ok_or(Error::NotFound(id))?;
+            let done = item.rec.status == Status::Completed;
+            let from = if done { old.clone() } else { item.rec.part_file().expect("has a path") };
+            let moved = Record { path: Some(target.clone()), ..item.rec.clone() };
+            let to = if done { target.clone() } else { moved.part_file().expect("has a path") };
+            let is_mux = !done && item.rec.mux.is_some();
+            item.moving_to = Some(target.clone());
+            (new_dir, new_name, target, done, from, to, is_mux)
+        };
+
+        // File I/O (including cross-drive copy) runs with no lock held.
+        let mut guard = MoveGuard { inner: &self.inner, id, armed: true };
         std::fs::create_dir_all(&new_dir).map_err(|e| Error::File(format!("can't create {}: {e}", new_dir.display())))?;
-        let item = st.items.get_mut(&id).ok_or(Error::NotFound(id))?;
-        let rec = &mut item.rec;
-        let done = rec.status == Status::Completed;
-        let from = if done { old.clone() } else { rec.part_file().expect("has a path") };
-        let moved = Record { path: Some(target.clone()), ..rec.clone() };
-        let to = if done { target.clone() } else { moved.part_file().expect("has a path") };
-        if from.exists() {
-            move_file(&from, &to).map_err(|e| Error::File(format!("can't move the file: {e}")))?;
-        } else if done {
-            return Err(Error::File("the file is no longer there".into()));
+        if from != to {
+            if from.exists() {
+                move_file(&from, &to).map_err(|e| Error::File(format!("can't move the file: {e}")))?;
+            } else if done {
+                return Err(Error::File("the file is no longer there".into()));
+            }
+            if is_mux {
+                for (src, dst) in [
+                    (crate::mux::video_part(&from), crate::mux::video_part(&to)),
+                    (crate::mux::audio_part(&from), crate::mux::audio_part(&to)),
+                ] {
+                    if src.exists() {
+                        move_file(&src, &dst).map_err(|e| Error::File(format!("can't move the file: {e}")))?;
+                    }
+                }
+            }
         }
-        rec.path = Some(target);
-        rec.file_name = Some(new_name);
+
+        let mut st = self.inner.state.lock().unwrap();
+        guard.armed = false;
+        let item = st.items.get_mut(&id).ok_or(Error::NotFound(id))?;
+        item.moving_to = None;
+        item.rec.path = Some(target);
+        item.rec.file_name = Some(new_name);
         if name.is_some() {
-            rec.name_from_user = true;
+            item.rec.name_from_user = true;
         }
         if dir.is_some() {
-            rec.dir = Some(new_dir);
+            item.rec.dir = Some(new_dir);
         }
         item.file_missing = false;
         st.dirty = true;
@@ -887,6 +942,7 @@ impl Engine {
         drop(st);
         self.inner.log.write(format!("#{} moved or renamed", id.0));
         self.inner.emit(Event::Changed(id));
+        self.inner.wake.notify_one();
         Ok(())
     }
 
@@ -990,6 +1046,9 @@ impl Engine {
         let ck = Checksum::parse(checksum).ok_or_else(|| Error::InvalidChecksum(checksum.into()))?;
         let mut st = self.inner.state.lock().unwrap();
         let item = st.items.get_mut(&id).ok_or(Error::NotFound(id))?;
+        if item.moving_to.is_some() {
+            return Err(Error::File("the file is being moved".into()));
+        }
         item.rec.checksum = Some(ck);
         item.rec.checksum_ok = None;
         let done = item.rec.status == Status::Completed;
@@ -1157,6 +1216,7 @@ impl Item {
             net_check_at: Instant::now(),
             net_checking: false,
             file_missing: false,
+            moving_to: None,
         }
     }
 
@@ -1382,6 +1442,9 @@ impl Inner {
                 item.rec.headers.clear();
                 item.rec.first_headers.clear();
                 item.rec.body = None;
+                if let Some(m) = &mut item.rec.media {
+                    m.audio_headers.clear();
+                }
                 item.rec.auto_retries = 0;
                 self.log.write(format!("#{} downloaded, checking", id.0));
                 self.clone().verify_item(&mut st, id);
@@ -1394,6 +1457,9 @@ impl Inner {
                 item.rec.headers.clear();
                 item.rec.first_headers.clear();
                 item.rec.body = None;
+                if let Some(m) = &mut item.rec.media {
+                    m.audio_headers.clear();
+                }
                 item.rec.auto_retries = 0;
                 count.0 = 1;
                 self.log.write(format!("#{} finished", id.0));
@@ -1671,6 +1737,7 @@ impl Inner {
             .filter(|id| {
                 let i = &st.items[id];
                 i.run.is_none()
+                    && i.moving_to.is_none()
                     && i.rec.status == Status::Queued
                     && (i.rec.lane == Lane::Now || st.later_open)
             })
@@ -1831,7 +1898,9 @@ impl Sink for Inner {
     fn path_taken(&self, id: DownloadId, path: &Path) -> bool {
         let st = self.state.lock().unwrap();
         st.items.values().any(|i| {
-            i.rec.id != id && i.rec.status != Status::Completed && i.rec.path.as_deref() == Some(path)
+            i.rec.id != id
+                && ((i.rec.status != Status::Completed && i.rec.path.as_deref() == Some(path))
+                    || i.moving_to.as_deref() == Some(path))
         })
     }
 }

@@ -55,7 +55,7 @@ pub fn page(ui: &mut Ui, app: &mut App, body: R) {
     let (cx, cw) = if narrow { (x0, total) } else { (x0 + sw + 20.0, total - sw - 20.0) };
     if live {
         ui.hits.push((view, Hit::Scrollbar));
-        app.anchors.insert(Hit::Scrollbar, view);
+        app.anchors.insert((crate::app::Win::Main, Hit::Scrollbar), view);
     }
     let sc = ui.a.spring(key("sc_set"), app.scroll[3], Spring::Snappy);
     let fade = ui.a.appear(key(("secin", app.section)), live, 0.24);

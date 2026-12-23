@@ -60,7 +60,7 @@ fn boxes(d: &[u8], from: usize, to: usize) -> Result<Vec<Bx>, String> {
             1 => (be64(d, at + 8).ok_or_else(bad)?, 16),
             s => (s, 8),
         };
-        if size < head as u64 || at as u64 + size > to as u64 {
+        if size < head as u64 || size > (to - at) as u64 {
             return Err(bad());
         }
         let end = at + size as usize;
@@ -186,6 +186,10 @@ fn retrack(init: &Init, id: u32, scale: Option<(u32, u32)>) -> Result<Vec<u8>, S
             let v = *t.get(elst.body).ok_or_else(bad)?;
             let n = be32(&t, elst.body + 4).ok_or_else(bad)? as usize;
             let step = if v == 1 { 20 } else { 12 };
+            let need = n.checked_mul(step).and_then(|x| elst.body.checked_add(8)?.checked_add(x));
+            if need.is_none_or(|e| e > elst.end) {
+                return Err(bad());
+            }
             for i in 0..n {
                 let at = elst.body + 8 + i * step;
                 if v == 1 {
@@ -343,7 +347,13 @@ pub(crate) fn sidx_ranges(d: &[u8], at: u64) -> Result<Vec<(u64, u64)>, String> 
     p += 2;
     let count = u16::from_be_bytes(d.get(p..p + 2).ok_or_else(bad)?.try_into().unwrap()) as usize;
     p += 2;
-    let mut start = at + s.end as u64 + first_offset;
+    let mut start = at
+        .checked_add(s.end as u64)
+        .and_then(|v| v.checked_add(first_offset))
+        .ok_or_else(bad)?;
+    if count.checked_mul(12).and_then(|n| p.checked_add(n)).is_none_or(|e| e > s.end) {
+        return Err(bad());
+    }
     let mut out = Vec::with_capacity(count);
     for i in 0..count {
         let r = be32(d, p + i * 12).ok_or_else(bad)?;
@@ -352,7 +362,7 @@ pub(crate) fn sidx_ranges(d: &[u8], at: u64) -> Result<Vec<(u64, u64)>, String> 
         }
         let len = (r & 0x7fff_ffff) as u64;
         out.push((start, len));
-        start += len;
+        start = start.checked_add(len).ok_or_else(bad)?;
     }
     Ok(out)
 }
@@ -396,7 +406,7 @@ fn scan_file_boxes(f: &mut File) -> Result<Vec<FileBox>, String> {
             }
             s => (s, 8u64),
         };
-        if size < head || at + size > len {
+        if size < head || size > len - at {
             return Err(bad());
         }
         out.push(FileBox { kind, start: at, end: at + size });
@@ -589,6 +599,9 @@ fn remap_trak_offsets(trak: &[u8], map: &[(u64, u64, u64)], force_co64: bool) ->
                 }
                 b"stco" => {
                     let count = be32(d, c.body + 4).ok_or_else(bad)? as usize;
+                    if count.checked_mul(4).and_then(|n| c.body.checked_add(8)?.checked_add(n)).is_none_or(|e| e > c.end) {
+                        return Err(bad());
+                    }
                     let mut offs = Vec::with_capacity(count);
                     for i in 0..count {
                         let old = be32(d, c.body + 8 + i * 4).ok_or_else(bad)? as u64;
@@ -611,6 +624,9 @@ fn remap_trak_offsets(trak: &[u8], map: &[(u64, u64, u64)], force_co64: bool) ->
                 }
                 b"co64" => {
                     let count = be32(d, c.body + 4).ok_or_else(bad)? as usize;
+                    if count.checked_mul(8).and_then(|n| c.body.checked_add(8)?.checked_add(n)).is_none_or(|e| e > c.end) {
+                        return Err(bad());
+                    }
                     let mut body = vec![0u8; 4];
                     body.extend_from_slice(&(count as u32).to_be_bytes());
                     for i in 0..count {
