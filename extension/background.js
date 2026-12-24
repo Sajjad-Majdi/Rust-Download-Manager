@@ -109,6 +109,12 @@ function ensureSharedPort() {
   return { port };
 }
 
+// A download is on its way: the bridge starts now, while the browser is still finding out the name of the file.
+function warmPort() {
+  if (sharedPort || coldStartGate || !cachedSettings.catchDownloads) return;
+  if (!ensureSharedPort().error) armSharedIdle();
+}
+
 function sendOnSharedPort(message, waitMs) {
   return new Promise((resolve) => {
     clearTimeout(sharedIdleTimer);
@@ -1117,6 +1123,7 @@ chrome.downloads?.onCreated?.addListener((item) => {
   if (method !== "GET" && method !== "POST") return;
   if (method === "POST" && ((rec && rec.bodyUnreadable) || (rdmFeaturesKnown && !rdmFeatures.has("post")))) return;
 
+  warmPort();
   // Pause synchronously so the browser holds the download until onDeterminingFilename decides.
   state.pausedByUs = true;
   try {
@@ -1187,6 +1194,7 @@ chrome.downloads?.onDeterminingFilename?.addListener((item, suggest) => {
         return;
       }
       // Coexistence check (F-24): if IDM or another manager already canceled/took it, do NOT double-download!
+      const store = storeIdForTab(tabId, !!item.incognito);
       const [cur] = (await chrome.downloads.search({ id: item.id }).catch(() => [])) || [];
       if (!cur || cur.state !== "in_progress") {
         doneSuggest();
@@ -1203,7 +1211,7 @@ chrome.downloads?.onDeterminingFilename?.addListener((item, suggest) => {
       }
       const url = item.finalUrl || item.url;
       const realName = resolveFileName(item, rec);
-      const storeId = await storeIdForTab(tabId, !!item.incognito);
+      const storeId = await store;
       const size = item.totalBytes > 0 ? item.totalBytes : item.fileSize > 0 ? item.fileSize : rec && rec.size > 0 ? rec.size : null;
       const mime = item.mime || (rec && rec.mime) || null;
       const offerItem = await toItem({
@@ -1478,6 +1486,8 @@ chrome.webRequest.onHeadersReceived.addListener(
       if (resSize > 0) rec.size = resSize;
       rec.compressed = !!ce && ce !== "identity";
       rec.disposition = cd.isAttachment;
+      // the headers come before the browser makes a download of it
+      if (cd.isAttachment && (d.type === "main_frame" || d.type === "sub_frame") && d.statusCode < 300) warmPort();
       rec.cdFilename = cd.filename || RDM.filenameFromContentType(h["content-type"]) || rec.cdFilename;
       rec.headersAt = Date.now();
       const cap = recall(d.url);

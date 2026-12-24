@@ -30,6 +30,18 @@ pub fn default_categories() -> Vec<Category> {
     ]
 }
 
+/// The file types of a typed line: ".mp3, *.WAV flac" are mp3, wav and flac.
+pub fn parse_extensions(text: &str) -> Vec<String> {
+    let mut v: Vec<String> = vec![];
+    for w in text.split(|c: char| c.is_whitespace() || matches!(c, ',' | ';' | '/' | '|' | '،' | '؛')) {
+        let e = w.rsplit('.').next().unwrap_or("").trim_matches('*').to_lowercase();
+        if !e.is_empty() && e.len() <= 20 && !e.contains(['\\', ':', '?', '"', '<', '>', '*']) && !v.contains(&e) {
+            v.push(e);
+        }
+    }
+    v
+}
+
 /// Key used for files that match no category.
 pub const OTHER: &str = "other";
 
@@ -44,6 +56,12 @@ pub fn category_for<'a>(categories: &'a [Category], file_name: &str) -> Option<&
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reads_typed_extensions() {
+        assert_eq!(parse_extensions(" .mp3, *.WAV flac،.tar.gz ; .mp3 . "), ["mp3", "wav", "flac", "gz"]);
+        assert!(parse_extensions(" , ").is_empty());
+    }
 
     #[test]
     fn finds_by_extension() {

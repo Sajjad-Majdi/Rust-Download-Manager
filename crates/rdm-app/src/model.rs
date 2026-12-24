@@ -40,6 +40,7 @@ pub fn row_state(i: &DownloadInfo) -> RowState {
         Status::Completed if i.file_missing => RowState::Missing,
         Status::Completed => RowState::Done,
         Status::Verifying => RowState::Verifying,
+        Status::Running if i.finishing => RowState::Verifying,
         Status::Running if i.retry.is_some_and(|r| r.whole) => RowState::Retrying,
         Status::Running if i.downloaded == 0 && i.speed < 1.0 => RowState::Connecting,
         Status::Running => RowState::Running,
@@ -451,7 +452,7 @@ pub fn still_text(i: &DownloadInfo, s: RowState, lang: Lang, line_pos: Option<us
         }
         RowState::Missing => t.file_missing.to_string(),
         RowState::Connecting => t.connecting.to_string(),
-        RowState::Verifying => t.checking.to_string(),
+        RowState::Verifying => if i.status == Status::Running { t.saving } else { t.checking }.to_string(),
         RowState::Retrying => i.retry.map(|r| retry_text(r, lang)).unwrap_or_else(|| t.connecting.to_string()),
         RowState::Running => fmt::speed(i.speed, lang),
     }
@@ -511,6 +512,7 @@ mod tests {
             added_at: 1_765_000_000 + id as i64,
             completed_at: None,
             active_ms: 0,
+            finishing: false,
         }
     }
 

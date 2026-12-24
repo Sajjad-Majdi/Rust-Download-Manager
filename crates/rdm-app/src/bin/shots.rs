@@ -21,7 +21,7 @@ struct Shot {
     scale: f32,
     hover: Option<Hit>,
     focus: Option<Hit>,
-    /// What to draw: the main window, the browser's question, the tray panel or the tray menu.
+    /// What to draw: the main window, the browser's question, the note or the tray menu.
     what: What,
 }
 
@@ -29,7 +29,7 @@ struct Shot {
 enum What {
     Main,
     Ask(u64),
-    Tray,
+    Note,
     TrayMenu,
 }
 
@@ -60,7 +60,7 @@ fn take(dev: &'static Dev, out: &Path, name: &str, mut s: Shot) {
         match s.what {
             What::Main => drop(view::main(&mut s.app, &cv, &mut a, &i)),
             What::Ask(id) => drop(tray_view::ask(&mut s.app, &cv, &mut a, &i, id)),
-            What::Tray => drop(tray_view::panel(&mut s.app, &cv, &mut a, &i, 0.0)),
+            What::Note => drop(tray_view::note(&mut s.app, &cv, &mut a, &i)),
             What::TrayMenu => drop(tray_view::menu(&mut s.app, &cv, &mut a, &i, 0.0)),
         }
         assert!(cv.end(), "drawing failed");
@@ -86,15 +86,6 @@ fn main() {
         take(dev, &out, name, s);
         println!("{name}");
     };
-    // the small icon by the clock in each state
-    if "t-icon".contains(&only) {
-        for (n, pct, state) in [("idle", -1, 0), ("busy", 60, 1), ("paused", -1, 2), ("failed", -1, 3)] {
-            for size in [16, 24, 32] {
-                let px = rdm_app::trayicon::draw(dev, size, pct, state).expect("icon");
-                save_png(&out.join(format!("t-icon-{n}-{size}.png")), size, size, &px).expect("png");
-            }
-        }
-    }
     let big = (1040.0, 700.0);
     // two queues more, one planned for the night with its settings open
     let queues = |s: &mut Shot| {
@@ -199,6 +190,15 @@ fn main() {
                 s.app.section = k;
             });
         }
+        go(&format!("a-set-types-{th}"), dark, dark, fake::sample(), (820.0, 640.0), 1.0, &|s| {
+            s.app.go(Page::Settings);
+            s.app.section = 1;
+            s.app.add_type();
+            s.app.fields.set(FieldId::TypeName(0), "Subtitles");
+            s.app.fields.set(FieldId::TypeExt(0), "srt ass");
+            s.app.blur();
+            s.app.focus_field(FieldId::TypeExt(0));
+        });
         for (n, st) in [("quiet", State::Quiet), ("newest", State::Newest), ("ready", State::Ready(offer.clone())), ("getting", State::Getting(offer.clone(), 0.45))] {
             go(&format!("a-set-version-{n}-{th}"), dark, false, fake::sample(), (850.0, 580.0), 1.0, &|s| {
                 s.app.on_update(st.clone());
@@ -225,7 +225,15 @@ fn main() {
             s.app.fields.set(FieldId::CardQueue(id), &n);
             s.app.focus_field(FieldId::CardQueue(id));
         });
-        go(&format!("c-tray-{th}"), dark, false, fake::sample(), (420.0, 520.0), 1.0, &|s| s.what = What::Tray);
+        for (n, rows, fa) in [("one", 1usize, false), ("three", 3, false), ("fa", 2, true)] {
+            let (w, h) = tray_view::note_size(rows);
+            go(&format!("c-note-{n}-{th}"), dark, fa, fake::sample(), (w + 2.0 * tray_view::MARGIN, h + 2.0 * tray_view::MARGIN), 1.0, &|s| {
+                for k in 1..=rows as u64 {
+                    s.app.tell_caught(rdm_core::DownloadId(k));
+                }
+                s.what = What::Note;
+            });
+        }
         go(&format!("c-tray-menu-{th}"), dark, false, fake::sample(), (260.0, 320.0), 1.0, &|s| s.what = What::TrayMenu);
         go(&format!("d-limit-{th}"), dark, false, fake::sample(), big, 1.0, &|s| s.app.show_popup(PopKind::Limit(LimitOf::Total), Hit::LimitBtn, None, Win::Main));
         go(&format!("d-row-menu-{th}"), dark, false, fake::sample(), big, 1.0, &|s| {

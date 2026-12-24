@@ -318,6 +318,7 @@ pub fn info(id: u64, name: &str, cat: &str, total: Option<u64>, done: u64, statu
         added_at: chrono::Local::now().timestamp() - 3600,
         completed_at: None,
         active_ms: 0,
+        finishing: false,
     }
 }
 

@@ -277,6 +277,9 @@ pub struct DownloadInfo {
     /// How long it has been downloading, in milliseconds, without waiting and pauses (0 = not known).
     #[serde(default)]
     pub active_ms: u64,
+    /// Every byte is here; the file is being put together and gets its name.
+    #[serde(default)]
+    pub finishing: bool,
 }
 
 impl DownloadInfo {

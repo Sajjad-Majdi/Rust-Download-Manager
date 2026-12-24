@@ -18,6 +18,8 @@ pub struct Prefs {
     pub notify_finished: bool,
     pub notify_failed: bool,
     pub notify_later: bool,
+    /// A small window tells that a browser download was taken.
+    pub notify_caught: bool,
     /// Older versions kept "ask before each download" here; `App::new` moves it to the engine's settings.
     pub ask_each: bool,
     /// Finished page order: newest, type, size, name.
@@ -48,6 +50,7 @@ impl Default for Prefs {
             notify_finished: true,
             notify_failed: true,
             notify_later: true,
+            notify_caught: true,
             ask_each: false,
             sort: "newest".into(),
             nav_open: true,

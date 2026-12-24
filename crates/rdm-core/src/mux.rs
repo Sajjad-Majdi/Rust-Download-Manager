@@ -301,6 +301,7 @@ pub(crate) async fn run(job: &mut Job) -> Result<bool, Failure> {
         }
     }
 
+    job.live.finishing.store(true, Ordering::Relaxed);
     // Join the two completed track files into `part`, then remove the temporary tracks.
     let container = state.container.unwrap_or(Container::Mp4);
     let vp = v_path.clone();

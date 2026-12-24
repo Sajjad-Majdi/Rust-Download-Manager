@@ -135,6 +135,7 @@ mod win {
     use std::ptr::{null, null_mut};
 
     use windows_sys::Win32::Foundation::{GlobalFree, HANDLE};
+    use windows_sys::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoUninitialize};
     use windows_sys::Win32::System::DataExchange::{
         CloseClipboard, EmptyClipboard, GetClipboardData, OpenClipboard, SetClipboardData,
     };
@@ -143,7 +144,7 @@ mod win {
         HKEY, HKEY_CURRENT_USER, KEY_READ, KEY_WRITE, REG_DWORD, REG_OPTION_NON_VOLATILE, REG_SZ, RegCloseKey,
         RegCreateKeyExW, RegDeleteValueW, RegOpenKeyExW, RegQueryValueExW, RegSetValueExW,
     };
-    use windows_sys::Win32::UI::Shell::ShellExecuteW;
+    use windows_sys::Win32::UI::Shell::{SEE_MASK_NOASYNC, SHELLEXECUTEINFOW, ShellExecuteExW};
     use windows_sys::Win32::UI::WindowsAndMessaging::{MB_ICONERROR, MB_OK, MessageBoxW, SW_SHOWNORMAL};
 
     const CF_UNICODETEXT: u32 = 13;
@@ -153,12 +154,27 @@ mod win {
     }
 
     pub fn shell_open(target: &Path) {
-        let op = wide(OsStr::new("open"));
         let file = wide(target.as_os_str());
-        // SAFETY: valid null-terminated strings.
-        unsafe {
-            ShellExecuteW(null_mut(), op.as_ptr(), file.as_ptr(), null(), null(), SW_SHOWNORMAL);
-        }
+        // On a thread of its own: it can run a message loop and take long (a sleeping disk, shell extensions), and
+        // our windows go on meanwhile.
+        std::thread::spawn(move || {
+            let op = wide(OsStr::new("open"));
+            // SAFETY: valid null-terminated strings; COM is opened and closed on this thread.
+            unsafe {
+                let com = CoInitializeEx(null(), COINIT_APARTMENTTHREADED as u32) >= 0;
+                // NOASYNC: everything is done before this thread ends
+                let mut i: SHELLEXECUTEINFOW = std::mem::zeroed();
+                i.cbSize = size_of::<SHELLEXECUTEINFOW>() as u32;
+                i.fMask = SEE_MASK_NOASYNC;
+                i.lpVerb = op.as_ptr();
+                i.lpFile = file.as_ptr();
+                i.nShow = SW_SHOWNORMAL;
+                ShellExecuteExW(&mut i);
+                if com {
+                    CoUninitialize();
+                }
+            }
+        });
     }
 
     pub fn message_box(text: &str) {

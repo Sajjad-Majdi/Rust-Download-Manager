@@ -334,19 +334,29 @@ pub fn click(app: &mut App, h: Hit, m: Mods, win: Win) {
             app.section = 2;
         }
         Hit::Set(s) => set(app, s, h, win),
-        Hit::TrayOpen => app.out.push(Out::Show),
-        Hit::TrayRow(id) => {
+        Hit::NoteRow(id) => {
+            app.leave_note();
             if app.state(id).is_some_and(model::finished) {
                 app.act(Act::Open, &[id]);
-                app.out.push(Out::CloseTray);
             } else {
+                if let Some(q) = app.queue_of(id) {
+                    app.open_tab(q);
+                }
                 app.go(Page::Now);
                 app.sel = vec![id];
                 app.open_row(Some(id));
                 app.out.push(Out::Show);
             }
         }
-        Hit::TrayAct(id) => app.act(Act::Main, &[id]),
+        Hit::NoteClose => app.leave_note(),
+        Hit::NoteAct(id) => {
+            app.act(Act::Main, &[id]);
+            // a pause that would lose what is there asks first, and it asks in the main window
+            if app.popup.as_ref().is_some_and(|p| p.leave.is_none() && matches!(p.kind, PopKind::Warn(_))) {
+                app.leave_note();
+                app.out.push(Out::Show);
+            }
+        }
         Hit::TrayMenu(n) => tray_menu(app, n),
         Hit::Nothing | Hit::Scrollbar | Hit::Caption => {
             if !m.ctrl && !m.shift {
@@ -486,6 +496,7 @@ fn set(app: &mut App, s: Set, h: Hit, win: Win) {
         Set::Section(k) => {
             app.save_proxy();
             app.section = k;
+            app.load_types();
             app.prompt_open = false;
             app.scroll[3] = 0.0;
         }
@@ -511,11 +522,15 @@ fn set(app: &mut App, s: Set, h: Hit, win: Win) {
         Set::NotifyFinished => flip(app, |p| &mut p.notify_finished),
         Set::NotifyFailed => flip(app, |p| &mut p.notify_failed),
         Set::NotifyLater => flip(app, |p| &mut p.notify_later),
+        Set::NotifyCaught => flip(app, |p| &mut p.notify_caught),
         Set::Sections => flip(app, |p| &mut p.sections),
         Set::Catch => app.change(|s| s.catch.on = !s.catch.on),
         Set::AskEach => app.change(|s| s.catch.ask_each = !s.catch.ask_each),
         Set::Folder => app.out.push(Out::PickFolder(PickFor::Setting)),
         Set::SortType => app.change(|s| s.sort_by_type = !s.sort_by_type),
+        Set::TypeAdd => app.add_type(),
+        Set::TypeDel(k) => app.delete_type(k as usize),
+        Set::TypeDefaults => app.default_types(),
         Set::AtOnce(d) => app.change(|s| s.max_concurrent = (s.max_concurrent as i32 + d as i32).clamp(1, 32) as usize),
         Set::Conns(d) => app.change(|s| s.connections = (s.connections as i32 + d as i32).clamp(1, 32) as usize),
         Set::ResumeStart => app.change(|s| s.resume_on_start = !s.resume_on_start),
@@ -1006,7 +1021,7 @@ fn field_key(app: &mut App, f: FieldId, k: u16, m: Mods, win: Win) -> bool {
                 FieldId::DetSum => app.save_checksum(),
                 FieldId::Limit => app.set_own_limit(),
                 FieldId::ProxyHost | FieldId::ProxyPort | FieldId::ProxyUser | FieldId::ProxyPass => app.test_proxy(),
-                FieldId::Agent => app.blur(),
+                FieldId::Agent | FieldId::TypeName(_) | FieldId::TypeExt(_) => app.blur(),
             }
             return true;
         }
@@ -1031,6 +1046,11 @@ fn field_key(app: &mut App, f: FieldId, k: u16, m: Mods, win: Win) -> bool {
                     }
                 }
                 FieldId::Limit => app.close_popup(),
+                FieldId::TypeName(_) | FieldId::TypeExt(_) => {
+                    // what was typed is given up
+                    app.focus = None;
+                    app.load_types();
+                }
                 _ => app.blur(),
             }
             return true;
@@ -1059,7 +1079,11 @@ pub fn char_in(app: &mut App, c: char, kb: Option<Hit>) -> bool {
         return false;
     }
     if let Some(f) = app.focus {
-        let max = if f == FieldId::ProxyPort { 5 } else { 4000 };
+        let max = match f {
+            FieldId::ProxyPort => 5,
+            FieldId::TypeName(_) => 60,
+            _ => 4000,
+        };
         let ok = app.fields.map.get_mut(&f).is_some_and(|s| s.f.type_in(&c.to_string(), max));
         if ok {
             app.field_changed(f);

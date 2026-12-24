@@ -25,7 +25,7 @@ pub const MB: f64 = 1024.0 * 1024.0;
 pub enum Win {
     Main,
     Ask(u64),
-    Tray,
+    Note,
     TrayMenu,
 }
 
@@ -41,6 +41,7 @@ pub enum Out {
     CloseAsk(u64),
     PickFolder(PickFor),
     CloseTray,
+    CloseNote,
 }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -205,6 +206,20 @@ pub struct Popup {
     pub cur: Option<usize>,
 }
 
+/// The small window that tells which downloads were just taken from the browser. It leaves by itself.
+pub struct Note {
+    pub ids: Vec<DownloadId>,
+    /// The oldest one that made room for a new one, fading away.
+    pub gone: Option<(DownloadId, f64)>,
+    pub t0: f64,
+    pub until: f64,
+    pub leave: Option<f64>,
+}
+
+/// How many downloads the note shows, and for how long.
+const NOTE_ROWS: usize = 3;
+const NOTE_SECS: f64 = 5.0;
+
 pub struct Toast {
     pub text: String,
     pub undo: bool,
@@ -284,7 +299,12 @@ pub struct App {
     pub ask_answers: Vec<(u64, Answer)>,
     pub ask_local: Vec<u64>,
     pub toast: Option<Toast>,
+    pub note: Option<Note>,
     pub undo: Vec<DownloadId>,
+    /// The folders by type as they were before the last delete or reset.
+    pub undo_types: Option<Vec<rdm_core::Category>>,
+    /// Folder rows that are fading away: the row, its place in the list, since when.
+    pub type_ghosts: Vec<(rdm_core::Category, usize, f64)>,
     pub ghosts: Vec<Ghost>,
     pub proxy_test: Option<(u64, Option<Result<u64, String>>)>,
     pub update: update::State,
@@ -369,7 +389,10 @@ impl App {
             ask_answers: vec![],
             ask_local: vec![],
             toast: None,
+            note: None,
             undo: vec![],
+            undo_types: None,
+            type_ghosts: vec![],
             ghosts: vec![],
             proxy_test: None,
             update: update::State::Quiet,
@@ -567,6 +590,7 @@ impl App {
             self.page_back = self.page;
             self.read_proxy();
             self.fields.set(FieldId::Agent, &self.settings.user_agent.clone());
+            self.load_types();
         }
         if self.page == Page::Settings {
             self.save_proxy();
@@ -981,6 +1005,14 @@ impl App {
     }
 
     pub fn undo_remove(&mut self) {
+        if let Some(old) = self.undo_types.take() {
+            self.blur();
+            self.set_types(old);
+            if let Some(t) = self.toast.as_mut().filter(|t| t.undo) {
+                t.leave = Some(anim::now());
+            }
+            return;
+        }
         for id in std::mem::take(&mut self.undo) {
             if let Err(e) = self.be.undo_remove(id) {
                 self.error(&e);
@@ -1028,11 +1060,116 @@ impl App {
     }
 
     pub fn say(&mut self, text: &str, undo: bool) {
+        self.undo_types = None;
         self.toast = Some(Toast { text: text.into(), undo, bad: false, t0: anim::now(), dur: if undo { 8.0 } else { 2.2 }, leave: None });
     }
 
     pub fn error(&mut self, text: &str) {
         self.toast = Some(Toast { text: text.into(), undo: false, bad: true, t0: anim::now(), dur: 5.0, leave: None });
+    }
+
+    /// This download was taken from the browser without a question: the note tells it.
+    pub fn tell_caught(&mut self, id: DownloadId) {
+        let now = anim::now();
+        match self.note.as_mut().filter(|n| n.leave.is_none()) {
+            Some(n) => {
+                n.ids.retain(|x| *x != id);
+                n.ids.push(id);
+                if n.ids.len() > NOTE_ROWS {
+                    n.gone = Some((n.ids.remove(0), now));
+                }
+                n.until = now + NOTE_SECS;
+            }
+            None => self.note = Some(Note { ids: vec![id], gone: None, t0: now, until: now + NOTE_SECS, leave: None }),
+        }
+    }
+
+    pub fn leave_note(&mut self) {
+        if let Some(n) = self.note.as_mut()
+            && n.leave.is_none()
+        {
+            n.leave = Some(anim::now());
+        }
+    }
+
+    // ---- folders by file type
+
+    /// Puts the types into their boxes.
+    pub fn load_types(&mut self) {
+        for (k, c) in self.settings.categories.iter().enumerate() {
+            let ext = c.extensions.iter().map(|e| format!(".{e}")).collect::<Vec<_>>().join(", ");
+            self.fields.set(FieldId::TypeName(k as u8), &c.folder);
+            self.fields.set(FieldId::TypeExt(k as u8), &ext);
+        }
+    }
+
+    /// What was typed for a type takes effect. An ending belongs to one folder: the one it was typed for last.
+    fn save_type(&mut self, k: usize) {
+        let Some(old) = self.settings.categories.get(k).cloned() else { return };
+        let typed = self.fields.text(FieldId::TypeName(k as u8));
+        let folder = if typed.trim().is_empty() { old.folder.clone() } else { rdm_core::sanitize_file_name(typed.trim()) };
+        let extensions = rdm_core::parse_extensions(&self.fields.text(FieldId::TypeExt(k as u8)));
+        if folder != old.folder || extensions != old.extensions {
+            self.change(|s| {
+                for (n, c) in s.categories.iter_mut().enumerate() {
+                    if n == k {
+                        c.folder = folder.clone();
+                        c.extensions = extensions.clone();
+                    } else {
+                        c.extensions.retain(|e| !extensions.contains(e));
+                    }
+                }
+            });
+        }
+        self.load_types();
+    }
+
+    pub fn add_type(&mut self) {
+        self.blur();
+        if self.settings.categories.len() >= 40 {
+            return;
+        }
+        let base = self.t().type_add;
+        let cats = &self.settings.categories;
+        let folder = (1..).map(|n| if n == 1 { base.to_string() } else { format!("{base} {n}") }).find(|f| !cats.iter().any(|c| c.folder.eq_ignore_ascii_case(f))).unwrap_or_default();
+        let key = (1..).map(|n| format!("own-{n}")).find(|k| !cats.iter().any(|c| c.key == *k)).unwrap_or_default();
+        self.change(|s| s.categories.insert(0, rdm_core::Category { key, folder, extensions: vec![] }));
+        self.load_types();
+        self.focus_field(FieldId::TypeName(0));
+    }
+
+    pub fn delete_type(&mut self, k: usize) {
+        self.blur();
+        let old = self.settings.categories.clone();
+        if k < old.len() {
+            let mut new = old.clone();
+            let gone = new.remove(k);
+            self.set_types(new);
+            self.say(&format!("{}: {}", self.t().removed, gone.folder), true);
+            self.undo_types = Some(old);
+        }
+    }
+
+    pub fn default_types(&mut self) {
+        self.blur();
+        let old = self.settings.categories.clone();
+        if old != rdm_core::default_categories() {
+            self.set_types(rdm_core::default_categories());
+            self.say(self.t().type_reset, true);
+            self.undo_types = Some(old);
+        }
+    }
+
+    /// Another list of folders: what is not in it any more fades out where it stood.
+    fn set_types(&mut self, new: Vec<rdm_core::Category>) {
+        let now = anim::now();
+        for (k, c) in self.settings.categories.iter().enumerate() {
+            if !new.iter().any(|n| n.key == c.key) {
+                self.type_ghosts.push((c.clone(), k, now));
+            }
+        }
+        self.change(|s| s.categories = new);
+        self.load_types();
     }
 
     // ---- fields
@@ -1065,6 +1202,7 @@ impl App {
             FieldId::QueueLimit => self.save_queue_limit(),
             FieldId::ProxyHost | FieldId::ProxyPort | FieldId::ProxyUser | FieldId::ProxyPass => self.save_proxy(),
             FieldId::Agent => self.save_agent(),
+            FieldId::TypeName(k) | FieldId::TypeExt(k) => self.save_type(k as usize),
             FieldId::Add => {
                 if let Some(s) = self.fields.map.get_mut(&f) {
                     s.err = None;
@@ -1882,6 +2020,7 @@ impl App {
             t.leave = Some(now);
             if t.undo {
                 self.undo.clear();
+                self.undo_types = None;
             }
         }
         if self.toast.as_ref().is_some_and(|t| over(t.leave, 0.2)) {

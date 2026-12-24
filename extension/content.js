@@ -1649,8 +1649,12 @@
       if (!isVideo(el) || !S || typeof S.match !== "function") return;
       const a = S.match(here);
       if (!a || typeof a.watchUrl !== "function" || !a.watchUrl(here) || (typeof a.cardUrl === "function" && a.cardUrl(el))) return;
-      setTimeout(() => {
-        if (location.href === here && !el.paused) warm(el);
+      setTimeout(async () => {
+        if (location.href !== here || el.paused) return;
+        // the page has its own list: nothing to read before the mouse comes to the button
+        const r = S.resolve(el, here, "");
+        if (r?.videoId && M.youtubeRows(await queryPageWorld("yt-formats", null, r.videoId), r.pageUrl).length) return;
+        if (location.href === here) warm(el);
       }, 2000);
     },
     { capture: true, passive: true, signal: ac.signal }

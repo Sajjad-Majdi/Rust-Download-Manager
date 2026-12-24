@@ -35,7 +35,7 @@ fn paint_ask(app: &mut App, cv: &Canvas<'static>, a: &mut Anims, id: u64, size: 
 fn paint_tray(app: &mut App, cv: &Canvas<'static>, a: &mut Anims, menu: bool, size: (f32, f32)) -> Vec<(R, Hit)> {
     let inp = Input { size, hover: None, pressed: None, kb_focus: None, mouse: (-1.0, -1.0), active: true, hover_t: 0.0 };
     cv.begin();
-    let p = if menu { tray_view::menu(app, cv, a, &inp, 100.0) } else { tray_view::panel(app, cv, a, &inp, 100.0) };
+    let p = if menu { tray_view::menu(app, cv, a, &inp, 100.0) } else { tray_view::note(app, cv, a, &inp) };
     assert!(cv.end(), "tray frame failed");
     p.hits
 }
@@ -216,13 +216,41 @@ fn offscreen_walk_all_pages_controls_folder_move_anchors_and_idle() {
     paint_main(&mut app, &cv, &mut a, size);
     let mut a_tray = Anims::default();
     a_tray.instant = true;
-    paint_tray(&mut app, &cv, &mut a_tray, false, (420.0, 520.0));
+    let first = app.infos[0].id;
+    app.tell_caught(first);
+    paint_tray(&mut app, &cv, &mut a_tray, false, (372.0, 136.0));
     paint_tray(&mut app, &cv, &mut a_tray, true, (260.0, 320.0));
     assert_eq!(app.anchors.get(&(Win::Ask(ask1), Hit::Card(ask1, CardHit::Folder))).copied(), ask_anchor_before, "Main/Tray paint must not clobber Ask anchor");
-    // Also verify Main's PauseAll anchor is distinct from Tray's PauseAll anchor
-    let main_pa = app.anchors.get(&(Win::Main, Hit::PauseAll)).copied();
-    let tray_pa = app.anchors.get(&(Win::Tray, Hit::PauseAll)).copied();
-    assert!(main_pa.is_some() && tray_pa.is_some() && main_pa != tray_pa, "Main and Tray PauseAll anchors must stay separate");
+    // the note: its row is there, it stays its time, then it leaves by itself
+    assert!(app.anchors.contains_key(&(Win::Note, Hit::NoteRow(first))), "the note must show the download");
+    anim::fix_time(Some(5004.0));
+    paint_tray(&mut app, &cv, &mut a_tray, false, (372.0, 136.0));
+    assert!(app.note.as_ref().is_some_and(|n| n.leave.is_none()), "the note left too early");
+    anim::fix_time(Some(5005.1));
+    paint_tray(&mut app, &cv, &mut a_tray, false, (372.0, 136.0));
+    anim::fix_time(Some(5005.6));
+    paint_tray(&mut app, &cv, &mut a_tray, false, (372.0, 136.0));
+    assert!(app.note.is_none() && app.out.iter().any(|o| matches!(o, Out::CloseNote)), "the note must leave by itself");
+    app.out.clear();
+    anim::fix_time(Some(5000.0));
+    // folders by type: an ending goes to the folder it was typed for last
+    app.add_type();
+    app.fields.set(FieldId::TypeName(0), "Songs");
+    app.fields.set(FieldId::TypeExt(0), ".mp3 *.WAV");
+    app.blur();
+    let c = &app.settings.categories;
+    assert_eq!((c[0].folder.as_str(), c[0].extensions.join(" ")), ("Songs", "mp3 wav".to_string()));
+    assert!(c[1..].iter().all(|c| !c.extensions.iter().any(|e| e == "mp3" || e == "wav")));
+    let mine = app.settings.categories.clone();
+    app.delete_type(0);
+    assert!(app.settings.categories.iter().all(|c| c.folder != "Songs") && app.type_ghosts.len() == 1);
+    app.undo_remove();
+    assert_eq!(app.settings.categories, mine, "a deleted folder must come back");
+    app.default_types();
+    assert_eq!(app.settings.categories, rdm_core::default_categories());
+    app.undo_remove();
+    assert_eq!(app.settings.categories, mine, "the reset must be undone too");
+    app.default_types();
     paint_ask(&mut app, &cv, &mut a_ask, ask1, ask_size);
     app.decline(ask1);
 

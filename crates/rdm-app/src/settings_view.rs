@@ -155,11 +155,12 @@ fn general(ui: &mut Ui, app: &mut App, p: &mut Pen) {
     sw(ui, p, t.keep_tray, Set::KeepTray, app.prefs.keep_in_tray);
     sw(ui, p, t.sections, Set::Sections, app.prefs.sections);
 
-    // three choices under one name
+    // the choices under one name
     p.y += 14.0;
     ui.cv.text(t.notify, R::new(p.x + 4.0, p.y, p.w, 22.0), 13.0, 600, Align::Left, ui.th.text);
     p.y += 14.0;
-    group(ui, p, LINE * 3.0);
+    group(ui, p, LINE * 4.0);
+    sw(ui, p, t.n_caught, Set::NotifyCaught, app.prefs.notify_caught);
     sw(ui, p, t.n_finished, Set::NotifyFinished, app.prefs.notify_finished);
     sw(ui, p, t.n_failed, Set::NotifyFailed, app.prefs.notify_failed);
     sw(ui, p, t.n_later, Set::NotifyLater, app.prefs.notify_later);
@@ -212,13 +213,80 @@ fn version(ui: &mut Ui, app: &App, p: &mut Pen) {
     }
 }
 
+const TYPE_LINE: f32 = 42.0;
+
+/// The folders files are sorted into, each with its endings; `h` of its full height is open.
+fn types(ui: &mut Ui, app: &mut App, p: &mut Pen, s: &rdm_core::Settings, h: f32, full: f32) {
+    let t = ui.tr;
+    let th = ui.th.clone();
+    let area = R::new(p.x, p.y, p.w, h);
+    ui.cv.clip(area);
+    let clip = ui.hit_clip;
+    ui.hit_clip = clip.map(|c| {
+        let (y0, y1) = (c.y.max(area.y), c.b().min(area.b()));
+        R::new(c.x, y0, c.w, (y1 - y0).max(0.0))
+    });
+    ui.cv.push_opacity((h / full).clamp(0.0, 1.0));
+    let was = ui.dead;
+    ui.dead |= !s.sort_by_type;
+    let (x, x1) = (p.x + 18.0, p.x + p.w - 18.0);
+    let head = R::new(x, p.y, x1 - x, TYPE_LINE);
+    let aw = ui.btn_w(t.type_add, ic::ADD);
+    let dw = ui.btn_w(t.type_default, 0);
+    ui.cv.text(t.types, R::new(x, head.y, head.w - aw - dw - 16.0, head.h), 12.5, 500, Align::Left, th.text2);
+    ui.btn(Hit::Set(Set::TypeDefaults), R::new(x1 - aw - 6.0 - dw, head.y + 4.0, dw, 34.0), 0, t.type_default, Btn::Plain);
+    ui.btn(Hit::Set(Set::TypeAdd), R::new(x1 - aw, head.y + 4.0, aw, 34.0), ic::ADD, t.type_add, Btn::Tonal);
+    let nw = ((x1 - x) * 0.27).clamp(120.0, 200.0);
+    for (k, c) in s.categories.iter().enumerate() {
+        // a new one comes in on top and the others make room; the rows below a deleted one close up
+        let y = ui.a.spring(key(("typey", &c.key)), (k + 1) as f32 * TYPE_LINE, Spring::Snappy);
+        let o = ui.a.appear(key(("typein", &c.key)), true, NORMAL);
+        let r = R::new(x, p.y + y, x1 - x, TYPE_LINE);
+        ui.cv.push_opacity(o);
+        ui.cv.glyph(ic::kind(&c.key), R::new(r.x, r.y, 18.0, r.h), 15.0, th.text2);
+        field(ui, app, FieldId::TypeName(k as u8), R::new(r.x + 30.0, r.y + 4.0, nw, 34.0), FieldOpts { size: 13.0, ..Default::default() });
+        let ex = r.x + 38.0 + nw;
+        field(ui, app, FieldId::TypeExt(k as u8), R::new(ex, r.y + 4.0, x1 - 38.0 - ex, 34.0), FieldOpts { size: 13.0, hint: ".mp3, .wav", ..Default::default() });
+        ui.icon_btn(Hit::Set(Set::TypeDel(k as u8)), R::new(x1 - 32.0, r.y + 5.0, 32.0, 32.0), ic::TRASH, 13.0, th.text2, t.type_del);
+        ui.cv.pop_layer();
+    }
+    // deleted ones fade out where they stood
+    let now = ui.a.now;
+    const OUT: f32 = 0.16;
+    app.type_ghosts.retain(|g| ((now - g.2) as f32) < OUT);
+    for (c, k, t0) in &app.type_ghosts {
+        let o = 1.0 - (ui.a.since(*t0, OUT) / OUT).clamp(0.0, 1.0);
+        let r = R::new(x - 14.0 * (1.0 - o), p.y + (*k + 1) as f32 * TYPE_LINE, x1 - x, TYPE_LINE);
+        let ex = r.x + 38.0 + nw;
+        let ext = c.extensions.iter().map(|e| format!(".{e}")).collect::<Vec<_>>().join(", ");
+        ui.cv.push_opacity(o);
+        ui.cv.glyph(ic::kind(&c.key), R::new(r.x, r.y, 18.0, r.h), 15.0, th.text2);
+        for (b, s) in [(R::new(r.x + 30.0, r.y + 4.0, nw, 34.0), &c.folder), (R::new(ex, r.y + 4.0, r.r() - 38.0 - ex, 34.0), &ext)] {
+            ui.cv.fill_round(b, 8.0, th.field);
+            ui.cv.stroke_round(b, 8.0, th.line2, 1.0);
+            ui.cv.text_ltr(s, b.inset(11.0, 0.0), 13.0, 400, Align::Left, th.text);
+        }
+        ui.cv.pop_layer();
+    }
+    ui.dead = was;
+    ui.cv.pop_layer();
+    ui.hit_clip = clip;
+    ui.cv.unclip();
+    p.y += h;
+}
+
 fn downloads(ui: &mut Ui, app: &mut App, p: &mut Pen) {
     let t = ui.tr;
     let s = app.settings.clone();
-    group(ui, p, LINE * 2.0);
+    let types_h = TYPE_LINE * (s.categories.len() + 1) as f32 + 12.0;
+    let open = ui.a.spring(key("typesh"), if s.sort_by_type { types_h } else { 0.0 }, Spring::Snappy).max(0.0);
+    group(ui, p, LINE * 2.0 + open);
     let r = line(ui, p, t.dl_folder);
     dropv(ui, app, r, Hit::Set(Set::Folder), ic::FOLDER, &s.download_dir.display().to_string());
     sw(ui, p, t.sort_type, Set::SortType, s.sort_by_type);
+    if open > 1.0 {
+        types(ui, app, p, &s, open, types_h);
+    }
     group(ui, p, LINE * 3.0);
     let r = line(ui, p, t.at_once);
     ui.stepper(Hit::Set(Set::AtOnce(-1)), Hit::Set(Set::AtOnce(1)), R::new(r.r() - 124.0, r.y + 8.0, 124.0, 34.0), &fmt::int(s.max_concurrent as i64, app.lang));

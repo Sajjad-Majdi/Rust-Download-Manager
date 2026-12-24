@@ -1724,7 +1724,13 @@ impl Item {
 
     fn info(&self) -> DownloadInfo {
         let r = &self.rec;
-        let downloaded = self.downloaded();
+        // The counter of a race holds bytes twice; the parts know what is really there.
+        let downloaded = match (&self.run, r.total) {
+            (Some(run), Some(t)) if r.resumable && r.stream.is_none() && r.mux.is_none() && !run.live.finishing.load(Ordering::Relaxed) => {
+                run.live.missing().map_or_else(|| self.downloaded(), |m| t.saturating_sub(m))
+            }
+            _ => self.downloaded(),
+        };
         let (segments, connections) = match &self.run {
             Some(run) if r.total.is_some() => {
                 (run.live.segment_views(), run.live.conns.load(Ordering::Relaxed))
@@ -1779,6 +1785,7 @@ impl Item {
             added_at: r.added_at,
             completed_at: r.completed_at,
             active_ms: r.active_ms,
+            finishing: self.run.as_ref().is_some_and(|x| x.live.finishing.load(Ordering::Relaxed)),
         }
     }
 }

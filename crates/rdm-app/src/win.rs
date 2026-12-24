@@ -48,11 +48,14 @@ const T_TRAY: usize = 2;
 const T_BATCH: usize = 3;
 const T_TESTANSWER: usize = 4;
 const T_OUTSIDE: usize = 5;
+const T_MAIL: usize = 6;
 const ASK_W: f32 = 520.0;
 
 static MAIN_HWND: AtomicIsize = AtomicIsize::new(0);
 static ANIM_ON: AtomicBool = AtomicBool::new(false);
 static FRAME_PENDING: AtomicBool = AtomicBool::new(false);
+/// Nobody works in our windows: fewer frames do, and the rest of the PC keeps its graphics power.
+static BEHIND: AtomicBool = AtomicBool::new(false);
 static MAIL_PENDING: AtomicBool = AtomicBool::new(false);
 static FRAME_CLOCK: std::sync::OnceLock<std::thread::Thread> = std::sync::OnceLock::new();
 static FRAMES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -129,8 +132,9 @@ fn start_anim() {
                     std::thread::sleep(std::time::Duration::from_millis(8));
                 }
                 let since = last_post.elapsed();
-                if since < min_dt {
-                    std::thread::sleep(min_dt - since);
+                let dt = if BEHIND.load(Ordering::Relaxed) { std::time::Duration::from_millis(50) } else { min_dt };
+                if since < dt {
+                    std::thread::sleep(dt - since);
                 }
                 let h = MAIN_HWND.load(Ordering::SeqCst);
                 if h != 0 && ANIM_ON.load(Ordering::SeqCst) && !FRAME_PENDING.swap(true, Ordering::SeqCst) {
@@ -154,7 +158,10 @@ fn start_anim() {
 enum Kind {
     Main,
     Ask(u64),
-    Tray { menu: bool, t0: f64 },
+    /// The menu of the tray icon.
+    Tray { t0: f64 },
+    /// The note about a taken download.
+    Note,
 }
 
 struct Surf {
@@ -223,7 +230,9 @@ enum Fx {
     OpenAsk(u64),
     CloseAsk(u64),
     ResizeAsk(u64, f32),
-    OpenTray(bool),
+    OpenTray,
+    OpenNote,
+    CloseNote,
     Pick(PickFor),
     CloseTray,
     Quit,
@@ -239,7 +248,6 @@ pub struct Shell {
     /// The system's folder window is open.
     picking: bool,
     tray_added: bool,
-    tray_key: (i32, u8),
     tray_hicon: Option<HICON>,
     no_tray: bool,
     taskbar: Option<windows::Win32::UI::Shell::ITaskbarList3>,
@@ -250,6 +258,12 @@ pub struct Shell {
     power_log: Option<PathBuf>,
     finished_batch: Vec<(String, Option<PathBuf>)>,
     batch_t: f64,
+    /// When a question was answered last: what was asked about needs no note.
+    asked_t: f64,
+    /// What the notification area and the taskbar button show now.
+    tip: String,
+    tip_t: f64,
+    taskbar_key: (u8, i32),
 }
 
 thread_local! {
@@ -364,7 +378,6 @@ pub fn run_with(s: Start, asks: Vec<u64>) -> windows::core::Result<()> {
         senders: HashMap::new(),
         picking: false,
         tray_added: false,
-        tray_key: (-2, 255),
         tray_hicon: None,
         no_tray,
         taskbar,
@@ -375,6 +388,10 @@ pub fn run_with(s: Start, asks: Vec<u64>) -> windows::core::Result<()> {
         power_log: std::env::var_os("RDM_TEST_POWER_LOG").map(PathBuf::from),
         finished_batch: vec![],
         batch_t: 0.0,
+        asked_t: f64::MIN,
+        tip: String::new(),
+        tip_t: f64::MIN,
+        taskbar_key: (255, -2),
     };
     SHELL.with(|c| *c.borrow_mut() = Some(shell));
     crate::dnd::register(hwnd);
@@ -451,6 +468,9 @@ fn run_fx(fx: Vec<Fx>) {
                 }
                 with_shell(|sh| {
                     sh.main.shown = true;
+                    // its taskbar button is a new one
+                    sh.taskbar_key = (255, -2);
+                    sh.sync_tray();
                     sh.app.look_at_clipboard();
                     sh.paint_main();
                 });
@@ -501,7 +521,24 @@ fn run_fx(fx: Vec<Fx>) {
                     });
                 }
             }
-            Fx::OpenTray(menu) => open_tray(menu),
+            Fx::OpenTray => open_tray(),
+            Fx::OpenNote => open_note(),
+            Fx::CloseNote => {
+                let h = with_shell(|sh| {
+                    // a download that came while it was leaving has a note of its own
+                    if sh.app.note.is_some() {
+                        return None;
+                    }
+                    let pos = sh.pops.iter().position(|p| p.kind == Kind::Note);
+                    pos.map(|p| sh.pops.remove(p).hwnd)
+                })
+                .flatten();
+                if let Some(h) = h {
+                    unsafe {
+                        let _ = DestroyWindow(h);
+                    }
+                }
+            }
             Fx::CloseTray => {
                 let hs: Vec<HWND> = with_shell(|sh| {
                     let v: Vec<HWND> = sh.pops.iter().filter(|p| matches!(p.kind, Kind::Tray { .. })).map(|p| p.hwnd).collect();
@@ -630,7 +667,7 @@ fn open_ask(card: u64) {
     }
 }
 
-fn open_tray(menu: bool) {
+fn open_tray() {
     let close: Vec<HWND> = with_shell(|sh| {
         let v: Vec<HWND> = sh.pops.iter().filter(|p| matches!(p.kind, Kind::Tray { .. })).map(|p| p.hwnd).collect();
         sh.pops.retain(|p| !matches!(p.kind, Kind::Tray { .. }));
@@ -644,12 +681,8 @@ fn open_tray(menu: bool) {
     }
     let Some((w, h)) = with_shell(|sh| {
         let m = MARGIN * 2.0;
-        if menu {
-            let (mw, mh) = tray_view::menu_size(&sh.app);
-            (mw + m, mh + m)
-        } else {
-            (tray_view::PANEL_W + m, tray_view::panel_h(&sh.app).max(420.0) + m)
-        }
+        let (mw, mh) = tray_view::menu_size(&sh.app);
+        (mw + m, mh + m)
     }) else {
         return;
     };
@@ -660,11 +693,7 @@ fn open_tray(menu: bool) {
     unsafe {
         let _ = GetCursorPos(&mut pt);
     }
-    let (x, y) = if menu {
-        ((pt.x - pw / 2).clamp(wa.left, wa.right - pw), (pt.y - ph + (8.0 * dpi) as i32).clamp(wa.top, wa.bottom - ph))
-    } else {
-        ((pt.x - pw / 2).clamp(wa.left, wa.right - pw), wa.bottom - ph)
-    };
+    let (x, y) = ((pt.x - pw / 2).clamp(wa.left, wa.right - pw), (pt.y - ph + (8.0 * dpi) as i32).clamp(wa.top, wa.bottom - ph));
     let (ex, x, y) = if offscreen() {
         (WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, -20000, -18000)
     } else {
@@ -673,7 +702,7 @@ fn open_tray(menu: bool) {
     let Some(hwnd) = popup_window(pw, ph, x, y, ex) else { return };
     let t0 = anim::now();
     with_shell(|sh| {
-        if let Some(mut s) = Surf::new(sh.dev, hwnd, Kind::Tray { menu, t0 }) {
+        if let Some(mut s) = Surf::new(sh.dev, hwnd, Kind::Tray { t0 }) {
             s.size = (pw as f32 / s.scale, ph as f32 / s.scale);
             sh.pops.push(s);
         }
@@ -685,6 +714,43 @@ fn open_tray(menu: bool) {
             let _ = ShowWindow(hwnd, SW_SHOW);
             let _ = SetForegroundWindow(hwnd);
         }
+    }
+    with_shell(|sh| sh.paint_pop(hwnd));
+}
+
+/// The note stands in the lower right corner. The window is no bigger than its rows and their shadow, so it takes
+/// as few clicks as can be from what is behind it.
+fn open_note() {
+    let Some((rows, old)) = with_shell(|sh| {
+        let n = sh.app.note.as_ref()?.ids.len();
+        Some((n, sh.pops.iter().find(|p| p.kind == Kind::Note).map(|p| p.hwnd)))
+    })
+    .flatten() else {
+        return;
+    };
+    let wa = work_area_at_cursor();
+    let dpi = unsafe { GetDpiForSystem() } as f32 / 96.0;
+    let (w, h) = tray_view::note_size(rows);
+    let (pw, ph) = (((w + MARGIN * 2.0) * dpi) as i32, ((h + MARGIN * 2.0) * dpi) as i32);
+    let (mut x, mut y) = (wa.right - pw, wa.bottom - ph);
+    if offscreen() {
+        (x, y) = (-20000, -17000);
+    }
+    let hwnd = match old {
+        Some(h) => h,
+        None => {
+            let Some(hwnd) = popup_window(pw, ph, x, y, WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE) else { return };
+            with_shell(|sh| {
+                if let Some(mut s) = Surf::new(sh.dev, hwnd, Kind::Note) {
+                    s.size = (pw as f32 / s.scale, ph as f32 / s.scale);
+                    sh.pops.push(s);
+                }
+            });
+            hwnd
+        }
+    };
+    unsafe {
+        let _ = SetWindowPos(hwnd, Some(HWND_TOPMOST), x, y, pw, ph, SWP_NOACTIVATE | SWP_SHOWWINDOW);
     }
     with_shell(|sh| sh.paint_pop(hwnd));
 }
@@ -789,8 +855,8 @@ impl Shell {
         s.cv.begin();
         let (p, want) = match s.kind {
             Kind::Ask(card) => tray_view::ask(&mut self.app, &s.cv, &mut s.a, &i, card),
-            Kind::Tray { menu: true, t0 } => (tray_view::menu(&mut self.app, &s.cv, &mut s.a, &i, t0), 0.0),
-            Kind::Tray { t0, .. } => (tray_view::panel(&mut self.app, &s.cv, &mut s.a, &i, t0), 0.0),
+            Kind::Tray { t0 } => (tray_view::menu(&mut self.app, &s.cv, &mut s.a, &i, t0), 0.0),
+            Kind::Note => (tray_view::note(&mut self.app, &s.cv, &mut s.a, &i), 0.0),
             Kind::Main => return,
         };
         let _ = s.cv.end();
@@ -824,7 +890,8 @@ impl Shell {
         let mut fx = self.drain_out();
         let mut animating = false;
         let mut wake = f64::INFINITY;
-        if self.main.shown {
+        // (a minimized window is not painted, so nothing in it can come to rest: it asks for no frames)
+        if self.main.shown && !unsafe { IsIconic(self.main.hwnd).as_bool() } {
             self.paint_main();
             animating |= self.main.a.animating();
             if let Some(w) = self.main.a.wake() {
@@ -841,6 +908,7 @@ impl Shell {
                 }
             }
         }
+        BEHIND.store(!self.main.active && !self.main.tracking && self.pops.is_empty(), Ordering::Relaxed);
         if animating {
             start_anim();
         } else {
@@ -1003,15 +1071,17 @@ impl Shell {
                 }
             }
             Event::Added(id) => {
-                // a silent browser catch gets a quiet note
+                // taken without a question: a note tells it, unless RDM is what he looks at
                 if let Some(i) = self.app.be.list().into_iter().find(|x| x.id == id)
                     && i.source.kind == rdm_core::SourceKind::Browser
-                    && !self.app.settings.catch.ask_each
-                    && !self.main.shown
+                    && anim::now() - self.asked_t > 2.0
                 {
                     self.app.note_browser();
-                    let n = model::display_name(&i);
-                    self.notify(tr.downloading, &n, None);
+                    let seen = self.main.shown && unsafe { GetForegroundWindow() } == self.main.hwnd;
+                    if self.app.prefs.notify_caught && !seen {
+                        self.app.tell_caught(id);
+                        fx.push(Fx::OpenNote);
+                    }
                 }
             }
             Event::QueueFinished { queue, finished, failed, action } => {
@@ -1099,37 +1169,33 @@ impl Shell {
         }
     }
 
-    /// Icon ring, tooltip and taskbar progress follow the downloads (redrawn only when they change).
+    /// The tooltip and the taskbar button follow the downloads. Each call goes to Explorer, so only changes are sent.
     fn sync_tray(&mut self) {
         let (n, speed, progress, eta) = model::totals(&self.app.infos);
         let failed = self.app.infos.iter().any(|i| i.status == Status::Failed && i.retry.is_none());
         let paused = n == 0 && self.app.infos.iter().any(|i| i.status == Status::Paused);
-        let pct = if n > 0 { (progress.unwrap_or(0.0) * 100.0) as i32 } else { -1 };
         let state = if failed { 3 } else if n > 0 { 1 } else if paused { 2 } else { 0 };
         // taskbar button: green while downloading, yellow when all paused, red after a failure
-        if let Some(tb) = &self.taskbar {
+        let done = progress.filter(|_| state == 1).map_or(-1, |p| (p * 200.0) as i32);
+        let key = (if state == 3 && n == 0 { 0 } else { state }, done);
+        if let Some(tb) = self.taskbar.as_ref().filter(|_| key != self.taskbar_key) {
             unsafe {
                 let h = self.main.hwnd;
-                match (state, progress) {
-                    (1, Some(p)) => {
-                        let _ = tb.SetProgressState(h, TBPF_NORMAL);
-                        let _ = tb.SetProgressValue(h, (p * 1000.0) as u64, 1000);
-                    }
-                    (1, None) => {
-                        let _ = tb.SetProgressState(h, TBPF_INDETERMINATE);
-                    }
-                    (3, _) if n > 0 => {
-                        let _ = tb.SetProgressState(h, TBPF_ERROR);
-                    }
-                    (2, _) => {
-                        let _ = tb.SetProgressState(h, TBPF_PAUSED);
-                        let _ = tb.SetProgressValue(h, 1000, 1000);
-                    }
-                    _ => {
-                        let _ = tb.SetProgressState(h, TBPF_NOPROGRESS);
-                    }
+                let flag = match key {
+                    (1, -1) => TBPF_INDETERMINATE,
+                    (1, _) => TBPF_NORMAL,
+                    (2, _) => TBPF_PAUSED,
+                    (3, _) => TBPF_ERROR,
+                    _ => TBPF_NOPROGRESS,
+                };
+                if key.0 != self.taskbar_key.0 || (key.1 < 0) != (self.taskbar_key.1 < 0) {
+                    let _ = tb.SetProgressState(h, flag);
+                }
+                if done >= 0 || state == 2 {
+                    let _ = tb.SetProgressValue(h, if done >= 0 { done as u64 } else { 200 }, 200);
                 }
             }
+            self.taskbar_key = key;
         }
         if self.no_tray {
             return;
@@ -1145,36 +1211,35 @@ impl Shell {
         } else {
             "RDM".to_string()
         };
-        let key = (pct / 3, state);
+        // the speed is new every second, not with every step of a download
+        let now = anim::now();
+        let same_kind = (tip == "RDM") == (self.tip == "RDM");
+        if self.tray_added && (tip == self.tip || (same_kind && now - self.tip_t < 1.0)) {
+            return;
+        }
         let mut nid = self.nid();
         let wtip: Vec<u16> = tip.encode_utf16().take(127).collect();
         nid.szTip[..wtip.len()].copy_from_slice(&wtip);
         nid.uFlags = NIF_MESSAGE | NIF_TIP | NIF_SHOWTIP;
-        if key != self.tray_key || self.tray_hicon.is_none() {
-            let size = unsafe { GetSystemMetricsForDpi(SM_CXSMICON, GetDpiForWindow(self.main.hwnd)) }.max(16) as u32;
-            if let Some(icon) = crate::trayicon::tray_icon(self.dev, size, pct, state) {
-                if let Some(old) = self.tray_hicon.replace(icon) {
-                    unsafe {
-                        let _ = DestroyIcon(old);
-                    }
-                }
-            }
-            self.tray_key = key;
-            nid.uFlags |= NIF_ICON;
-        }
-        if let Some(i) = self.tray_hicon {
-            nid.hIcon = i;
-            nid.uFlags |= NIF_ICON;
-        }
+        (self.tip, self.tip_t) = (tip, now);
         unsafe {
-            if !self.tray_added {
-                if Shell_NotifyIconW(NIM_ADD, &nid).as_bool() {
-                    self.tray_added = true;
-                    nid.Anonymous.uVersion = NOTIFYICON_VERSION_4;
-                    let _ = Shell_NotifyIconW(NIM_SETVERSION, &nid);
-                }
-            } else {
+            if self.tray_added {
                 let _ = Shell_NotifyIconW(NIM_MODIFY, &nid);
+                return;
+            }
+            // always the app's own icon
+            let size = GetSystemMetricsForDpi(SM_CXSMICON, GetDpiForWindow(self.main.hwnd)).max(16);
+            if self.tray_hicon.is_none() {
+                self.tray_hicon = crate::trayicon::app_icon(size);
+            }
+            if let Some(i) = self.tray_hicon {
+                nid.hIcon = i;
+                nid.uFlags |= NIF_ICON;
+            }
+            if Shell_NotifyIconW(NIM_ADD, &nid).as_bool() {
+                self.tray_added = true;
+                nid.Anonymous.uVersion = NOTIFYICON_VERSION_4;
+                let _ = Shell_NotifyIconW(NIM_SETVERSION, &nid);
             }
         }
     }
@@ -1216,6 +1281,7 @@ impl Shell {
                 }
                 self.app.refresh();
             } else if let Some(tx) = self.senders.remove(&card) {
+                self.asked_t = anim::now();
                 let _ = tx.send(answer);
             }
         }
@@ -1251,13 +1317,13 @@ impl Shell {
                 }
                 Out::Restyle => {
                     set_dark_frame(self.main.hwnd, &self.app.theme);
-                    self.tray_key = (-2, 255);
                     self.sync_tray();
                     start_anim();
                 }
                 Out::OpenAsk(card) => fx.push(Fx::OpenAsk(card)),
                 Out::PickFolder(f) => fx.push(Fx::Pick(f)),
                 Out::CloseTray => fx.push(Fx::CloseTray),
+                Out::CloseNote => fx.push(Fx::CloseNote),
                 Out::CloseAsk(card) => {
                     if let Some(tx) = self.senders.remove(&card) {
                         let _ = tx.send(Answer::Browser);
@@ -1324,8 +1390,8 @@ impl Shell {
         }
         match self.pops.iter().find(|p| p.hwnd == h).map(|p| p.kind) {
             Some(Kind::Ask(c)) => Win::Ask(c),
-            Some(Kind::Tray { menu: true, .. }) => Win::TrayMenu,
-            Some(Kind::Tray { .. }) => Win::Tray,
+            Some(Kind::Tray { .. }) => Win::TrayMenu,
+            Some(Kind::Note) => Win::Note,
             _ => Win::Main,
         }
     }
@@ -1394,7 +1460,7 @@ impl Shell {
             && p == hh
         {
             input::click(&mut self.app, hh, mods(), win);
-        } else if matches!(win, Win::Tray | Win::TrayMenu) && hit.is_none() {
+        } else if win == Win::TrayMenu && hit.is_none() {
             fx.push(Fx::CloseTray);
         }
         start_anim();
@@ -1442,7 +1508,8 @@ impl Shell {
         }
         let used = match win {
             Win::Main | Win::Ask(_) => input::key(&mut self.app, vk, m, win),
-            Win::Tray | Win::TrayMenu => {
+            Win::Note => false,
+            Win::TrayMenu => {
                 if vk == VK_ESCAPE.0 {
                     return (true, vec![Fx::CloseTray]);
                 }
@@ -1782,6 +1849,8 @@ unsafe extern "system" fn wndproc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                         let fx = with_shell(|sh| {
                             let busy = sh.app.infos.iter().any(|i| i.status == Status::Running);
                             if busy {
+                                // a window that was shown again has a new taskbar button
+                                sh.taskbar_key = (255, -2);
                                 sh.sync_tray();
                             }
                             if !sh.senders.is_empty() && sh.senders.values().any(|tx| tx.is_closed()) {
@@ -1816,6 +1885,10 @@ unsafe extern "system" fn wndproc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                         let fx = with_shell(|sh| sh.look_outside()).unwrap_or_default();
                         run_fx(fx);
                     }
+                    T_MAIL => {
+                        let _ = KillTimer(Some(h), T_MAIL);
+                        read_mail(h);
+                    }
                     T_BATCH => {
                         let _ = KillTimer(Some(h), T_BATCH);
                         with_shell(|sh| sh.flush_finished());
@@ -1825,13 +1898,7 @@ unsafe extern "system" fn wndproc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                 return LRESULT(0);
             }
             WM_APP_MAIL => {
-                let fx = with_shell(|sh| {
-                    let mut fx = sh.on_mail();
-                    fx.extend(sh.frame());
-                    fx
-                })
-                .unwrap_or_default();
-                run_fx(fx);
+                read_mail(h);
                 return LRESULT(0);
             }
             WM_APP_FRAME => {
@@ -1851,11 +1918,8 @@ unsafe extern "system" fn wndproc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
             WM_APP_TRAY => {
                 let ev = (lp.0 & 0xFFFF) as u32;
                 match ev {
-                    NIN_SELECT | NIN_KEYSELECT | WM_LBUTTONUP => {
-                        let open = with_shell(|sh| sh.pops.iter().any(|p| matches!(p.kind, Kind::Tray { menu: false, .. }))).unwrap_or(false);
-                        run_fx(vec![if open { Fx::CloseTray } else { Fx::OpenTray(false) }]);
-                    }
-                    WM_CONTEXTMENU | WM_RBUTTONUP => run_fx(vec![Fx::OpenTray(true)]),
+                    NIN_SELECT | NIN_KEYSELECT => run_fx(vec![Fx::CloseTray, Fx::ShowMain]),
+                    WM_CONTEXTMENU => run_fx(vec![Fx::OpenTray]),
                     NIN_BALLOONUSERCLICK => {
                         let t = with_shell(|sh| sh.notify_target.take()).flatten();
                         match t {
@@ -1910,6 +1974,7 @@ unsafe extern "system" fn wndproc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
             m if m != 0 && is_main && with_shell(|sh| sh.taskbar_created == m).unwrap_or(false) => {
                 with_shell(|sh| {
                     sh.tray_added = false;
+                    sh.taskbar_key = (255, -2);
                     sh.sync_tray();
                 });
                 return LRESULT(0);
@@ -1917,6 +1982,23 @@ unsafe extern "system" fn wndproc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
             _ => {}
         }
         DefWindowProcW(h, msg, wp, lp)
+    }
+}
+
+/// Reads what the engine has sent. Opening a file or a folder runs a message loop inside Windows while the shell is
+/// held: the letters then wait a moment. Dropping this message would stop all news for good, because no other one is
+/// posted before the mail is read.
+fn read_mail(h: HWND) {
+    let fx = with_shell(|sh| {
+        let mut fx = sh.on_mail();
+        fx.extend(sh.frame());
+        fx
+    });
+    match fx {
+        Some(fx) => run_fx(fx),
+        None => unsafe {
+            let _ = SetTimer(Some(h), T_MAIL, 30, None);
+        },
     }
 }
 

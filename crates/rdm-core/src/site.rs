@@ -663,7 +663,9 @@ fn spawn_hidden_ytdlp(
     #[cfg(windows)]
     {
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        cmd.creation_flags(CREATE_NO_WINDOW);
+        // reading a page ahead must never be felt in the rest of the PC
+        const BELOW_NORMAL_PRIORITY_CLASS: u32 = 0x0000_4000;
+        cmd.creation_flags(CREATE_NO_WINDOW | BELOW_NORMAL_PRIORITY_CLASS);
     }
     let child = cmd.spawn()?;
     let job = ChildJob::attach(&child);

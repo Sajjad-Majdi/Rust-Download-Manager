@@ -215,6 +215,8 @@ pub(crate) struct Live {
     pub downloaded: AtomicU64,
     pub conns: AtomicUsize,
     pub segs: Mutex<Vec<Arc<Seg>>>,
+    /// Every byte is here: tracks are joined, the file is written out and gets its name.
+    pub finishing: AtomicBool,
     /// A retry is waiting: (attempt, of, when).
     pub retry: Mutex<Option<(u32, u32, Instant)>>,
 }
@@ -225,6 +227,17 @@ impl Live {
         let mut v: Vec<SegmentView> = segs.iter().map(|s| s.view()).collect();
         v.sort_by_key(|s| s.start);
         v
+    }
+
+    /// Bytes that have not arrived yet. Two connections that race have the same end: the one that is ahead counts.
+    pub fn missing(&self) -> Option<u64> {
+        let mut v: Vec<(u64, u64)> = self.segs.lock().unwrap().iter().map(|s| s.received()).collect();
+        if v.is_empty() || v.iter().any(|r| r.0 == u64::MAX) {
+            return None;
+        }
+        v.sort_unstable_by(|a, b| b.cmp(a));
+        v.dedup_by_key(|r| r.0);
+        Some(v.iter().map(|(end, at)| end.saturating_sub(*at)).sum())
     }
 
     pub fn retry_info(&self) -> Option<RetryInfo> {
@@ -284,6 +297,12 @@ impl Seg {
     fn remaining_range(&self) -> Option<(u64, u64)> {
         let s = self.st.lock().unwrap();
         (s.written < s.end).then_some((s.written, s.end))
+    }
+
+    /// (end, how far the bytes have come in)
+    fn received(&self) -> (u64, u64) {
+        let s = self.st.lock().unwrap();
+        (s.end, s.claimed)
     }
 
     fn written(&self) -> u64 {
@@ -483,6 +502,7 @@ fn reset_for_restart(job: &mut Job) {
         rec.file_name = None;
     }
     job.live.downloaded.store(0, Ordering::Relaxed);
+    job.live.finishing.store(false, Ordering::Relaxed);
     job.live.segs.lock().unwrap().clear();
     job.sink.save(&job.rec, true);
 }
@@ -1394,6 +1414,7 @@ async fn transfer(job: &mut Job, mut first: Option<Response>, mut prefetched: Op
         }
     }
 
+    job.live.finishing.store(failure.is_none() && !job.cancel.is_cancelled(), Ordering::Relaxed);
     if let Some(h) = syncing.take()
         && let Ok(s) = h.await {
             save_synced(job, s, &ctx);
@@ -1512,11 +1533,13 @@ async fn checkpoint_now(job: &mut Job, file: &Arc<File>, ctx: &WorkerCtx) {
 
 /// Makes the part file the real file.
 async fn finish(job: &mut Job) -> Result<(), Stop> {
+    job.live.finishing.store(true, Ordering::Relaxed);
     let path = job.rec.path.clone().expect("path");
     let part = job.rec.part_file().expect("path");
     let total = job.rec.total.unwrap_or(0);
     let sink = job.sink.clone();
     let id = job.rec.id;
+    let t0 = Instant::now();
     let final_path = tokio::task::spawn_blocking(move || -> std::io::Result<PathBuf> {
         {
             let f = OpenOptions::new().write(true).open(&part)?;
@@ -1540,6 +1563,10 @@ async fn finish(job: &mut Job) -> Result<(), Stop> {
     .map_err(|e| Stop::Fatal(Failure::new(ErrorKind::Other, e.to_string())))?
     .map_err(|e| Stop::Fatal(Failure::disk(&e)))?;
 
+    let took = t0.elapsed().as_secs_f32();
+    if took > 1.0 {
+        job.sink.log(format!("#{} all bytes were in; writing out and naming the file took {took:.1} s", id.0));
+    }
     sys::mark_of_the_web(&final_path, &job.rec.url, job.rec.referrer.as_deref());
     job.rec.file_name = Some(final_path.file_name().unwrap().to_string_lossy().into_owned());
     job.rec.path = Some(final_path);
@@ -2024,6 +2051,25 @@ mod sys_io {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_race_counts_the_same_bytes_once() {
+        let live = Live::default();
+        assert_eq!(live.missing(), None);
+        let (first, racer) = (Seg::new(600, 1000), Seg::new(700, 1000));
+        *live.segs.lock().unwrap() = vec![Seg::new(0, 600), first.clone(), racer.clone()];
+        first.claim(150);
+        racer.claim(200);
+        // the racer is ahead: 600 of the first part and 100 of the raced one are still to come
+        assert_eq!(live.missing(), Some(700));
+        racer.claim(500);
+        assert_eq!(live.missing(), Some(600));
+        first.set_written(750);
+        first.close_at_written();
+        assert_eq!(live.missing(), Some(600), "the loser takes nothing back");
+        *live.segs.lock().unwrap() = vec![Seg::new(0, u64::MAX)];
+        assert_eq!(live.missing(), None);
+    }
 
     #[test]
     fn failure_kinds() {

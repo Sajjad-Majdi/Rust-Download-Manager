@@ -28,7 +28,7 @@ mod ts_mp4;
 mod types;
 mod webm;
 
-pub use category::{Category, category_for, default_categories};
+pub use category::{Category, category_for, default_categories, parse_extensions};
 pub use checksum::{Checksum, ChecksumKind, compute_file_checksum};
 pub use config::{
     CatchSettings, DEFAULT_QUEUE, LaterEndAction, ProxyConfig, Queue, QueueId, QueueState, Settings, Theme,

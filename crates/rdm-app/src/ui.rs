@@ -112,6 +112,9 @@ pub enum FieldId {
     ProxyUser,
     ProxyPass,
     Agent,
+    /// A file type of "Sort into folders by type": its folder and its endings.
+    TypeName(u8),
+    TypeExt(u8),
 }
 
 /// What can be done with downloads.
@@ -151,9 +154,13 @@ pub enum Set {
     NotifyFinished,
     NotifyFailed,
     NotifyLater,
+    NotifyCaught,
     Sections,
     Folder,
     SortType,
+    TypeAdd,
+    TypeDel(u8),
+    TypeDefaults,
     AtOnce(i8),
     Conns(i8),
     ResumeStart,
@@ -265,10 +272,10 @@ pub enum Hit {
     ConnectBrowser,
     Set(Set),
     Scrollbar,
-    // tray panel and menu
-    TrayOpen,
-    TrayRow(DownloadId),
-    TrayAct(DownloadId),
+    // the note about a taken download, and the menu of the tray icon
+    NoteRow(DownloadId),
+    NoteAct(DownloadId),
+    NoteClose,
     TrayMenu(u8),
 }
 
@@ -458,7 +465,10 @@ impl<'a> Ui<'a> {
             self.cv.text_marked(s, r, size, weight, c, mark, marks);
             return;
         }
+        // (a Latin name is drawn in the Latin font in a Persian window too)
+        let fa = self.cv.fa_ui.replace(false);
         let s = self.middle(s, r.w, size, weight);
+        self.cv.fa_ui.set(fa);
         self.cv.text_ltr(&s, r, size, weight, Align::Left, c);
     }
 

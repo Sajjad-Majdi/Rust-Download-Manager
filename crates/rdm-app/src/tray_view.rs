@@ -1,13 +1,11 @@
-//! The small windows: the panel behind the tray icon, its right-click menu, and the browser's question.
-
-use rdm_core::{DownloadId, Status};
+//! The small windows: the note about a taken download, the menu of the tray icon, and the browser's question.
 
 use crate::anim::{self, Anims, Ease, FAST, NORMAL, SLOW, Spring, key};
-use crate::app::{App, Win};
+use crate::app::{App, Out, Win};
 use crate::fmt;
 use crate::gfx::{Align, C, Canvas, R};
 use crate::model::{self, RowState};
-use crate::ui::{Btn, Hit, Input, Ui, ic};
+use crate::ui::{Hit, Input, Ui, ic};
 use crate::view::{Painted, bar, finish, tile};
 use crate::{card, input, over};
 
@@ -16,22 +14,12 @@ pub const MARGIN: f32 = 16.0;
 pub const PANEL_W: f32 = 340.0;
 const ROW: f32 = 58.0;
 
-/// What the panel shows: what runs (else what waits or is paused), then the newest finished ones.
-fn panel_rows(app: &App) -> (Vec<DownloadId>, Vec<DownloadId>) {
-    let (now, _) = model::queue_order(&app.infos);
-    let mut a: Vec<DownloadId> = now.iter().copied().filter(|id| app.info(*id).is_some_and(|i| i.status.is_active())).collect();
-    if a.is_empty() {
-        a = now;
-    }
-    a.truncate(4);
-    let f = model::finished_order(&app.infos, model::Sort::Newest, app.unix()).into_iter().map(|x| x.1).filter(|id| app.state(*id) == Some(RowState::Done)).take(2).collect();
-    (a, f)
-}
+/// The line with the app's name over the rows.
+const HEAD: f32 = 40.0;
 
-pub fn panel_h(app: &App) -> f32 {
-    let (a, f) = panel_rows(app);
-    let body = if a.is_empty() && f.is_empty() { 60.0 } else { (a.len() + f.len()) as f32 * ROW + if !a.is_empty() && !f.is_empty() { 9.0 } else { 0.0 } };
-    8.0 + body + 58.0
+/// The size of the note for this many downloads.
+pub fn note_size(rows: usize) -> (f32, f32) {
+    (PANEL_W, HEAD + rows as f32 * ROW + 6.0)
 }
 
 fn surface(ui: &mut Ui, r: R, t: f32) {
@@ -41,41 +29,73 @@ fn surface(ui: &mut Ui, r: R, t: f32) {
     ui.cv.stroke_round(r, 14.0, th.line2, 1.0);
 }
 
-pub fn panel(app: &mut App, cv: &Canvas<'static>, a: &mut Anims, inp: &Input, t0: f64) -> Painted {
+/// Downloads the browser just handed over. It comes and leaves by itself and never takes the keyboard.
+pub fn note(app: &mut App, cv: &Canvas<'static>, a: &mut Anims, inp: &Input) -> Painted {
     a.begin();
     let (th, moving) = app.theme_now(a.now);
     if moving {
         a.keep();
     }
+    let now = a.now;
     let mut ui = Ui::new(cv, a, th, app.lang, *inp);
     cv.clear(C(0.0, 0.0, 0.0, 0.0));
-    let t = anim::ease(Ease::Out, (ui.a.since(t0, 0.22) / 0.22).clamp(0.0, 1.0));
-    let want = panel_h(app);
-    let h = ui.a.spring(key("ph"), want, Spring::Snappy);
-    let r = R::new(MARGIN, inp.size.1 - MARGIN - h + 24.0 * (1.0 - t), inp.size.0 - 2.0 * MARGIN, h);
+    let ids = match app.note.as_mut() {
+        Some(n) => {
+            // it waits while the pointer rests on it
+            if inp.hover.is_some() {
+                n.until = n.until.max(now + 1.5);
+            }
+            if n.leave.is_none() && now >= n.until {
+                n.leave = Some(now);
+            }
+            ui.a.wake_at(n.until);
+            n.ids.clone()
+        }
+        None => return finish(ui, app, Win::Note),
+    };
+    let (t0, leave) = app.note.as_ref().map(|n| (n.t0, n.leave)).unwrap_or_default();
+    const OUT: f32 = 0.18;
+    let t = match leave {
+        Some(l) => 1.0 - anim::ease(Ease::InOut, (ui.a.since(l, OUT) / OUT).clamp(0.0, 1.0)),
+        None => anim::ease(Ease::Out, (ui.a.since(t0, 0.2) / 0.2).clamp(0.0, 1.0)),
+    };
+    if leave.is_some_and(|l| ui.a.since(l, OUT) >= OUT) {
+        app.note = None;
+        app.out.push(Out::CloseNote);
+        return finish(ui, app, Win::Note);
+    }
+    let want = note_size(ids.len()).1;
+    let h = ui.a.spring(key("nh"), want, Spring::Snappy).min(inp.size.1 - 2.0 * MARGIN);
+    let r = R::new(MARGIN + 28.0 * (1.0 - t), inp.size.1 - MARGIN - h, inp.size.0 - 2.0 * MARGIN, h);
     cv.push_opacity(t);
     surface(&mut ui, r, t);
     let th = ui.th.clone();
     let tr = ui.tr;
-    let (act, fin) = panel_rows(app);
-    let mut y = r.y + 8.0;
-    if act.is_empty() && fin.is_empty() {
-        ui.cv.text(tr.nothing_runs, R::new(r.x, y, r.w, 60.0), 13.5, 400, Align::Center, th.text2);
-    }
-    let split = !act.is_empty() && !fin.is_empty();
-    let n = act.len();
-    for (k, id) in act.into_iter().chain(fin).enumerate() {
-        if split && k == n {
-            ui.cv.fill(R::new(r.x + 16.0, y + 4.0, r.w - 32.0, ui.cv.hair()), th.line2);
-            y += 9.0;
+    ui.hit(r, Hit::PopBody);
+    crate::marks::logo(ui.cv, R::new(r.x + 14.0, r.y + 11.0, 18.0, 18.0));
+    ui.cv.text(tr.note_head, R::new(r.x + 41.0, r.y, r.w - 90.0, HEAD), 13.0, 600, Align::Left, th.text2);
+    ui.icon_btn(Hit::NoteClose, R::new(r.r() - 38.0, r.y + 5.0, 30.0, 30.0), ic::X, 11.0, th.text2, "");
+    const GO: f32 = 0.15;
+    if let Some((id, since)) = app.note.as_ref().and_then(|n| n.gone)
+        && let Some(i) = app.info(id).cloned()
+    {
+        // the oldest one made room: it fades while the others move up over it
+        let o = 1.0 - (ui.a.since(since, GO) / GO).clamp(0.0, 1.0);
+        if o > 0.0 {
+            let b = R::new(r.x + 8.0 + 20.0 * (1.0 - o), r.y + HEAD, r.w - 16.0, ROW - 2.0);
+            tile(&mut ui, id.0 | 1 << 62, R::new(b.x + 8.0, b.y + 10.0, 36.0, 36.0), &i.category, model::row_state(&i), o);
+            ui.name(&model::display_name(&i), R::new(b.x + 54.0, b.y + 6.0, b.w - 102.0, 20.0), 13.5, 600, th.text.fade(o), &[], th.text);
         }
+    }
+    let mut y = r.y + HEAD;
+    for id in ids {
         let Some(i) = app.info(id).cloned() else { continue };
         let st = model::row_state(&i);
         let ry = ui.a.spring(key(("ty", id)), y - r.y, Spring::Snappy) + r.y;
         let fade = ui.a.appear(key(("ta", id)), true, SLOW);
         let b = R::new(r.x + 8.0, ry, r.w - 16.0, ROW - 2.0);
-        let hit = Hit::TrayRow(id);
-        let on = matches!(inp.hover, Some(Hit::TrayRow(x) | Hit::TrayAct(x)) if x == id);
+        let hit = Hit::NoteRow(id);
+        let on = matches!(inp.hover, Some(Hit::NoteRow(x) | Hit::NoteAct(x)) if x == id);
         let hv = ui.a.fade(key(("trh", id)), on, FAST, NORMAL);
         let (_, pr) = ui.hot(hit);
         ui.cv.fill_round(b, 10.0, th.text.a(0.055 * hv + 0.05 * pr));
@@ -98,25 +118,13 @@ pub fn panel(app: &mut App, cv: &Canvas<'static>, a: &mut Anims, inp: &Input, t0
         }
         if let Some(a) = App::main_act(&i) {
             let (g, l, _) = app.act_look(a);
-            ui.icon_btn(Hit::TrayAct(id), R::new(b.r() - 42.0, b.y + 10.0, 36.0, 36.0), g, 15.0, th.text2, l);
+            ui.icon_btn(Hit::NoteAct(id), R::new(b.r() - 42.0, b.y + 10.0, 36.0, 36.0), g, 15.0, th.text2, l);
         }
         y += ROW;
     }
-    // the last line: pause all, open
-    let by = r.b() - 46.0;
-    let runs = app.anything_runs();
-    let can = runs || app.infos.iter().any(|i| matches!(i.status, Status::Paused | Status::Failed));
-    if can {
-        let l = if runs { tr.pause_all } else { tr.resume_all };
-        let g = if runs { ic::PAUSE } else { ic::PLAY };
-        let w = ui.btn_w(l, g);
-        ui.btn(Hit::PauseAll, R::new(r.x + 8.0, by, w, 36.0), g, l, Btn::Plain);
-    }
-    let w = ui.btn_w(tr.open_rdm, 0);
-    ui.btn(Hit::TrayOpen, R::new(r.r() - w - 10.0, by, w, 36.0), 0, tr.open_rdm, Btn::Tonal);
     over::tooltip(&mut ui, inp.size.0, inp.size.1);
     cv.pop_layer();
-    finish(ui, app, Win::Tray)
+    finish(ui, app, Win::Note)
 }
 
 pub fn menu_size(app: &App) -> (f32, f32) {
@@ -172,7 +180,7 @@ pub fn ask(app: &mut App, cv: &Canvas<'static>, a: &mut Anims, inp: &Input, id: 
     let h = ui.a.spring(key("askh"), want, Spring::Snappy);
     let k = match leave {
         Some(l) => 1.0 - (ui.a.since(l, 0.16) / 0.16).clamp(0.0, 1.0),
-        None => anim::ease(Ease::Out, (ui.a.since(t0, 0.24) / 0.24).clamp(0.0, 1.0)),
+        None => anim::ease(Ease::Out, (ui.a.since(t0, 0.13) / 0.13).clamp(0.0, 1.0)),
     };
     let r = R::new(MARGIN, MARGIN + 10.0 * (1.0 - k), w, h);
     cv.push_opacity(k);

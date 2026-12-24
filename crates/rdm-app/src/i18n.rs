@@ -92,6 +92,7 @@ strings! {
 
     // states
     connecting: "Connecting", "در حال اتصال";
+    saving: "Saving the file", "ذخیره فایل";
     checking: "Checking the file", "بررسی فایل";
     waiting: "Waiting", "در انتظار";
     next_in_line: "Next in line", "نفر بعدی صف";
@@ -225,9 +226,16 @@ strings! {
     n_finished: "Finished", "تمام شد";
     n_failed: "Failed", "ناموفق";
     n_later: "Queue done", "پایان صف";
+    n_caught: "Download taken from the browser", "دانلود گرفته‌شده از مرورگر";
+    note_head: "Downloading with RDM", "دانلود با RDM";
     dl_folder: "Download folder", "پوشه دانلود";
     by_folder: "A folder for each type", "پوشه جدا برای هر نوع";
     sort_type: "Sort into folders by type", "پوشه جدا برای هر نوع";
+    types: "Folders and their file types", "پوشه‌ها و نوع فایل‌های هر کدام";
+    type_add: "New folder", "پوشه تازه";
+    type_del: "Delete", "حذف";
+    type_default: "Defaults", "پیش‌فرض‌ها";
+    type_reset: "Default folders are back", "پوشه‌های پیش‌فرض برگشتند";
     at_once: "At the same time", "دانلود همزمان";
     per_download: "Connections per download", "اتصال برای هر دانلود";
     resume_start: "Continue when RDM starts", "ادامه هنگام اجرا";
