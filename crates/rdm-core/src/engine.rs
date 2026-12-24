@@ -764,28 +764,21 @@ impl Engine {
         Ok(())
     }
 
+    /// Everything stops: the queues, and what was started alone.
     pub fn pause_all(&self) {
-        let ids: Vec<_> = self.inner.state.lock().unwrap().order.clone();
+        let ids: Vec<_> = {
+            let mut st = self.inner.state.lock().unwrap();
+            let open: Vec<_> = st.queue_rt.iter().filter(|(_, r)| r.running).map(|(q, _)| *q).collect();
+            for q in open {
+                // stopped by hand, not finished: no end action and no "queue finished"
+                let _ = self.inner.close_queue(&mut st, q);
+            }
+            st.order.clone()
+        };
         for id in ids {
             let _ = self.pause(id);
         }
-    }
-
-    pub fn resume_all(&self) {
-        let ids: Vec<_> = self.inner.state.lock().unwrap().order.clone();
-        for id in ids {
-            let _ = self.inner.with_item(id, |st, item| {
-                if item.run.is_none() && matches!(item.rec.status, Status::Paused | Status::Failed) {
-                    item.rec.status = Status::Queued;
-                    item.rec.error = None;
-                    item.rec.error_kind = None;
-                    item.rec.auto_retries = 0;
-                    item.retry_at = None;
-                    st.dirty = true;
-                }
-            });
-        }
-        self.inner.wake.notify_one();
+        self.inner.emit(Event::SettingsChanged);
     }
 
     /// Removes a download from the list. With `delete_file`, its file goes to
@@ -1475,29 +1468,63 @@ impl Engine {
         Ok(())
     }
 
-    /// Starts running a queue now.
+    /// Starts running a queue now, from its top: everything unfinished in it, paused and failed ones too.
     pub fn start_queue(&self, id: QueueId) {
         let mut st = self.inner.state.lock().unwrap();
         if !st.settings.queues.iter().any(|q| q.id == id) {
             return;
         }
+        let mut changed = vec![];
+        let mut runs = false;
+        for item in st.items.values_mut().filter(|i| i.rec.queue.unwrap_or(DEFAULT_QUEUE) == id) {
+            if let Some(run) = &mut item.run {
+                // on its way to a pause: it goes on after all
+                if run.after_stop == Status::Paused {
+                    run.after_stop = Status::Queued;
+                }
+                runs = true;
+            } else if matches!(item.rec.status, Status::Paused | Status::Failed | Status::Queued) {
+                item.rec.status = Status::Queued;
+                item.rec.error = None;
+                item.rec.error_kind = None;
+                item.rec.auto_retries = 0;
+                item.retry_at = None;
+            } else {
+                continue;
+            }
+            item.rec.lane = Lane::Later;
+            changed.push(item.rec.id);
+        }
         let rt = st.queue_rt.entry(id).or_default();
         if !rt.running {
             rt.counts = (0, 0);
-            rt.had_work = false;
+            rt.had_work = runs;
         }
         rt.running = true;
         st.dirty = true;
         drop(st);
+        for dl in changed {
+            self.inner.emit(Event::Changed(dl));
+        }
         self.inner.emit(Event::SettingsChanged);
         self.inner.wake.notify_one();
     }
 
-    /// Stops a queue; its running downloads go back to waiting.
+    /// Stops a queue; its running downloads go back to waiting, also those started alone meanwhile.
     pub fn stop_queue(&self, id: QueueId) {
         let mut st = self.inner.state.lock().unwrap();
         if !st.settings.queues.iter().any(|q| q.id == id) {
             return;
+        }
+        for item in st.items.values_mut().filter(|i| i.rec.queue.unwrap_or(DEFAULT_QUEUE) == id) {
+            if item.run.is_some() || item.rec.status == Status::Queued || item.retry_at.is_some() {
+                item.rec.lane = Lane::Later;
+                if item.retry_at.take().is_some() {
+                    item.rec.status = Status::Queued;
+                    item.rec.error = None;
+                    item.rec.error_kind = None;
+                }
+            }
         }
         let event = self.inner.close_queue(&mut st, id);
         drop(st);

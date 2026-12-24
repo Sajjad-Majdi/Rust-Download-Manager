@@ -456,7 +456,7 @@ fn list_page(ui: &mut Ui, app: &mut App, page: Page, body: R) {
     }
     scrollbar(ui, app, page, view, sc);
     if hk > 0.01 {
-        head(ui, app, page, R::new(col.x, body.y + 6.0, col.w, 40.0), hk, total);
+        head(ui, app, page, R::new(col.x, body.y + 6.0, col.w, 40.0), hk);
     }
 }
 
@@ -480,7 +480,7 @@ pub fn scrollbar(ui: &mut Ui, app: &mut App, page: Page, view: R, sc: f32) {
 }
 
 /// The line on top of a page.
-fn head(ui: &mut Ui, app: &mut App, page: Page, r: R, k: f32, total: usize) {
+fn head(ui: &mut Ui, app: &mut App, page: Page, r: R, k: f32) {
     let t = ui.tr;
     let th = ui.th.clone();
     let layer = k < 0.99;
@@ -504,9 +504,6 @@ fn head(ui: &mut Ui, app: &mut App, page: Page, r: R, k: f32, total: usize) {
         ui.swap(key("finsum"), &s, R::new(r.x + w + 14.0, r.y, 160.0, r.h), 13.0, 400, Align::Left, th.text3);
     } else {
         // paste a link | limit | pause all
-        let runs = app.anything_runs();
-        let can = runs || app.infos.iter().any(|i| matches!(i.status, Status::Paused | Status::Failed));
-        let (g, label) = if runs { (ic::PAUSE, t.pause_all) } else { (ic::PLAY, t.resume_all) };
         let mut x = r.r();
         let narrow = r.w < 600.0;
         let q = app.tab();
@@ -527,19 +524,10 @@ fn head(ui: &mut Ui, app: &mut App, page: Page, r: R, k: f32, total: usize) {
             ui.hit(b, Hit::QGear(q));
             x -= 8.0;
         }
-        if can && page == Page::Now && total > 0 {
-            let w = if narrow { 40.0 } else { ui.btn_w(t.pause_all, g).max(ui.btn_w(t.resume_all, g)) };
-            x -= w;
-            ui.btn(Hit::PauseAll, R::new(x, r.y, w, r.h), if narrow { 0 } else { g }, if narrow { "" } else { label }, Btn::Tonal);
-            if narrow {
-                ui.glyph_swap(key("pag"), g, R::new(x, r.y, w, r.h), 15.0, th.text);
-                ui.tip(Hit::PauseAll, R::new(x, r.y, w, r.h), label);
-            }
-            x -= 8.0;
-        }
-        // the queue of the open tab: its Later ones start, or stop
-        let running = app.queue(q).is_some_and(|s| s.running);
-        if page == Page::Now && (running || app.infos.iter().any(|i| i.lane == rdm_core::Lane::Later && app.queue_of(i.id) == Some(q))) {
+        // the queue of the open tab: all that is left in it starts, or stops
+        // ONE button: while anything runs in it, it is the stop
+        let running = app.queue_busy(q);
+        if page == Page::Now && (running || app.infos.iter().any(|i| app.queue_of(i.id) == Some(q))) {
             let (g, l) = if running { (ic::PAUSE, t.stop_list) } else { (ic::PLAY, t.start_list) };
             let w = if narrow { 40.0 } else { ui.btn_w(t.start_list, g).max(ui.btn_w(t.stop_list, g)) };
             x -= w;

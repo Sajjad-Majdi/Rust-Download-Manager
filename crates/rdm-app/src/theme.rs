@@ -16,7 +16,20 @@ pub const ACCENTS: [(&str, f32, f32); 8] = [
 ];
 
 pub fn accent_index(key: &str) -> usize {
-    ACCENTS.iter().position(|a| a.0 == key).unwrap_or(0)
+    ACCENTS.iter().position(|a| a.0 == key).unwrap_or(DEFAULT_ACCENT)
+}
+
+/// Blue.
+pub const DEFAULT_ACCENT: usize = 1;
+static NOW: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(DEFAULT_ACCENT);
+
+/// The accent the window wears now, for other threads (the browser extension asks for it).
+pub fn set_accent_now(k: usize) {
+    NOW.store(k.min(ACCENTS.len() - 1), std::sync::atomic::Ordering::Relaxed);
+}
+
+pub fn accent_now() -> &'static str {
+    ACCENTS[NOW.load(std::sync::atomic::Ordering::Relaxed)].0
 }
 
 /// OKLCH to sRGB (clipped to the gamut by lowering the chroma).

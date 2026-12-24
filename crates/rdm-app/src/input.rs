@@ -221,13 +221,6 @@ pub fn click(app: &mut App, h: Hit, m: Mods, win: Win) {
                 app.show_popup(PopKind::Limit(LimitOf::Total), h, None, win);
             }
         }
-        Hit::PauseAll => {
-            if app.popup_open() {
-                app.close_popup();
-            } else {
-                app.pause_all();
-            }
-        }
         Hit::Row(id) => {
             if m.ctrl || m.shift {
                 app.open_row(None);
@@ -262,9 +255,14 @@ pub fn click(app: &mut App, h: Hit, m: Mods, win: Win) {
         Hit::Preset(n) => app.set_limit(PRESETS[n as usize % PRESETS.len()] * 1024),
         Hit::LimitSet => app.set_own_limit(),
         Hit::PauseAnyway => {
-            if let Some(PopKind::Warn(ids)) = app.popup.as_ref().map(|p| p.kind.clone()) {
+            if let Some((PopKind::Warn(ids), owner)) = app.popup.as_ref().map(|p| (p.kind.clone(), p.owner)) {
                 app.close_popup();
-                app.pause_now(&ids);
+                if let Hit::QRun(q) = owner {
+                    app.be.stop_queue(q);
+                    app.refresh();
+                } else {
+                    app.pause_now(&ids);
+                }
             }
         }
         Hit::KeepGoing => app.close_popup(),
@@ -286,12 +284,11 @@ pub fn click(app: &mut App, h: Hit, m: Mods, win: Win) {
         }
         Hit::QTab(q) => app.open_tab(q),
         Hit::QRun(q) => {
-            if app.queue(q).is_some_and(|s| s.running) {
-                app.be.stop_queue(q);
+            if app.popup.as_ref().is_some_and(|p| p.owner == h && p.leave.is_none()) {
+                app.close_popup();
             } else {
-                app.be.start_queue(q);
+                app.run_queue(q);
             }
-            app.refresh();
         }
         Hit::QGear(q) => {
             if app.popup.as_ref().is_some_and(|p| p.owner == h && p.leave.is_none()) {
@@ -376,8 +373,6 @@ pub fn tray_items(app: &App) -> Vec<(u8, u32, String)> {
     }
     if app.anything_runs() {
         v.push((2, ic::PAUSE, t.pause_all.to_string()));
-    } else if app.infos.iter().any(|i| matches!(i.status, rdm_core::Status::Paused | rdm_core::Status::Failed)) {
-        v.push((2, ic::PLAY, t.resume_all.to_string()));
     }
     v.push((3, ic::GEAR, t.settings.to_string()));
     v.push((4, ic::POWER, t.quit.to_string()));
@@ -393,11 +388,7 @@ fn tray_menu(app: &mut App, what: u8) {
             }
         }
         2 => {
-            if app.anything_runs() {
-                app.be.pause_all();
-            } else {
-                app.be.resume_all();
-            }
+            app.be.pause_all();
             app.refresh();
         }
         3 => {

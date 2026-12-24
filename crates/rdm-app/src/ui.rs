@@ -226,7 +226,6 @@ pub enum Hit {
     AddClip,
     AddGo,
     LimitBtn,
-    PauseAll,
     Row(DownloadId),
     RowMain(DownloadId),
     RowFolder(DownloadId),

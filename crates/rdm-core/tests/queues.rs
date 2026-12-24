@@ -621,6 +621,65 @@ async fn set_queue_set_lane_and_start_now_behaviour() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn start_takes_paused_ones_stop_and_pause_all_stop_everything() {
+    let root = temp_dir("q-start-paused");
+    let data = body(900_000, 57);
+    let srv = TestServer::start(data.clone(), Opts { throttle_bps: 150_000, ..Default::default() }).await;
+    let e = engine(&root, |s| {
+        s.max_concurrent = 2;
+        s.connections = 1;
+    });
+    let q = e.add_queue("Work").unwrap();
+    let mut cfg = e.queues().into_iter().find(|x| x.queue.id == q).unwrap().queue;
+    cfg.end_action = rdm_core::LaterEndAction::Shutdown;
+    e.update_queue(cfg).unwrap();
+    let ids: Vec<_> = (0..3)
+        .map(|n| e.add(AddRequest { start: StartMode::Paused, queue: Some(q), ..AddRequest::new(srv.url(&format!("/p{n}.bin"))) }).unwrap())
+        .collect();
+    let other = e.add(AddRequest { start: StartMode::Paused, ..AddRequest::new(srv.url("/other.bin")) }).unwrap();
+    let runs = |id| e.get(id).unwrap().status == Status::Running;
+    let open = || e.queues().into_iter().find(|x| x.queue.id == q).unwrap().running;
+    let pause = || tokio::time::sleep(Duration::from_millis(900));
+    let mut events = e.subscribe();
+
+    // all paused: the start takes them from the top, as many as the settings allow, and no other queue
+    e.start_queue(q);
+    pause().await;
+    assert!(open() && runs(ids[0]) && runs(ids[1]));
+    assert_eq!((e.get(ids[2]).unwrap().status, e.get(other).unwrap().status), (Status::Queued, Status::Paused));
+    // stop: nothing runs, all wait
+    e.stop_queue(q);
+    pause().await;
+    assert!(!open() && ids.iter().all(|i| e.get(*i).unwrap().status == Status::Queued));
+
+    // one link alone: only that one
+    e.resume(ids[2]).unwrap();
+    pause().await;
+    assert!(!open() && runs(ids[2]) && !runs(ids[0]) && !runs(ids[1]));
+    // the queue's stop stops that one too
+    e.stop_queue(q);
+    pause().await;
+    assert_eq!(e.get(ids[2]).unwrap().status, Status::Queued);
+    e.resume(ids[2]).unwrap();
+    pause().await;
+    assert!(runs(ids[2]));
+    // pause all stops it, and a started queue too, without the end action
+    e.pause_all();
+    pause().await;
+    assert_eq!(e.get(ids[2]).unwrap().status, Status::Paused);
+    e.start_queue(q);
+    pause().await;
+    assert!(runs(ids[0]));
+    e.pause_all();
+    pause().await;
+    assert!(!open() && ids.iter().all(|i| e.get(*i).unwrap().status == Status::Paused));
+    while let Ok(ev) = events.try_recv() {
+        assert!(!matches!(ev, rdm_core::Event::QueueFinished { action: rdm_core::LaterEndAction::Shutdown, .. }), "stopped by hand is not finished");
+    }
+    e.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn now_downloads_and_running_queue_share_global_slots_in_order() {
     let root = temp_dir("q-fair");
     let data = body(300_000, 40);

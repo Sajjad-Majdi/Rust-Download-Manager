@@ -727,7 +727,7 @@ checksum = "f8dcc9c7d52a811697d2151c701e0d08956f92b0e24136cf4cf27b57a6a0d9bf"
 
 [[package]]
 name = "rdm-app"
-version = "1.1.0"
+version = "1.2.0"
 dependencies = [
  "chrono",
  "rdm-control",
@@ -744,7 +744,7 @@ dependencies = [
 
 [[package]]
 name = "rdm-cli"
-version = "1.1.0"
+version = "1.2.0"
 dependencies = [
  "rdm-control",
  "rdm-core",
@@ -756,7 +756,7 @@ dependencies = [
 
 [[package]]
 name = "rdm-control"
-version = "1.1.0"
+version = "1.2.0"
 dependencies = [
  "rdm-core",
  "rdm-ipc",
@@ -766,7 +766,7 @@ dependencies = [
 
 [[package]]
 name = "rdm-core"
-version = "1.1.0"
+version = "1.2.0"
 dependencies = [
  "chrono",
  "dirs",
@@ -784,7 +784,7 @@ dependencies = [
 
 [[package]]
 name = "rdm-host"
-version = "1.1.0"
+version = "1.2.0"
 dependencies = [
  "rdm-ipc",
  "serde_json",
@@ -793,7 +793,7 @@ dependencies = [
 
 [[package]]
 name = "rdm-ipc"
-version = "1.1.0"
+version = "1.2.0"
 dependencies = [
  "serde",
  "serde_json",

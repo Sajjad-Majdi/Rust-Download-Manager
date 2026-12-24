@@ -30,6 +30,7 @@ const FILES = [
   "popup.js",
   "settings.js",
   "sites.js",
+  "tint.js",
   "welcome.css",
   "welcome.html",
   "welcome.js",

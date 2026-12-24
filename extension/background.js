@@ -6,7 +6,7 @@
 // a missing RDM resume it, so the file is never lost. POST downloads are not
 // offered at all.
 
-if (typeof importScripts === "function" && !globalThis.RDM) importScripts("settings.js", "media.js");
+if (typeof importScripts === "function" && !globalThis.RDM) importScripts("settings.js", "media.js", "tint.js");
 
 const HOST = "org.rdm.host";
 const PROTOCOL = 1;
@@ -274,7 +274,13 @@ let rdmFeatures = new Set();
 let rdmFeaturesKnown = false;
 let rdmVersion = null;
 let rdmProtocol = null;
+let accentSeen = "";
 let catchSettingsSyncedAt = 0;
+let pingedAt = 0;
+
+// The badge has the colour picked in RDM too.
+let badgeColor = "#477fbc";
+globalThis.RDMTint?.follow((a) => { badgeColor = RDMTint.tint("#477fbc", a); });
 
 function recordPingData(reply) {
   if (!reply || !reply.ok) return;
@@ -285,6 +291,10 @@ function recordPingData(reply) {
   } else {
     rdmFeatures = new Set();
     rdmFeaturesKnown = true;
+  }
+  if (typeof d.accent === "string" && d.accent !== accentSeen) {
+    accentSeen = d.accent;
+    chrome.storage.local.set({ accent: d.accent }).catch(() => {});
   }
   if (d.version != null) {
     rdmVersion = String(d.version);
@@ -337,6 +347,7 @@ async function pushCatchSettingsToRdm(changes) {
 
 const ping = async () => {
   await hydrateSession();
+  pingedAt = Date.now();
   const r = await nativeCall({ v: PROTOCOL, type: "ping" }, 3000 + START_SLACK);
   recordPingData(r);
   return r;
@@ -1388,7 +1399,7 @@ function updateBadge(tabId, count) {
       chrome.action.setBadgeText({ tabId, text: "||" });
       return;
     }
-    chrome.action.setBadgeBackgroundColor({ tabId, color: "#0f8f84" });
+    chrome.action.setBadgeBackgroundColor({ tabId, color: badgeColor });
     chrome.action.setBadgeText({ tabId, text: count ? String(count) : "" });
   } catch {}
 }
@@ -1992,7 +2003,7 @@ async function injectExistingTabs() {
     chrome.scripting
       .executeScript({
         target: { tabId: tab.id, allFrames: true },
-        files: ["media.js", "sites.js", "content.js"],
+        files: ["media.js", "sites.js", "tint.js", "content.js"],
         injectImmediately: true,
       })
       .catch(() => {});
@@ -2035,6 +2046,10 @@ chrome.runtime.onMessage.addListener((msg, sender, respond) => {
   if (sender.id !== chrome.runtime.id) return false;
   (async () => {
     switch (msg && msg.type) {
+      // A page shows our button: is the colour still the one of RDM? Never starts RDM.
+      case "accent":
+        if (Date.now() - pingedAt > 20000) await ping();
+        return { ok: true };
       case "status":
         return ping();
       case "show":

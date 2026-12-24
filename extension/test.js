@@ -834,6 +834,29 @@ test("Step 4: all 9 site adapters (YouTube, X, Instagram, Facebook, Vimeo, Reddi
   assert.equal(compReply.ok, true);
 });
 
+test("The colour picked in RDM reaches the extension: blue is the default, other hues keep the lightness, red and green stay", async () => {
+  const T = require(path.join(EXT_DIR, "tint.js"));
+  const rs = fs.readFileSync(path.join(EXT_DIR, "../crates/rdm-app/src/theme.rs"), "utf8");
+  const app = Object.fromEntries([...rs.matchAll(/^    \("(\w+)", ([\d.]+), ([\d.]+)\),/gm)].map((m) => [m[1], [+m[2], +m[3]]]));
+  assert.deepEqual(T.ACCENTS, app, "the same list as in theme.rs");
+  const css = "a { color: #8bc0fc4d; background: #a72120; border-color: #71df9c; box-shadow: 0 0 1px rgba(6, 17, 30, .22), 0 0 2px rgba(127,127,127,.18); }";
+  assert.equal(T.tint(css, "blue"), css);
+  assert.equal(T.tint(css, "no such colour"), css);
+  const rose = T.tint(css, "rose");
+  assert.ok(!rose.includes("#8bc0fc") && /color: #[0-9a-f]{6}4d;/.test(rose), rose);
+  assert.ok(rose.includes("#a72120") && rose.includes("#71df9c") && rose.includes("rgba(127,127,127,.18)"), rose);
+  for (const f of ["content.js", "popup.css", "welcome.css"]) {
+    assert.ok(!/#05757f|#4cd1df/i.test(fs.readFileSync(path.join(EXT_DIR, f), "utf8")), `${f} is written in blue`);
+  }
+  let picked = "rose";
+  const bg = loadBackground((_h, msg) => ({ v: 1, ok: true, data: msg.type === "ping" ? { version: "1.2.0", features: [], accent: picked } : {} }));
+  await bg.sendMsg({ type: "accent" });
+  assert.equal((await bg.chrome.storage.local.get({ accent: "" })).accent, "rose");
+  picked = "amber";
+  await bg.sendMsg({ type: "status" });
+  assert.equal((await bg.chrome.storage.local.get({ accent: "" })).accent, "amber");
+});
+
 test("Step 5: shared native port reuse + single cold-start, SW sleep persistence, catch_settings sync, per-tab pause, incognito store isolation, browser proxy", async () => {
   const received = [];
   const bg = loadBackground((_h, msg) => {

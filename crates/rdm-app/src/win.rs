@@ -49,6 +49,7 @@ const T_BATCH: usize = 3;
 const T_TESTANSWER: usize = 4;
 const T_OUTSIDE: usize = 5;
 const T_MAIL: usize = 6;
+const T_ICON: usize = 7;
 const ASK_W: f32 = 520.0;
 
 static MAIN_HWND: AtomicIsize = AtomicIsize::new(0);
@@ -249,6 +250,13 @@ pub struct Shell {
     picking: bool,
     tray_added: bool,
     tray_hicon: Option<HICON>,
+    /// The moving pictures of the tray icon: its painter, the picture that stands there now, and since when
+    /// something downloads or a tick stands (0 = no).
+    frames: Option<crate::trayicon::Frames>,
+    frame_icon: Option<HICON>,
+    frame_last: Vec<u8>,
+    load_t: f64,
+    tick_t: f64,
     no_tray: bool,
     taskbar: Option<windows::Win32::UI::Shell::ITaskbarList3>,
     taskbar_created: u32,
@@ -379,6 +387,11 @@ pub fn run_with(s: Start, asks: Vec<u64>) -> windows::core::Result<()> {
         picking: false,
         tray_added: false,
         tray_hicon: None,
+        frames: None,
+        frame_icon: None,
+        frame_last: vec![],
+        load_t: 0.0,
+        tick_t: 0.0,
         no_tray,
         taskbar,
         taskbar_created,
@@ -1047,6 +1060,8 @@ impl Shell {
         let tr = self.app.t();
         match e {
             Event::Completed(id) => {
+                self.tick_t = anim::now();
+                self.move_icon();
                 if let Some(i) = self.app.info(id).cloned().or_else(|| self.app.be.list().into_iter().find(|x| x.id == id))
                     && self.app.prefs.notify_finished
                 {
@@ -1169,6 +1184,74 @@ impl Shell {
         }
     }
 
+    fn tray_px(&self) -> i32 {
+        unsafe { GetSystemMetricsForDpi(SM_CXSMICON, GetDpiForWindow(self.main.hwnd)).max(16) }
+    }
+
+    /// The next picture of the tray icon. Its clock runs only while something downloads or a tick stands;
+    /// after that the app's own icon is back.
+    fn move_icon(&mut self) {
+        if self.no_tray || !self.tray_added {
+            return;
+        }
+        let now = anim::now();
+        let (n, _, done, _) = model::totals(&self.app.infos);
+        if self.tick_t > 0.0 && now - self.tick_t >= crate::trayicon::TICK {
+            self.tick_t = 0.0;
+            // the light begins at the top after a tick
+            self.load_t = 0.0;
+        }
+        let still = anim::reduced();
+        if n == 0 && self.tick_t == 0.0 {
+            self.load_t = 0.0;
+            self.frames = None;
+            self.frame_last = vec![];
+            if let Some(old) = self.frame_icon.take() {
+                let mut nid = self.nid();
+                nid.uFlags = NIF_ICON;
+                nid.hIcon = self.tray_hicon.unwrap_or_default();
+                unsafe {
+                    let _ = Shell_NotifyIconW(NIM_MODIFY, &nid);
+                    let _ = DestroyIcon(old);
+                }
+            }
+            unsafe {
+                let _ = KillTimer(Some(self.main.hwnd), T_ICON);
+            }
+            return;
+        }
+        if self.load_t == 0.0 {
+            self.load_t = now;
+        }
+        if self.frames.is_none() {
+            self.frames = Some(crate::trayicon::Frames::new(self.tray_px()));
+        }
+        let Some(f) = &self.frames else { return };
+        let px = if self.tick_t > 0.0 {
+            f.finished(if still { 1.0 } else { now - self.tick_t })
+        } else {
+            f.loading(done, (!still).then_some(now - self.load_t))
+        };
+        unsafe {
+            let _ = SetTimer(Some(self.main.hwnd), T_ICON, if self.tick_t > 0.0 { 50 } else if still { 500 } else { 80 }, None);
+        }
+        // the same picture again is not sent to Explorer
+        if px == self.frame_last {
+            return;
+        }
+        let Some(icon) = f.icon(&px) else { return };
+        let mut nid = self.nid();
+        nid.uFlags = NIF_ICON;
+        nid.hIcon = icon;
+        unsafe {
+            let _ = Shell_NotifyIconW(NIM_MODIFY, &nid);
+            if let Some(old) = self.frame_icon.replace(icon) {
+                let _ = DestroyIcon(old);
+            }
+        }
+        self.frame_last = px;
+    }
+
     /// The tooltip and the taskbar button follow the downloads. Each call goes to Explorer, so only changes are sent.
     fn sync_tray(&mut self) {
         let (n, speed, progress, eta) = model::totals(&self.app.infos);
@@ -1200,6 +1283,9 @@ impl Shell {
         if self.no_tray {
             return;
         }
+        if n > 0 && self.load_t == 0.0 {
+            self.move_icon();
+        }
         let t = self.app.t();
         let tip = if n > 0 {
             let mut s = format!("{} {}{}{}", fmt::int(n as i64, self.app.lang), t.downloading_n, fmt::sep(self.app.lang), fmt::speed(speed, self.app.lang));
@@ -1228,7 +1314,7 @@ impl Shell {
                 return;
             }
             // always the app's own icon
-            let size = GetSystemMetricsForDpi(SM_CXSMICON, GetDpiForWindow(self.main.hwnd)).max(16);
+            let size = self.tray_px();
             if self.tray_hicon.is_none() {
                 self.tray_hicon = crate::trayicon::app_icon(size);
             }
@@ -1837,6 +1923,9 @@ unsafe extern "system" fn wndproc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                         .unwrap_or_default();
                         run_fx(fx);
                     }
+                    T_ICON => {
+                        with_shell(|sh| sh.move_icon());
+                    }
                     T_TRAY => {
                         // tests: frames painted per second, while any are
                         static SEEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -1974,6 +2063,7 @@ unsafe extern "system" fn wndproc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
             m if m != 0 && is_main && with_shell(|sh| sh.taskbar_created == m).unwrap_or(false) => {
                 with_shell(|sh| {
                     sh.tray_added = false;
+                    sh.frame_last = vec![];
                     sh.taskbar_key = (255, -2);
                     sh.sync_tray();
                 });

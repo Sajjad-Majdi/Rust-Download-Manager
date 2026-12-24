@@ -581,3 +581,5 @@ $("open").addEventListener("click", async () => {
 loadSettings();
 status();
 media();
+
+RDMTint.page();

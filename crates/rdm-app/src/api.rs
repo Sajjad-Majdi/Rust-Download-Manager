@@ -19,7 +19,6 @@ pub trait Backend {
     fn resume(&self, id: DownloadId) -> Result<(), String>;
     fn start_now(&self, id: DownloadId) -> Result<(), String>;
     fn pause_all(&self);
-    fn resume_all(&self);
     fn remove(&self, id: DownloadId, delete_file: bool) -> Result<(), String>;
     fn undo_remove(&self, id: DownloadId) -> Result<(), String>;
     fn set_queue(&self, id: DownloadId, queue: QueueId) -> Result<(), String>;

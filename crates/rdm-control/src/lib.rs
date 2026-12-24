@@ -76,6 +76,10 @@ pub trait Host: Send + Sync + 'static {
     fn is_app(&self) -> bool {
         false
     }
+    /// The colour picked in the app, by its key ("blue"): the browser extension wears it too.
+    fn accent(&self) -> Option<&'static str> {
+        None
+    }
 }
 
 /// Waits for the user's answer, or for the sender to give up.
@@ -287,6 +291,7 @@ pub async fn answer(engine: &Engine, host: &std::sync::Arc<dyn Host>, call: Call
                 "version": env!("CARGO_PKG_VERSION"),
                 "protocol": rdm_ipc::PROTOCOL,
                 "features": rdm_ipc::FEATURES,
+                "accent": host.accent(),
             })),
             ..Reply::ok()
         },

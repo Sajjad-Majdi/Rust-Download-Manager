@@ -108,29 +108,29 @@
   };
 
   const CSS_TEXT = [
-    ":host { --acc: #05757f; --acch: #02636b; --on: #f4fcfd; --bg: #f4fbfb; --fg: #0a282b; --fg2: #305458; --line: #cee0e3; --hov: #c5e7eb99; --bad: #a72120; --badbg: #fde7e6; --ok: #0b7643; --okbg: #0b76431f; --b1: #fbfefe; --b2: #d3e3e5; --be: #9db7bb; --bh: #ffffff; --s1: #c3d8db; --s2: #aac6ca; --se: #8dabb0; --k1: #1391a0; --k2: #04626b; --ke: #034a51; --kh: rgba(255, 255, 255, .38); }",
+    ":host { --acc: #3b6a9c; --acch: #315985; --on: #f7fbff; --bg: #f6faff; --fg: #152435; --fg2: #3b4f66; --line: #d2ddea; --hov: #cde2fa99; --bad: #a72120; --badbg: #fde7e6; --ok: #0b7643; --okbg: #0b76431f; --b1: #fcfdff; --b2: #d7e1ec; --be: #a3b3c6; --bh: #ffffff; --s1: #c8d5e4; --s2: #b1c2d6; --se: #94a7bc; --k1: #4d84c1; --k2: #315884; --ke: #244364; --kh: rgba(255, 255, 255, .38); }",
     "@media (prefers-color-scheme: dark) {",
-    "  :host { --acc: #4cd1df; --acch: #76e1ed; --on: #001f23; --bg: #1b2e30; --fg: #ebf4f5; --fg2: #aec2c4; --line: #385659; --hov: #1e494e; --bad: #fba29b; --badbg: #3e2423; --ok: #71df9c; --okbg: #71df9c24; --b1: #35494c; --b2: #182629; --be: #0b1517; --bh: rgba(255, 255, 255, .17); --s1: #41626a; --s2: #35525a; --se: #6b9098; --k1: #83e6f1; --k2: #35b5c4; --ke: #1b7f8b; --kh: rgba(255, 255, 255, .6); }",
+    "  :host { --acc: #8bc0fc; --acch: #add2fc; --on: #0b1b2d; --bg: #202b38; --fg: #edf3f9; --fg2: #b3bfcd; --line: #405265; --hov: #2c435d; --bad: #fba29b; --badbg: #3e2423; --ok: #71df9c; --okbg: #71df9c24; --b1: #3a4654; --b2: #1c242e; --be: #0e141a; --bh: rgba(255, 255, 255, .17); --s1: #4a5e75; --s2: #3d4e63; --se: #758ba5; --k1: #b7d7fc; --k2: #68a6eb; --ke: #4574a7; --kh: rgba(255, 255, 255, .6); }",
     "}",
     "* { box-sizing: border-box; }",
     ".wrap { font: 500 12.5px/1.3 'Segoe UI Variable Text', 'Segoe UI', Vazirmatn, system-ui, Tahoma, sans-serif; color: var(--fg); position: relative; }",
     ".bar { position: relative; display: flex; align-items: center; gap: 2px; height: 30px; padding: 3px; border-radius: 10px 10px 0 0; white-space: nowrap;",
     "  color: var(--fg); background: linear-gradient(180deg, var(--b1), var(--b2)); border: 1px solid var(--be); border-bottom-width: 0;",
-    "  box-shadow: inset 0 1px 0 var(--bh), 0 -3px 10px rgba(0, 20, 23, .22);",
+    "  box-shadow: inset 0 1px 0 var(--bh), 0 -3px 10px rgba(6, 17, 30, .22);",
     "  opacity: 0; translate: 0 6px; transition: opacity .16s ease-out, translate .18s cubic-bezier(.2,.8,.2,1); }",
-    ".bar.in { border-radius: 0 0 10px 10px; border-width: 0 1px 1px; translate: 0 -6px; box-shadow: inset 0 -1px 0 var(--bh), 0 4px 12px rgba(0, 20, 23, .3); }",
+    ".bar.in { border-radius: 0 0 10px 10px; border-width: 0 1px 1px; translate: 0 -6px; box-shadow: inset 0 -1px 0 var(--bh), 0 4px 12px rgba(6, 17, 30, .3); }",
     ".bar:has(.pill.on) { opacity: 1; translate: 0 0; }",
     "button.pill { all: unset; box-sizing: border-box; cursor: pointer; display: flex; align-items: center; gap: 6px; height: 100%; padding: 0 8px 1px 7px; border-radius: 7px;",
     "  font: 600 12.5px/1 'Segoe UI Variable Text', 'Segoe UI', Vazirmatn, system-ui, Tahoma, sans-serif;",
     "  color: var(--on); background: linear-gradient(180deg, var(--k1), var(--k2)); border: 1px solid var(--ke);",
-    "  box-shadow: inset 0 1px 0 var(--kh), inset 0 -1px 0 rgba(0, 31, 35, .14), 0 1px 2px rgba(0, 20, 23, .35);",
+    "  box-shadow: inset 0 1px 0 var(--kh), inset 0 -1px 0 rgba(11, 27, 45, .14), 0 1px 2px rgba(6, 17, 30, .35);",
     "  transition: filter .12s, box-shadow .1s, translate .08s; }",
     "button.pill:hover { filter: brightness(1.07) saturate(1.05); }",
-    "button.pill:active { translate: 0 1px; filter: brightness(.95); box-shadow: inset 0 2px 4px rgba(0, 31, 35, .35); }",
+    "button.pill:active { translate: 0 1px; filter: brightness(.95); box-shadow: inset 0 2px 4px rgba(11, 27, 45, .35); }",
     "button.pill:focus-visible, button.x:focus-visible { outline: 2px solid var(--on); outline-offset: -4px; }",
     "button.pill.wait { animation: pulse 1.1s ease-in-out infinite; cursor: progress; }",
-    "button.pill.done { color: #f4fcfd; background: linear-gradient(180deg, #159457, #0a6a3b); border-color: #075130; }",
-    "button.pill.fail { color: #f4fcfd; background: linear-gradient(180deg, #c23a30, #98201a); border-color: #74140f; animation: shake .32s ease-out; }",
+    "button.pill.done { color: #f7fbff; background: linear-gradient(180deg, #159457, #0a6a3b); border-color: #075130; }",
+    "button.pill.fail { color: #f7fbff; background: linear-gradient(180deg, #c23a30, #98201a); border-color: #74140f; animation: shake .32s ease-out; }",
     "button.x { all: unset; box-sizing: border-box; cursor: pointer; width: 22px; height: 22px; border-radius: 7px; display: grid; place-items: center; color: var(--fg2); transition: background-color .12s, color .12s, scale .1s; }",
     "button.x:hover { background: var(--hov); color: var(--fg); }",
     "button.x:active { scale: .9; }",
@@ -139,7 +139,7 @@
     // several links: a small pile of cards that floats beside the marked text
     ".stack { position: fixed; height: 54px; pointer-events: none; opacity: 0; scale: .94; transition: opacity .14s ease-out, scale .24s cubic-bezier(.2,1.2,.3,1); }",
     ".stack.on { opacity: 1; scale: 1; pointer-events: auto; }",
-    ".sheet { position: absolute; inset: 0; border-radius: 14px; border: 1px solid var(--se); box-shadow: 0 6px 16px rgba(0, 20, 23, .22); transition: transform .28s cubic-bezier(.2,1.1,.3,1); }",
+    ".sheet { position: absolute; inset: 0; border-radius: 14px; border: 1px solid var(--se); box-shadow: 0 6px 16px rgba(6, 17, 30, .22); transition: transform .28s cubic-bezier(.2,1.1,.3,1); }",
     ".sheet.s1 { background: var(--s1); }",
     ".sheet.s2 { background: var(--s2); }",
     ".sheet.s1 { transform: translate(14px, 12px) rotate(5deg); }",
@@ -149,7 +149,7 @@
     ".stack.on:has(.card:hover) .sheet.s1 { transform: translate(5px, 6px) rotate(2.2deg); }",
     ".stack.on:has(.card:hover) .sheet.s2 { transform: translate(-5px, 9px) rotate(-2.4deg); }",
     "button.card { all: unset; box-sizing: border-box; position: relative; cursor: pointer; display: flex; align-items: center; gap: 11px; height: 54px; padding: 0 16px 0 7px; border-radius: 14px; white-space: nowrap; color: var(--fg);",
-    "  background: linear-gradient(180deg, var(--b1), var(--b2)); border: 1px solid var(--be); box-shadow: inset 0 1px 0 var(--bh), 0 8px 22px rgba(0, 20, 23, .34); transition: translate .1s; }",
+    "  background: linear-gradient(180deg, var(--b1), var(--b2)); border: 1px solid var(--be); box-shadow: inset 0 1px 0 var(--bh), 0 8px 22px rgba(6, 17, 30, .34); transition: translate .1s; }",
     ".stack[dir=rtl] button.card { padding: 0 7px 0 16px; }",
     "button.card:active { translate: 0 2px; }",
     "button.card:focus-visible { outline: 2px solid var(--acc); outline-offset: 2px; }",
@@ -162,7 +162,7 @@
     ".stack[dir=rtl] small { text-align: right; }",
     "button.card svg { width: 17px; height: 17px; flex: none; margin-inline-start: 3px; color: var(--acc); transition: transform .2s ease-out; }",
     "button.card:hover svg { transform: translateY(2px); }",
-    ".stack button.x { position: absolute; top: -8px; inset-inline-end: -8px; border-radius: 50%; background: var(--b1); border: 1px solid var(--be); box-shadow: 0 2px 6px rgba(0, 20, 23, .28); }",
+    ".stack button.x { position: absolute; top: -8px; inset-inline-end: -8px; border-radius: 50%; background: var(--b1); border: 1px solid var(--be); box-shadow: 0 2px 6px rgba(6, 17, 30, .28); }",
     ".stack button.x:hover { background: var(--b2); }",
     ".stack button.x svg { width: 10px; height: 10px; }",
     ".mark { position: fixed; box-sizing: border-box; border: 1.5px solid var(--acc); border-radius: 6px; pointer-events: none; animation: markin .16s ease-out both; }",
@@ -177,7 +177,7 @@
     "  position: absolute; top: 34px; min-width: min(240px, calc(100vw - 12px)); max-width: min(360px, calc(100vw - 12px));",
     "  max-height: min(400px, calc(100vh - 56px)); overflow-y: auto; scrollbar-width: thin; scrollbar-color: var(--line) transparent; padding: 6px;",
     "  background: var(--bg); border: 1px solid var(--line); border-radius: 12px;",
-    "  box-shadow: 0 12px 32px rgba(5, 20, 22, .35);",
+    "  box-shadow: 0 12px 32px rgba(9, 18, 28, .35);",
     "  opacity: 0; translate: 0 -6px; scale: .97; transform-origin: top right; pointer-events: none;",
     "  transition: opacity .14s ease-out, translate .16s cubic-bezier(.2,.8,.2,1), scale .16s cubic-bezier(.2,.8,.2,1);",
     "}",
@@ -246,6 +246,22 @@
   const root = host.attachShadow({ mode: "closed" });
   const styleEl = document.createElement("style");
   styleEl.textContent = CSS_TEXT;
+  // The colour picked in RDM. Read when the first thing of ours is about to show: most frames never need it.
+  let accent = RDMTint.BASE;
+  let accentAt = 0;
+  let chipStyle = null;
+  function askAccent() {
+    if (!accentAt) {
+      RDMTint.follow((a) => {
+        if (a === accent) return;
+        accent = a;
+        for (const s of [styleEl, chipStyle]) if (s) s.textContent = RDMTint.tint(CSS_TEXT, accent);
+      });
+    }
+    if (accentAt && Date.now() - accentAt < 30000) return;
+    accentAt = Date.now();
+    try { chrome.runtime.sendMessage({ type: "accent" }).catch(() => {}); } catch {}
+  }
   const wrap = document.createElement("div");
   wrap.className = "wrap";
   wrap.dir = fa ? "rtl" : "ltr"; // our own texts, whatever direction the page has
@@ -562,6 +578,7 @@
     if (dismissedIds.has(cardIds.get(el))) return target ? hide(false) : undefined;
     clearTimeout(hideTimer);
     if (!mountHost()) return;
+    askAccent();
     if (target !== el) {
       if (busy || open) return;
       setTarget(el);
@@ -1790,13 +1807,14 @@
         " margin: 0; padding: 0; border: 0; background: transparent; z-index: 2147483647; pointer-events: none;";
       const tr = toastHost.attachShadow({ mode: "closed" });
       const ts = document.createElement("style");
-      ts.textContent = [
-        ".box { font: 600 12.5px/1.35 'Segoe UI Variable Text', 'Segoe UI', Vazirmatn, system-ui, Tahoma, sans-serif; color: #ebf4f5; background: #1b2e30; border: 1px solid #385659; padding: 9px 14px; border-radius: 10px; box-shadow: 0 10px 28px rgba(0,31,35,.34); opacity: 0; translate: 0 8px; transition: opacity .16s ease-out, translate .16s ease-out; max-width: min(320px, calc(100vw - 36px)); }",
+      askAccent();
+      ts.textContent = RDMTint.tint([
+        ".box { font: 600 12.5px/1.35 'Segoe UI Variable Text', 'Segoe UI', Vazirmatn, system-ui, Tahoma, sans-serif; color: #edf3f9; background: #202b38; border: 1px solid #405265; padding: 9px 14px; border-radius: 10px; box-shadow: 0 10px 28px rgba(11, 27, 45,.34); opacity: 0; translate: 0 8px; transition: opacity .16s ease-out, translate .16s ease-out; max-width: min(320px, calc(100vw - 36px)); }",
         ".box.on { opacity: 1; translate: 0 0; }",
         ".box.ok { background: #0b7643; border-color: transparent; }",
         ".box.err { background: #a72120; border-color: transparent; }",
         "@media (prefers-reduced-motion: reduce) { .box { transition-duration: .01s !important; } }",
-      ].join("\n");
+      ].join("\n"), accent);
       const box = document.createElement("div");
       box.className = "box";
       box.dir = fa ? "rtl" : "ltr";
@@ -2027,7 +2045,9 @@
         "all: initial; position: fixed; inset: auto; margin: 0; padding: 0; border: 0; background: transparent; overflow: visible; z-index: 2147483647; top: 0; left: 0;";
       const cr = chipHost.attachShadow({ mode: "closed" });
       const cs = document.createElement("style");
-      cs.textContent = CSS_TEXT;
+      askAccent();
+      cs.textContent = RDMTint.tint(CSS_TEXT, accent);
+      chipStyle = cs;
       chipMarks = document.createElement("div");
       chipCard = document.createElement("div");
       chipCard.className = "stack";

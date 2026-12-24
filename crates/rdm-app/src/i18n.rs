@@ -55,7 +55,6 @@ strings! {
 
     // speed
     pause_all: "Pause all", "توقف همه";
-    resume_all: "Resume all", "ادامه همه";
     no_limit: "No limit", "بدون محدودیت";
     limit: "Speed limit", "محدودیت سرعت";
     own_value: "Own value", "مقدار دلخواه";

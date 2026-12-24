@@ -83,9 +83,6 @@ impl Backend for EngineBackend {
     fn pause_all(&self) {
         self.engine.pause_all()
     }
-    fn resume_all(&self) {
-        self.engine.resume_all()
-    }
     fn remove(&self, id: DownloadId, delete_file: bool) -> Result<(), String> {
         self.engine.remove(id, delete_file).map_err(e2s)
     }
@@ -226,6 +223,9 @@ impl rdm_control::Host for AppHost {
     }
     fn is_app(&self) -> bool {
         true
+    }
+    fn accent(&self) -> Option<&'static str> {
+        Some(crate::theme::accent_now())
     }
 }
 

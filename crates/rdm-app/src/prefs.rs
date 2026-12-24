@@ -43,7 +43,7 @@ pub struct Prefs {
 impl Default for Prefs {
     fn default() -> Self {
         Prefs {
-            accent: "turquoise".into(),
+            accent: "blue".into(),
             autostart: false,
             keep_in_tray: true,
             tray_noted: false,

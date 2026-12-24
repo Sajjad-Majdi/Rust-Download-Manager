@@ -78,6 +78,10 @@ fn queues_from_links_to_delete() {
     let m = app.queue(1).expect("the main queue").queue.clone();
     assert_eq!((m.schedule.enabled, m.end_action), (false, LaterEndAction::Nothing));
 
+    // one button: links started alone run, so it stops them first
+    assert!(app.queue_busy(q) && !app.queue(q).is_some_and(|s| s.running));
+    click(&mut app, Hit::QRun(q));
+    assert!(!app.queue_busy(q), "{:?} {:?}", app.popup.as_ref().map(|p| p.owner), app.infos.iter().filter(|i| i.queue == Some(q)).map(|i| (i.id, i.status, i.lane, i.resumable, i.retry.is_some())).collect::<Vec<_>>());
     // start, stop, tabs, delete: the rows go to the main queue
     click(&mut app, Hit::QRun(q));
     assert!(app.queue(q).is_some_and(|s| s.running) && !app.queue(1).is_some_and(|s| s.running));

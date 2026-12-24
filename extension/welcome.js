@@ -46,3 +46,5 @@ $("dont-show").addEventListener("click", async () => {
 });
 
 check();
+
+RDMTint.page();

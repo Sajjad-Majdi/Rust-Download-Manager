@@ -343,6 +343,7 @@ impl App {
             rdm_core::Theme::System => sys.system_dark(),
             t => t == rdm_core::Theme::Dark,
         };
+        theme::set_accent_now(theme::accent_index(&prefs.accent));
         let theme = Theme::new(dark, theme::accent_index(&prefs.accent));
         let mut a = App {
             be,
@@ -433,6 +434,7 @@ impl App {
             rdm_core::Theme::System => self.sys.system_dark(),
             t => t == rdm_core::Theme::Dark,
         };
+        theme::set_accent_now(theme::accent_index(&self.prefs.accent));
         let new = Theme::new(self.dark, theme::accent_index(&self.prefs.accent));
         if new != self.theme {
             let now = anim::now();
@@ -1028,16 +1030,23 @@ impl App {
         self.infos.iter().any(|i| i.status == Status::Running || (i.status == Status::Queued && i.lane == Lane::Now))
     }
 
-    pub fn pause_all(&mut self) {
-        if self.anything_runs() {
-            let ids: Vec<DownloadId> = self.infos.iter().filter(|i| i.status == Status::Running && !i.resumable && i.downloaded > 0).map(|i| i.id).collect();
-            if !ids.is_empty() && self.popup.is_none() {
-                let all: Vec<DownloadId> = self.infos.iter().filter(|i| i.status == Status::Running || (i.status == Status::Queued && i.lane == Lane::Now)).map(|i| i.id).collect();
-                return self.show_popup(PopKind::Warn(all), Hit::PauseAll, None, Win::Main);
-            }
-            self.be.pause_all();
+    /// Something runs in this queue, or comes as soon as a place is free.
+    pub fn queue_busy(&self, q: QueueId) -> bool {
+        self.queue(q).is_some_and(|s| s.running)
+            || self.infos.iter().any(|i| (i.status == Status::Running || i.retry.is_some() || (i.status == Status::Queued && i.lane == Lane::Now)) && self.queue_of(i.id) == Some(q))
+    }
+
+    /// The one button of a queue: starts all that is left in it, or stops all that runs in it.
+    pub fn run_queue(&mut self, q: QueueId) {
+        if !self.queue_busy(q) {
+            self.be.start_queue(q);
         } else {
-            self.be.resume_all();
+            let runs: Vec<&DownloadInfo> = self.infos.iter().filter(|i| i.status == Status::Running && self.queue_of(i.id) == Some(q)).collect();
+            if runs.iter().any(|i| !i.resumable && i.downloaded > 0) {
+                let ids = runs.iter().map(|i| i.id).collect();
+                return self.show_popup(PopKind::Warn(ids), Hit::QRun(q), None, Win::Main);
+            }
+            self.be.stop_queue(q);
         }
         self.refresh();
     }

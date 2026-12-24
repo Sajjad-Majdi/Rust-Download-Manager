@@ -100,15 +100,10 @@ impl Backend for FakeBackend {
         self.resume(id)
     }
     fn pause_all(&self) {
+        self.0.borrow_mut().running.clear();
         let ids: Vec<DownloadId> = self.0.borrow().list.iter().map(|i| i.id).collect();
         for id in ids {
             let _ = self.pause(id);
-        }
-    }
-    fn resume_all(&self) {
-        let ids: Vec<DownloadId> = self.0.borrow().list.iter().filter(|i| matches!(i.status, Status::Paused | Status::Failed)).map(|i| i.id).collect();
-        for id in ids {
-            let _ = self.resume(id);
         }
     }
     fn remove(&self, id: DownloadId, delete_file: bool) -> Result<(), String> {
@@ -186,10 +181,24 @@ impl Backend for FakeBackend {
         Ok(())
     }
     fn start_queue(&self, id: QueueId) {
-        self.0.borrow_mut().running.push(id);
+        let mut st = self.0.borrow_mut();
+        st.running.push(id);
+        for i in st.list.iter_mut().filter(|i| i.queue.unwrap_or(rdm_core::DEFAULT_QUEUE) == id && matches!(i.status, Status::Paused | Status::Failed)) {
+            i.status = Status::Queued;
+            i.lane = Lane::Later;
+            i.error = None;
+            i.error_kind = None;
+        }
     }
     fn stop_queue(&self, id: QueueId) {
-        self.0.borrow_mut().running.retain(|q| *q != id);
+        let mut st = self.0.borrow_mut();
+        st.running.retain(|q| *q != id);
+        for i in st.list.iter_mut().filter(|i| i.queue.unwrap_or(rdm_core::DEFAULT_QUEUE) == id && (i.retry.is_some() || matches!(i.status, Status::Running | Status::Queued))) {
+            i.status = Status::Queued;
+            i.lane = Lane::Later;
+            i.speed = 0.0;
+            i.retry = None;
+        }
     }
     fn verify(&self, id: DownloadId, checksum: &str) -> Result<(), String> {
         let ck = rdm_core::Checksum::parse(checksum).ok_or_else(|| format!("invalid checksum: {checksum}"))?;
