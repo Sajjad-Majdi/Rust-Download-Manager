@@ -95,6 +95,39 @@ pub fn wake_ui() {
     }
 }
 
+/// The compositor's clock. dcomp.dll has it from Windows 11 on only, and an import of it would keep the whole
+/// exe from starting on Windows 10: it is looked up while the program runs.
+type CompositorClock = unsafe extern "system" fn(count: u32, handles: *const HANDLE, timeout_ms: u32) -> u32;
+
+fn compositor_clock() -> Option<CompositorClock> {
+    use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
+    static CLOCK: std::sync::OnceLock<Option<CompositorClock>> = std::sync::OnceLock::new();
+    *CLOCK.get_or_init(|| unsafe {
+        let dll = LoadLibraryW(w!("dcomp.dll")).ok()?;
+        let f = GetProcAddress(dll, windows::core::s!("DCompositionWaitForCompositorClock"))?;
+        Some(std::mem::transmute::<unsafe extern "system" fn() -> isize, CompositorClock>(f))
+    })
+}
+
+/// Waits for the next frame of the screen: the compositor's clock, or DWM's flush where there is none (Windows 10)
+/// or it fails (`clock` is emptied then, and the answer is true that once). A wait that fails or comes back at
+/// once (display off, no composition) is followed by a short sleep, so the thread never spins.
+fn wait_frame(clock: &mut Option<CompositorClock>) -> bool {
+    let t0 = std::time::Instant::now();
+    let mut clock_failed = false;
+    if let Some(wait) = *clock
+        && unsafe { wait(0, std::ptr::null(), 25) } == u32::MAX
+    {
+        *clock = None;
+        clock_failed = true;
+    }
+    let flush_failed = clock.is_none() && unsafe { DwmFlush() }.is_err();
+    if flush_failed || t0.elapsed().as_micros() < 1000 {
+        std::thread::sleep(std::time::Duration::from_millis(8));
+    }
+    clock_failed
+}
+
 /// Frames from the compositor's own clock while something moves (Rust Taskbar's frame clock).
 fn start_anim() {
     if ANIM_ON.swap(true, Ordering::SeqCst) {
@@ -102,8 +135,7 @@ fn start_anim() {
     }
     let th = FRAME_CLOCK.get_or_init(|| {
         std::thread::spawn(|| {
-            use windows::Win32::Graphics::DirectComposition::DCompositionWaitForCompositorClock;
-            let mut clock_ok = true;
+            let mut clock = compositor_clock();
             // never more frames than the screen shows (the compositor clock can tick faster than the display)
             let hz = unsafe {
                 let dc = GetDC(None);
@@ -118,19 +150,8 @@ fn start_anim() {
                     std::thread::park();
                     continue;
                 }
-                let t0 = std::time::Instant::now();
-                if clock_ok {
-                    let r = unsafe { DCompositionWaitForCompositorClock(None, 25) };
-                    if r == u32::MAX {
-                        clock_ok = false;
-                        CLOCK_ERR.store(true, Ordering::Relaxed);
-                    }
-                }
-                if !clock_ok {
-                    let _ = unsafe { DwmFlush() };
-                }
-                if t0.elapsed().as_micros() < 1000 {
-                    std::thread::sleep(std::time::Duration::from_millis(8));
+                if wait_frame(&mut clock) {
+                    CLOCK_ERR.store(true, Ordering::Relaxed);
                 }
                 let since = last_post.elapsed();
                 let dt = if BEHIND.load(Ordering::Relaxed) { std::time::Duration::from_millis(50) } else { min_dt };
@@ -2106,4 +2127,64 @@ pub fn on_drop(text: Option<String>, hovering: bool) {
 /// Tells whether the drop target should accept (text that holds links).
 pub fn drop_accepts(text: &str) -> bool {
     !model::parse_links(text).is_empty()
+}
+
+
+/// The frame wait without the compositor's clock (Windows 10). No window, nothing on the screen.
+#[cfg(test)]
+mod frame_clock_tests {
+    use super::*;
+    use std::time::{Duration, Instant};
+    use windows::Win32::Foundation::{FILETIME, HANDLE};
+
+    /// Processor time this thread has used.
+    fn cpu() -> Duration {
+        use windows::Win32::System::Threading::{GetCurrentThread, GetThreadTimes};
+        let (mut made, mut ended, mut kernel, mut user) = (FILETIME::default(), FILETIME::default(), FILETIME::default(), FILETIME::default());
+        unsafe { GetThreadTimes(GetCurrentThread(), &mut made, &mut ended, &mut kernel, &mut user) }.unwrap();
+        let t = |f: FILETIME| ((f.dwHighDateTime as u64) << 32) | f.dwLowDateTime as u64;
+        Duration::from_nanos((t(kernel) + t(user)) * 100)
+    }
+
+    unsafe extern "system" fn at_once(_: u32, _: *const HANDLE, _: u32) -> u32 {
+        0
+    }
+
+    unsafe extern "system" fn broken(_: u32, _: *const HANDLE, _: u32) -> u32 {
+        u32::MAX
+    }
+
+    #[test]
+    fn a_missing_compositor_clock_waits_and_never_spins() {
+        let mut clock = None; // as on Windows 10
+        let (t0, c0) = (Instant::now(), cpu());
+        for _ in 0..60 {
+            wait_frame(&mut clock);
+        }
+        let (took, used) = (t0.elapsed(), cpu() - c0);
+        println!("60 waits without the compositor clock: {took:?}, processor time {used:?}");
+        assert!(took >= Duration::from_millis(180), "does not wait: {took:?}");
+        assert!(took < Duration::from_secs(3), "waits too long: {took:?}");
+        assert!(used < took / 2, "spins: {used:?} of {took:?}");
+    }
+
+    #[test]
+    fn a_clock_that_answers_at_once_or_fails_does_not_spin() {
+        let mut clock: Option<CompositorClock> = Some(at_once);
+        let t0 = Instant::now();
+        for _ in 0..10 {
+            wait_frame(&mut clock);
+        }
+        assert!(t0.elapsed() >= Duration::from_millis(80) && clock.is_some());
+        clock = Some(broken);
+        wait_frame(&mut clock);
+        assert!(clock.is_none(), "a failed clock is given up");
+    }
+
+    /// The lookup finds the function where Windows has it (this build PC: Windows 11).
+    #[test]
+    fn windows_11_has_the_compositor_clock() {
+        let clock = compositor_clock().expect("DCompositionWaitForCompositorClock");
+        assert_ne!(unsafe { clock(0, std::ptr::null(), 25) }, u32::MAX);
+    }
 }
