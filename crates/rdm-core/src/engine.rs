@@ -346,6 +346,8 @@ impl Engine {
             return Err(Error::Locked(store.dir().to_path_buf()));
         }
         let log = Log::new(store.dir());
+        // only now, with the lock: no other engine is using them
+        crate::site::clear_cookie_files(store.dir());
 
         let migrated_settings = store
             .read(SETTINGS_FILE)

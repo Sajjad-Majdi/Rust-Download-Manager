@@ -45,6 +45,9 @@ const CACHE_TTL: Duration = Duration::from_secs(1800);
 /// All tries of one read together; the browser waits a minute.
 const READ_LIMIT: Duration = Duration::from_secs(50);
 
+/// Our own copy of the checksum lists, for when github.com can't be reached.
+const OWN_TOOLS: &str = "https://sajjad-majdi.ource--ode.workers.dev/dl/tools";
+
 /// Single place to configure download URLs for `yt-dlp` and `QuickJS-ng` (and their checksum files).
 #[derive(Debug, Clone)]
 pub struct ToolSources {
@@ -73,9 +76,10 @@ impl Default for ToolSources {
         let qjs_sums = "https://github.com/quickjs-ng/quickjs/releases/latest/download/SHA256SUMS";
         ToolSources {
             ytdlp: vec![ytdlp_url.into(), format!("https://gh-proxy.com/{ytdlp_url}")],
-            ytdlp_sums: vec![ytdlp_sums.into(), format!("https://gh-proxy.com/{ytdlp_sums}")],
+            // The lists decide which program is run: never from a third-party mirror.
+            ytdlp_sums: vec![ytdlp_sums.into(), format!("{OWN_TOOLS}/yt-dlp/SHA2-256SUMS")],
             qjs: vec![qjs_url.into(), format!("https://gh-proxy.com/{qjs_url}")],
-            qjs_sums: vec![qjs_sums.into(), format!("https://gh-proxy.com/{qjs_sums}")],
+            qjs_sums: vec![qjs_sums.into(), format!("{OWN_TOOLS}/quickjs/SHA256SUMS")],
         }
     }
 }
@@ -249,19 +253,18 @@ async fn install_now(
 
     // 2) Download yt-dlp.exe with resume + checksum verification (5% -> 85%).
     let yt_dst = ytdlp_path(data_dir);
-    let yt_sha = download_verified(client, &sources.ytdlp, &yt_dst, Some(&expected_ytdlp), |p| {
+    let yt_sha = download_verified(client, &sources.ytdlp, &yt_dst, &expected_ytdlp, |p| {
         tr.percent.store(5 + ((p as u32 * 80) / 100) as u8, Ordering::Relaxed);
     })
     .await?;
 
-    // 3) Fetch optional SHA256SUMS for qjs.exe, then download qjs.exe (85% -> 99%).
-    let expected_qjs = match fetch_text_from_sources(client, &sources.qjs_sums).await {
-        Ok(txt) => parse_sha256_sum(&txt, "qjs-windows-x86_64.exe")
-            .or_else(|| parse_sha256_sum(&txt, "qjs.exe")),
-        Err(_) => None,
-    };
+    // 3) Fetch SHA256SUMS for qjs.exe (required), then download qjs.exe (85% -> 99%).
+    let qjs_sums_text = fetch_text_from_sources(client, &sources.qjs_sums).await?;
+    let expected_qjs = parse_sha256_sum(&qjs_sums_text, "qjs-windows-x86_64.exe")
+        .or_else(|| parse_sha256_sum(&qjs_sums_text, "qjs.exe"))
+        .ok_or_else(|| "SHA256SUMS did not contain a checksum for qjs.exe".to_string())?;
     let qjs_dst = qjs_path(data_dir);
-    let qjs_sha = download_verified(client, &sources.qjs, &qjs_dst, expected_qjs.as_deref(), |p| {
+    let qjs_sha = download_verified(client, &sources.qjs, &qjs_dst, &expected_qjs, |p| {
         tr.percent.store(85 + ((p as u32 * 14) / 100) as u8, Ordering::Relaxed);
     })
     .await?;
@@ -326,7 +329,7 @@ pub async fn maybe_check_update(
     if tr.updating.compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst).is_err() {
         return false;
     }
-    let updated = match download_verified(client, &sources.ytdlp, &yt_dst, Some(&expected), |_| {}).await {
+    let updated = match download_verified(client, &sources.ytdlp, &yt_dst, &expected, |_| {}).await {
         Ok(sha) => {
             meta.ytdlp_sha256 = sha;
             let _ = save_meta(data_dir, &meta);
@@ -413,11 +416,12 @@ async fn download_verified(
     client: &Client,
     urls: &[String],
     dst: &Path,
-    expected_sha256: Option<&str>,
+    expected_sha256: &str,
     on_pct: impl Fn(u8),
 ) -> Result<String, String> {
     let part = dst.with_extension("exe.part");
     let mut last_err = "no download sources".to_string();
+    let mut other_version = false;
     for url in urls {
         let res = tokio::time::timeout(
             SOURCE_TIMEOUT,
@@ -427,11 +431,9 @@ async fn download_verified(
         match res {
             Ok(Ok(())) => {
                 let actual = file_sha256(&part).map_err(|e| format!("checksum read failed: {e}"))?;
-                if let Some(exp) = expected_sha256
-                    && !actual.eq_ignore_ascii_case(exp)
-                {
+                if !actual.eq_ignore_ascii_case(expected_sha256) {
                     let _ = std::fs::remove_file(&part);
-                    last_err = format!("checksum mismatch for {} (expected {exp}, got {actual})", dst.display());
+                    other_version = true;
                     continue;
                 }
                 let backup = dst.with_extension("exe.old");
@@ -452,7 +454,12 @@ async fn download_verified(
             Err(_) => last_err = "timed out downloading tool".into(),
         }
     }
-    Err(format!("could not download {}: {last_err}", dst.file_name().unwrap_or_default().to_string_lossy()))
+    let name = dst.file_name().unwrap_or_default().to_string_lossy();
+    if other_version {
+        // a mirror that is behind, or a changed file: the tool we have stays
+        return Err(format!("{name} does not match its checksum list; try again later"));
+    }
+    Err(format!("could not download {name}: {last_err}"))
 }
 
 async fn download_one_resumable(
@@ -548,7 +555,7 @@ impl TempCookieFile {
         if count == 0 {
             return None;
         }
-        let dir = data_dir.join("tmp");
+        let dir = std::path::absolute(data_dir).ok()?.join("tmp");
         std::fs::create_dir_all(&dir).ok()?;
         static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let id = SEQ.fetch_add(1, Ordering::Relaxed);
@@ -561,6 +568,18 @@ impl TempCookieFile {
 impl Drop for TempCookieFile {
     fn drop(&mut self) {
         let _ = std::fs::remove_file(&self.path);
+    }
+}
+
+/// Cookie files of a run that was killed before it could delete them.
+pub(crate) fn clear_cookie_files(data_dir: &Path) {
+    let Ok(rd) = std::fs::read_dir(data_dir.join("tmp")) else { return };
+    for e in rd.flatten() {
+        let name = e.file_name();
+        let name = name.to_string_lossy();
+        if name.starts_with("ck-") && name.ends_with(".txt") {
+            let _ = std::fs::remove_file(e.path());
+        }
     }
 }
 
@@ -630,10 +649,15 @@ fn spawn_hidden_ytdlp(
     args: &[String],
     proxy_url: Option<&str>,
 ) -> std::io::Result<(tokio::process::Child, Option<ChildJob>)> {
-    let yt = ytdlp_path(data_dir);
-    let qjs = qjs_path(data_dir);
+    // Full paths: the child starts in the tools folder, not in ours.
+    let data_dir = std::path::absolute(data_dir)?;
+    let yt = ytdlp_path(&data_dir);
+    let qjs = qjs_path(&data_dir);
     let mut cmd = tokio::process::Command::new(&yt);
-    cmd.arg("--no-playlist")
+    cmd.current_dir(tools_dir(&data_dir));
+    // first: no configuration file of whoever put one nearby
+    cmd.arg("--ignore-config")
+        .arg("--no-playlist")
         .arg("--no-warnings")
         .arg("--no-js-runtimes")
         .arg("--js-runtimes")
@@ -1542,7 +1566,7 @@ async fn run_ytdlp_fallback(
         "--progress-template".into(),
         "download:RDM_PROG %(progress.downloaded_bytes)s %(progress.total_bytes)s %(progress.total_bytes_estimate)s".into(),
         "-o".into(),
-        part.display().to_string(),
+        std::path::absolute(&part).unwrap_or_else(|_| part.clone()).display().to_string(),
     ];
     if let Some(ref ck) = temp_ck {
         args.push("--cookies".into());
@@ -1833,6 +1857,18 @@ mod tests {
         assert!(parsed.output.rows[2].audio_only);
         assert_eq!(parsed.output.rows[2].id, "140");
         assert_eq!(parsed.output.rows[2].format, "M4A");
+    }
+
+    #[test]
+    fn leftover_cookie_files_are_deleted_and_nothing_else() {
+        let dir = std::env::temp_dir().join(format!("rdm-ck-left-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("tmp")).unwrap();
+        for n in ["ck-1-0.txt", "keep.txt"] {
+            std::fs::write(dir.join("tmp").join(n), b"x").unwrap();
+        }
+        clear_cookie_files(&dir);
+        assert!(!dir.join("tmp/ck-1-0.txt").exists() && dir.join("tmp/keep.txt").exists());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
