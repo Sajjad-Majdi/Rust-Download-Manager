@@ -95,7 +95,7 @@ FunctionEnd
         ${Break}
       ${EndIf}
       ${If} $R9 >= 30
-        nsExec::Exec 'taskkill /IM ${EXE} /F'
+        nsExec::Exec '"$SYSDIR\taskkill.exe" /IM ${EXE} /F'
         Pop $0
         Sleep 300
         ${Break}
@@ -105,7 +105,7 @@ FunctionEnd
     ${Loop}
   ${EndIf}
   ; The browser bridge holds no data; the browser starts it again when needed.
-  nsExec::Exec 'taskkill /IM rdm-host.exe /F'
+  nsExec::Exec '"$SYSDIR\taskkill.exe" /IM rdm-host.exe /F'
   Pop $0
 !macroend
 
