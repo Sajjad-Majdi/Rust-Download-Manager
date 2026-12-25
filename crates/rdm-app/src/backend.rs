@@ -170,6 +170,7 @@ impl Backend for EngineBackend {
             mail.send(Letter::Update(match update::check(&engine).await {
                 Ok(Some(o)) => update::State::Ready(o),
                 Ok(None) => update::State::Newest,
+                Err(e) if e == update::UNVERIFIED => update::State::Unverified,
                 Err(_) => update::State::CheckFailed,
             }));
         });
@@ -186,7 +187,7 @@ impl Backend for EngineBackend {
                 }
             })
             .await;
-            mail.send(Letter::Update(match r.and_then(|setup| update::install(&setup)) {
+            mail.send(Letter::Update(match r.and_then(|setup| update::install(&setup, &o)) {
                 Ok(()) => update::State::Installing(o),
                 Err(_) => update::State::GetFailed(o),
             }));

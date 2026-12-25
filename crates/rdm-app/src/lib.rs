@@ -18,6 +18,8 @@ pub mod os;
 pub mod over;
 pub mod prefs;
 pub mod settings_view;
+#[cfg(windows)]
+pub mod sigcheck;
 pub mod theme;
 pub mod tray_view;
 pub mod trayicon;

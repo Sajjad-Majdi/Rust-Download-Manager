@@ -132,7 +132,7 @@ fn main() {
         s.what = What::Ask(c.id);
     };
     let notes = vec!["Average speed and time of each download".to_string(), "Built-in updates".to_string()];
-    let offer = Offer { version: "1.1.0".into(), url: String::new(), size: 1_964_661, sha256: String::new(), notes };
+    let offer = Offer { version: "1.1.0".into(), url: String::new(), size: 1_964_661, sha256: String::new(), sig: String::new(), notes };
     go("a-set-version-fa", false, true, fake::sample(), (850.0, 580.0), 1.0, &|s| {
         s.app.on_update(State::Ready(offer.clone()));
         s.app.show_update();

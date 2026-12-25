@@ -1,9 +1,11 @@
 //! Built-in updates, as in the sister apps (one small list on the web, key "rdm").
 //! - The list: { "rdm": { "version": "1.1.0", "url": "https://...-Setup-1.1.0.exe", "size": 1964661, "sha256": "...",
-//!   "notes": ["...", "..."] }, ... }. Only a newer version with a checksum is offered.
+//!   "sig": "...", "notes": ["...", "..."] }, ... }. Only a newer version with a checksum and a good signature
+//!   (see `sigcheck`) is offered.
 //! - RDM asks a while after its start and once a day; nothing is downloaded before the user presses Update.
-//! - Update puts the setup into %TEMP%, checks size and SHA-256 and runs it with /S /UPDATE: the setup closes RDM (it
-//!   saves its downloads), puts the new files in place and starts it again.
+//! - Update puts the setup into %TEMP%, checks size and SHA-256, checks them and the signature once more right before
+//!   the start and runs it with /S /UPDATE: the setup closes RDM (it saves its downloads), puts the new files in place
+//!   and starts it again.
 //! Tests: RDM_UPDATE_URL (another list, http allowed) and RDM_UPDATE_AS (pretend to be that version).
 
 use std::path::{Path, PathBuf};
@@ -14,6 +16,10 @@ pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 const LIST: &str = "https://sajjad-majdi.ource--ode.workers.dev/dl/wintools.json";
 const MAX_LIST: u64 = 256 << 10;
 const MAX_SETUP: u64 = 64 << 20;
+/// RDM's name in the list.
+const KEY: &str = "rdm";
+/// The error of [`check`] when the newer entry has no good signature.
+pub const UNVERIFIED: &str = "the update could not be verified";
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Offer {
@@ -21,7 +27,14 @@ pub struct Offer {
     pub url: String,
     pub size: u64,
     pub sha256: String,
+    pub sig: String,
     pub notes: Vec<String>,
+}
+
+impl Offer {
+    fn signed(&self) -> bool {
+        crate::sigcheck::verify(KEY, &self.version, self.size, &self.sha256, &self.sig)
+    }
 }
 
 /// What the settings page and the side bar show.
@@ -32,6 +45,7 @@ pub enum State {
     Checking,
     Newest,
     CheckFailed,
+    Unverified,
     Ready(Offer),
     /// How much of the setup is here (0..1).
     Getting(Offer, f32),
@@ -67,18 +81,25 @@ pub fn newer(a: &str, b: &str) -> bool {
 /// RDM's entry of the list when it is newer than `current`.
 pub fn offer_from(list: &[u8], current: &str, http: bool) -> Result<Option<Offer>, String> {
     let v: serde_json::Value = serde_json::from_slice(list).map_err(|_| "the update list is not readable".to_string())?;
-    let e = &v["rdm"];
+    let e = &v[KEY];
     let text = |k: &str| e[k].as_str().unwrap_or("").to_string();
     let o = Offer {
         version: text("version"),
         url: text("url"),
         size: e["size"].as_u64().unwrap_or(0),
         sha256: text("sha256").to_ascii_lowercase(),
+        sig: text("sig"),
         notes: e["notes"].as_array().map(|a| a.iter().filter_map(|n| n.as_str().map(str::to_string)).take(6).collect()).unwrap_or_default(),
     };
     let safe = o.url.starts_with("https://") || http && o.url.starts_with("http://127.0.0.1");
     let sum = Checksum::parse(&format!("sha256:{}", o.sha256)).is_some();
-    Ok((safe && sum && newer(&o.version, current)).then_some(o))
+    if !(safe && sum && newer(&o.version, current)) {
+        return Ok(None);
+    }
+    if !o.signed() {
+        return Err(UNVERIFIED.into());
+    }
+    Ok(Some(o))
 }
 
 fn env(name: &str) -> Option<String> {
@@ -97,7 +118,7 @@ pub async fn check(engine: &Engine) -> Result<Option<Offer>, String> {
 pub async fn download(engine: &Engine, o: &Offer, progress: impl Fn(f32) + Send) -> Result<PathBuf, String> {
     let total = o.size.max(1) as f32;
     let data = engine.fetch(&o.url, MAX_SETUP, |n| progress((n as f32 / total).min(1.0))).await?;
-    if o.size > 0 && data.len() as u64 != o.size {
+    if data.len() as u64 != o.size {
         return Err("the setup has another size".into());
     }
     // a folder of its own, so that no file beside the setup is loaded with it
@@ -114,8 +135,18 @@ pub async fn download(engine: &Engine, o: &Offer, progress: impl Fn(f32) + Send)
     }
 }
 
+/// The setup is the one the signed entry names.
+fn verified(setup: &Path, o: &Offer) -> bool {
+    o.signed()
+        && std::fs::metadata(setup).is_ok_and(|m| m.len() == o.size)
+        && compute_file_checksum(setup, ChecksumKind::Sha256).is_ok_and(|s| s.eq_ignore_ascii_case(&o.sha256))
+}
+
 /// The setup closes this app, replaces it and starts it again.
-pub fn install(setup: &Path) -> Result<(), String> {
+pub fn install(setup: &Path, offer: &Offer) -> Result<(), String> {
+    if !verified(setup, offer) {
+        return Err(UNVERIFIED.into());
+    }
     std::process::Command::new(setup).args(["/S", "/UPDATE"]).spawn().map(|_| ()).map_err(|e| e.to_string())
 }
 
@@ -141,16 +172,35 @@ mod tests {
     }
 
     #[test]
+    fn an_entry_needs_its_signature() {
+        let sum = "8d5418932f0707df67280381cb43f93aa6f62bfa37299e011576b71b4f66ba7c";
+        let sig = "KRUeT7XjK8NqcL5xwR/0o1yNWqrv9M8co5VIFrwrnkLZj3NO/Ppbut1QIlx87j6eL5mgvHygafzSlvyaA966GQ==";
+        let list = |size: u64, sig: &str| format!(r#"{{"rdm":{{"version":"1.2.0","url":"https://x.dev/a.exe","size":{size},"sha256":"{sum}","sig":"{sig}"}}}}"#).into_bytes();
+        let o = offer_from(&list(1995394, sig), "1.0.0", false).unwrap().unwrap();
+        assert_eq!(offer_from(&list(1995395, sig), "1.0.0", false), Err(UNVERIFIED.to_string()));
+        assert_eq!(offer_from(&list(1995394, ""), "1.0.0", false), Err(UNVERIFIED.to_string()));
+        // nothing newer: nothing to verify
+        assert_eq!(offer_from(&list(1995394, ""), "1.2.0", false), Ok(None));
+        // a file that is not the signed one is not started
+        let file = std::env::temp_dir().join(format!("rdm-sigtest-{}", std::process::id()));
+        std::fs::write(&file, b"abc").unwrap();
+        assert!(!verified(&file, &o));
+        assert!(install(&file, &o).is_err());
+        let _ = std::fs::remove_file(&file);
+    }
+
+    #[test]
     fn only_a_newer_version_with_a_safe_link_and_a_checksum_is_offered() {
         let sum = "ab".repeat(32);
         let list = |v: &str, u: &str, s: &str| format!(r#"{{"fm":{{"version":"9.0"}},"rdm":{{"version":"{v}","url":"{u}","size":5,"sha256":"{s}","notes":["One"]}}}}"#).into_bytes();
         let (url, own) = ("https://x.dev/a.exe", "http://127.0.0.1:9/a.exe");
-        let o = offer_from(&list("1.1.0", url, &sum), "1.0.0", false).unwrap().unwrap();
-        assert_eq!((o.version.as_str(), o.size, o.notes.len()), ("1.1.0", 5, 1));
+        // these have no signature: "could not be verified" says they passed everything before it
+        let unsigned = Err(UNVERIFIED.to_string());
+        assert_eq!(offer_from(&list("1.1.0", url, &sum), "1.0.0", false), unsigned);
         assert_eq!(offer_from(&list("1.0.0", url, &sum), "1.0.0", false).unwrap(), None);
         assert_eq!(offer_from(&list("1.1.0", url, ""), "1.0.0", false).unwrap(), None);
         assert_eq!(offer_from(&list("1.1.0", own, &sum), "1.0.0", false).unwrap(), None);
-        assert!(offer_from(&list("1.1.0", own, &sum), "1.0.0", true).unwrap().is_some());
+        assert_eq!(offer_from(&list("1.1.0", own, &sum), "1.0.0", true), unsigned);
         assert_eq!(offer_from(b"{}", "1.0.0", false).unwrap(), None);
         assert!(offer_from(b"no list", "1.0.0", false).is_err());
     }
@@ -183,7 +233,7 @@ mod tests {
             let at = serve(vec![("/setup.exe", b"abc".to_vec())]).await;
             // SHA-256 of "abc"
             let good = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
-            let o = Offer { version: "9.0.0".into(), url: format!("{at}/setup.exe"), size: 3, sha256: good.into(), notes: vec![] };
+            let o = Offer { version: "9.0.0".into(), url: format!("{at}/setup.exe"), size: 3, sha256: good.into(), sig: String::new(), notes: vec![] };
             let p = download(&engine, &o, |_| {}).await.unwrap();
             assert_eq!(std::fs::read(&p).unwrap(), b"abc");
             std::fs::remove_dir_all(p.parent().unwrap()).unwrap();

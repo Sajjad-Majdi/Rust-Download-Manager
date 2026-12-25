@@ -183,6 +183,7 @@ fn version(ui: &mut Ui, app: &App, p: &mut Pen) {
         State::Checking => (t.up_checking.to_string(), th.text2),
         State::Newest => (t.up_newest.to_string(), th.good),
         State::CheckFailed => (t.up_unreachable.to_string(), th.bad_text),
+        State::Unverified => (t.up_unverified.to_string(), th.bad_text),
         State::Ready(o) => (format!("{} {} {}", t.version, digits(&o.version), t.up_ready), th.accent),
         State::Getting(_, n) => (format!("{} {}", t.up_getting, fmt::percent(*n as f64, l)), th.text2),
         State::Installing(_) => (t.up_installing.to_string(), th.text2),

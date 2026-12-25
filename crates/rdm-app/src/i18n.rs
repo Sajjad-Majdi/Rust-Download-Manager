@@ -109,6 +109,7 @@ strings! {
     up_checking: "Checking", "در حال بررسی";
     up_newest: "This is the newest version", "این آخرین نسخه است";
     up_unreachable: "Update server not reached", "سرور به‌روزرسانی در دسترس نیست";
+    up_unverified: "The update could not be verified", "درستی به‌روزرسانی تأیید نشد";
     up_ready: "is ready", "آماده است";
     up_get: "Update", "به‌روزرسانی";
     up_getting: "Downloading the update", "در حال دانلود به‌روزرسانی";
