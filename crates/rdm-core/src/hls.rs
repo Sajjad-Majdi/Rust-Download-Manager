@@ -8,6 +8,8 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::fs::OpenOptions;
+use std::io::{Read, Seek, SeekFrom, Write};
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
@@ -122,6 +124,8 @@ pub(crate) struct Piece {
     pub track: u32,
     /// Period time offset in seconds (for multi-Period DASH).
     pub offset_secs: f64,
+    /// A whole file (DASH without an index), of any size: it goes to disk, not to memory.
+    pub whole: bool,
 }
 
 #[derive(Debug, Default)]
@@ -431,7 +435,7 @@ fn parse_media(text: &str, base: &Url) -> Result<Media, Failure> {
             let uri = a.get("URI").ok_or_else(|| Failure::new(ErrorKind::Other, "an init piece without a link"))?;
             let url = join(base, uri)?;
             let r = a.get("BYTERANGE").and_then(|b| parse_byterange(b, 0));
-            m.inits = vec![Piece { url, range: r, key: Key::none(), seq: 0, track: 0, offset_secs: 0.0 }];
+            m.inits = vec![Piece { url, range: r, key: Key::none(), seq: 0, track: 0, offset_secs: 0.0, whole: false }];
         } else if let Some(v) = line.strip_prefix("#EXT-X-BYTERANGE:") {
             range = Some((0, 0)).and(Some(v.to_string())).and_then(|v| {
                 // Offset defaults to the end of the previous range of the same resource.
@@ -453,7 +457,7 @@ fn parse_media(text: &str, base: &Url) -> Result<Media, Failure> {
                 }
                 None => None,
             };
-            m.pieces.push(Piece { url, range: r, key: key.clone(), seq, track: 0, offset_secs: 0.0 });
+            m.pieces.push(Piece { url, range: r, key: key.clone(), seq, track: 0, offset_secs: 0.0, whole: false });
             seq = seq.wrapping_add(1);
         }
     }
@@ -901,6 +905,8 @@ pub(crate) async fn run(job: &mut Job, first_text: Option<String>) -> Result<boo
     let pieces = Arc::new(media.pieces);
     let keys = Arc::new(keys);
     let mut set: JoinSet<(usize, Result<Vec<u8>, Failure>)> = JoinSet::new();
+    // Where a whole-file piece waits for its turn; removed however this ends.
+    let mut spills = Spills(Vec::new());
     let mut next_start = state.next;
     let mut next_write = state.next;
     let mut last_save = Instant::now();
@@ -916,9 +922,12 @@ pub(crate) async fn run(job: &mut Job, first_text: Option<String>) -> Result<boo
             let piece = pieces[i].clone();
             let job_view = JobView::of(job);
             let keys = keys.clone();
+            // (a joined WebM is rewritten in memory; its pieces are never whole files)
+            let spill = (piece.whole && !webm_mux).then(|| spill_path(&part, i));
+            spills.0.extend(spill.clone());
             set.spawn(async move {
                 let r = async {
-                    let data = job_view.fetch(&piece.url, piece.range).await?;
+                    let data = job_view.fetch(&piece.url, piece.range, spill.as_deref()).await?;
                     match &piece.key.uri {
                         None => Ok(data),
                         Some(uri) => {
@@ -972,6 +981,32 @@ pub(crate) async fn run(job: &mut Job, first_text: Option<String>) -> Result<boo
         // Write every piece that is now in order.
         while let Some(data) = ready.remove(&next_write) {
             let p = &pieces[next_write];
+            if p.whole && !webm_mux {
+                let scale = if p.track == 2 { state.a_scale } else { state.v_scale };
+                let tfdt_off = if p.offset_secs > 0.0 && scale > 0 { (p.offset_secs * scale as f64).round() as u64 } else { 0 };
+                let boxes = fmp4.then_some((mux.then_some(p.track), mux.then_some(state.frags + 1), tfdt_off));
+                let (src, out) = (spill_path(&part, next_write), file.clone());
+                let done = tokio::task::spawn_blocking(move || {
+                    let r = append_whole(&src, &out, offset, boxes);
+                    let _ = std::fs::remove_file(&src);
+                    r
+                })
+                .await
+                .unwrap_or_else(|e| Err(Failure::new(ErrorKind::Other, format!("internal error: {e}"))));
+                match done {
+                    Ok((end, n)) => {
+                        offset = end;
+                        state.frags += n;
+                    }
+                    Err(e) => {
+                        set.abort_all();
+                        save(job, &file, &mut state, next_write, offset).await;
+                        return Err(e);
+                    }
+                }
+                next_write += 1;
+                continue;
+            }
             let data = if webm_mux {
                 let scale = if p.track == 2 { state.a_scale.max(1) } else { state.v_scale.max(1) };
                 let off_ms = (p.offset_secs * 1000.0).round() as u64;
@@ -1115,6 +1150,92 @@ fn write_all_at(f: &std::fs::File, buf: &[u8], off: u64) -> std::io::Result<()> 
     f.write_all_at(buf, off)
 }
 
+fn spill_path(part: &Path, i: usize) -> PathBuf {
+    let mut p = part.as_os_str().to_owned();
+    p.push(format!(".{i}"));
+    p.into()
+}
+
+struct Spills(Vec<PathBuf>);
+
+impl Drop for Spills {
+    fn drop(&mut self) {
+        for p in &self.0 {
+            let _ = std::fs::remove_file(p);
+        }
+    }
+}
+
+/// Appends the file `src` to `out` at `at`, a little at a time. With `mp4` (track, first fragment number, time
+/// offset) it does box by box what `fix_fragment_shifted` does to a piece in memory. Returns the new end and the
+/// number of fragments.
+fn append_whole(
+    src: &Path,
+    out: &std::fs::File,
+    mut at: u64,
+    mp4: Option<(Option<u32>, Option<u32>, u64)>,
+) -> Result<(u64, u32), Failure> {
+    let disk = |e: std::io::Error| Failure::disk(&e);
+    let bad = || Failure::new(ErrorKind::Other, "the video file is damaged");
+    let mut f = std::fs::File::open(src).map_err(disk)?;
+    let len = f.metadata().map_err(disk)?.len();
+    let (mut pos, mut n) = (0u64, 0u32);
+    let mut buf = vec![0u8; 1 << 20];
+    while pos < len {
+        let (mut size, mut kind) = (len - pos, [0u8; 4]);
+        f.seek(SeekFrom::Start(pos)).map_err(disk)?;
+        if mp4.is_some() {
+            let mut h = [0u8; 16];
+            let got = (len - pos).min(16) as usize;
+            f.read_exact(&mut h[..got]).map_err(disk)?;
+            if got < 8 {
+                return Err(bad());
+            }
+            kind.copy_from_slice(&h[4..8]);
+            let mut head = 8;
+            match u32::from_be_bytes([h[0], h[1], h[2], h[3]]) {
+                0 => {}
+                1 if got == 16 => {
+                    head = 16;
+                    size = u64::from_be_bytes(h[8..16].try_into().unwrap_or_default());
+                }
+                s => size = s as u64,
+            }
+            if size < head || size > len - pos {
+                return Err(bad());
+            }
+            f.seek(SeekFrom::Start(pos)).map_err(disk)?;
+        }
+        match (&kind, mp4) {
+            (b"styp" | b"sidx" | b"ssix" | b"prft", Some(_)) => {}
+            (b"moof", Some((track, seq, tfdt))) => {
+                if size > MAX_PIECE as u64 {
+                    return Err(piece_too_large());
+                }
+                let mut moof = vec![0u8; size as usize];
+                f.read_exact(&mut moof).map_err(disk)?;
+                let (d, k) = crate::mp4::fix_fragment_shifted(&moof, track, seq.map(|s| s + n), pos, at, tfdt)
+                    .map_err(|e| Failure::new(ErrorKind::Other, e))?;
+                write_all_at(out, &d, at).map_err(disk)?;
+                at += d.len() as u64;
+                n += k;
+            }
+            _ => {
+                let mut left = size;
+                while left > 0 {
+                    let k = left.min(buf.len() as u64) as usize;
+                    f.read_exact(&mut buf[..k]).map_err(disk)?;
+                    write_all_at(out, &buf[..k], at).map_err(disk)?;
+                    at += k as u64;
+                    left -= k as u64;
+                }
+            }
+        }
+        pos += size;
+    }
+    Ok((at, n))
+}
+
 /// What a piece fetch needs from the job (the job itself is not shared).
 struct JobView {
     client: reqwest::Client,
@@ -1143,7 +1264,8 @@ impl JobView {
         }
     }
 
-    async fn fetch(&self, url: &str, range: Option<(u64, u64)>) -> Result<Vec<u8>, Failure> {
+    /// With `to`, the body goes into that file as it arrives (any size) and nothing is returned.
+    async fn fetch(&self, url: &str, range: Option<(u64, u64)>, to: Option<&Path>) -> Result<Vec<u8>, Failure> {
         if let Some((_, 0)) = range {
             return Ok(vec![]);
         }
@@ -1177,7 +1299,10 @@ impl JobView {
                     return Err(Failure::new(kind, http::status_text(code)));
                 }
                 let mut slice = Slice::new(range, code);
-                let mut body = Vec::with_capacity(range.map_or(resp.content_length().unwrap_or(0), |r| r.1).min(64 << 20) as usize);
+                // a new try starts the file again
+                let mut file = to.map(std::fs::File::create).transpose().map_err(|e| Failure::disk(&e))?;
+                let size = if file.is_some() { 0 } else { range.map_or(resp.content_length().unwrap_or(0), |r| r.1) };
+                let mut body = Vec::with_capacity(size.min(64 << 20) as usize);
                 loop {
                     self.dl.ready().await;
                     self.global.ready().await;
@@ -1189,6 +1314,10 @@ impl JobView {
                             self.dl.charge(c.len());
                             self.global.charge(c.len());
                             self.live.downloaded.fetch_add(c.len() as u64, Ordering::Relaxed);
+                            if let Some(f) = &mut file {
+                                f.write_all(&c).map_err(|e| Failure::disk(&e))?;
+                                continue;
+                            }
                             let more = slice.take(&mut body, &c);
                             if body.len() > MAX_PIECE {
                                 return Err(piece_too_large());

@@ -376,7 +376,7 @@ struct Track {
 }
 
 fn piece(url: String, range: Option<(u64, u64)>, seq: u64) -> Piece {
-    Piece { url, range, key: Key::none(), seq, track: 0, offset_secs: 0.0 }
+    Piece { url, range, key: Key::none(), seq, track: 0, offset_secs: 0.0, whole: false }
 }
 
 fn base_url(mpd_url: &str, mpd: &Node, rep: &Rep) -> Result<Url, Failure> {
@@ -512,7 +512,7 @@ async fn track(job: &Job, mpd_url: &str, mpd: &Node, rep: &Rep<'_>, period_secs:
     let init_range = sb.as_ref().and_then(|(_, n)| n.kid("Initialization")).and_then(|i| i.attr("range")).and_then(parse_range);
     let Some((io, il)) = index else {
         // No index: the file comes whole, as one piece.
-        return Ok(Track { init: None, pieces: vec![piece(url, None, 0)] });
+        return Ok(Track { init: None, pieces: vec![Piece { whole: true, ..piece(url, None, 0) }] });
     };
     let idx = fetch(job, &url, Some((io, il))).await?;
     let ranges = mp4::sidx_ranges(&idx, io).map_err(fail)?;

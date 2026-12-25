@@ -260,6 +260,53 @@ async fn one_file_with_index(ranges: bool) {
     e.shutdown().await;
 }
 
+/// A fragment as it is written: from its `moof` on.
+fn plain(fragment: &[u8]) -> Vec<u8> {
+    let mut at = 0;
+    while &fragment[at + 4..at + 8] != b"moof" {
+        at += u32::from_be_bytes(fragment[at..at + 4].try_into().unwrap()) as usize;
+    }
+    fragment[at..].to_vec()
+}
+
+#[cfg(windows)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_whole_file_over_the_piece_cap_goes_to_disk() {
+    let root = temp_dir("dash-whole");
+    let init = mp4::init(1, 1000, b"vide", 0);
+    let sidx = mp4::sidx(&[0]);
+    // more than the 256 MB a piece in memory may have
+    let data = vec![7u8; (256 << 20) + 4096];
+    let head = mp4::fragment(1, 1, 0, &[], Some(0)).len();
+    let file_of = |before: &[u8]| {
+        let at = (init.len() + before.len() + head) as u64;
+        [&init[..], before, &mp4::fragment(1, 1, 0, &data, Some(at))[..]].concat()
+    };
+    let mpd = r#"<MPD type="static" mediaPresentationDuration="PT2S"><Period><AdaptationSet mimeType="video/mp4">
+        <Representation id="v" bandwidth="1000000"><BaseURL>clip.mp4</BaseURL></Representation>
+        </AdaptationSet></Period></MPD>"#;
+    let mut files = HashMap::new();
+    files.insert("/w/manifest.mpd".to_string(), mpd.as_bytes().to_vec());
+    files.insert("/w/clip.mp4".to_string(), file_of(&sidx));
+    let base = serve(site(files, 0));
+    let e = engine(&root, |_| {});
+    let id = e.add(AddRequest::new(format!("{base}/w/manifest.mpd"))).unwrap();
+    let info = wait_for(&e, id, 120, done).await;
+    assert_eq!(info.status, Status::Completed, "{:?}", info.error);
+    let path = info.path.unwrap();
+    // the index is left out and the data offset follows
+    // the index and the other marks in front of a fragment are left out, and the data offset follows
+    let at = (init.len() + plain(&mp4::fragment(1, 1, 0, &[], Some(0))).len()) as u64;
+    let want = [&init[..], &plain(&mp4::fragment(1, 1, 0, &data, Some(at)))[..]].concat();
+    let got = std::fs::read(&path).unwrap();
+    assert_eq!(got.len(), want.len());
+    assert!(got == want, "the joined file differs");
+    let left: Vec<_> = std::fs::read_dir(path.parent().unwrap()).unwrap().flatten().map(|f| f.file_name()).collect();
+    assert_eq!(left.len(), 1, "{left:?}");
+    e.shutdown().await;
+    let _ = std::fs::remove_dir_all(&root);
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn live_and_drm_lists_are_refused() {
     let root = temp_dir("dash-refuse");
