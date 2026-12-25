@@ -23,6 +23,8 @@ use std::time::Duration;
 
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
+#[cfg(windows)]
+mod owner;
 pub mod host;
 #[cfg(feature = "server")]
 pub mod server;
@@ -1813,6 +1815,7 @@ fn talk<S: Read + Write>(
 #[cfg(windows)]
 mod imp {
     use std::io::{Error, ErrorKind, Result};
+    use std::os::windows::fs::OpenOptionsExt;
     use std::os::windows::io::AsRawHandle;
     use std::path::Path;
     use std::sync::mpsc;
@@ -1825,14 +1828,22 @@ mod imp {
     }
 
     const ERROR_PIPE_BUSY: i32 = 231;
+    /// The other end may learn who we are, not act as us.
+    const SECURITY_IDENTIFICATION: u32 = 0x0001_0000;
 
     fn connect(endpoint: &Path, deadline: Instant) -> Result<std::fs::File> {
         loop {
             match std::fs::OpenOptions::new()
                 .read(true)
                 .write(true)
+                // std adds SECURITY_SQOS_PRESENT itself
+                .security_qos_flags(SECURITY_IDENTIFICATION)
                 .open(endpoint)
             {
+                // Another user made a pipe of this name: that is not RDM, and it gets nothing.
+                Ok(f) if !crate::owner::mine(f.as_raw_handle().cast()) => {
+                    return Err(Error::new(ErrorKind::NotFound, "the pipe belongs to another user"));
+                }
                 Ok(f) => return Ok(f),
                 // All pipe instances busy: the server makes a new one right away.
                 Err(e) if e.raw_os_error() == Some(ERROR_PIPE_BUSY) => {

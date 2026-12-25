@@ -285,12 +285,22 @@ async fn handle<S: AsyncRead + AsyncWrite + Unpin>(
 mod imp {
     use super::*;
     use tokio::net::windows::named_pipe::{NamedPipeServer, ServerOptions};
+    use windows_sys::Win32::Security::SECURITY_ATTRIBUTES;
 
     fn instance(name: &Path, first: bool) -> std::io::Result<NamedPipeServer> {
-        ServerOptions::new()
-            .first_pipe_instance(first)
-            .reject_remote_clients(true)
-            .create(name)
+        let only_me = crate::owner::OnlyMe::new()?;
+        let mut attrs = SECURITY_ATTRIBUTES {
+            nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
+            lpSecurityDescriptor: only_me.0,
+            bInheritHandle: 0,
+        };
+        // SAFETY: the attributes and their descriptor live until the call returns.
+        unsafe {
+            ServerOptions::new()
+                .first_pipe_instance(first)
+                .reject_remote_clients(true)
+                .create_with_security_attributes_raw(name, (&mut attrs as *mut SECURITY_ATTRIBUTES).cast())
+        }
     }
 
     pub fn serve(endpoint: &Path, tx: mpsc::Sender<Call>, limits: Limits) -> std::io::Result<()> {
