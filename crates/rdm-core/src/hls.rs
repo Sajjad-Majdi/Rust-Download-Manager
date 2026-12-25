@@ -460,6 +460,13 @@ fn parse_media(text: &str, base: &Url) -> Result<Media, Failure> {
     Ok(m)
 }
 
+/// One piece of a stream is held in memory: a server must not fill it without end.
+const MAX_PIECE: usize = 256 << 20;
+
+fn piece_too_large() -> Failure {
+    Failure::new(ErrorKind::Other, "a piece of the video is too large (over 256 MB)")
+}
+
 /// Fetches a small text (a playlist) through the download's client.
 async fn fetch_text(job: &Job, url: &str) -> Result<String, Failure> {
     let bytes = fetch_inner(job, url, None, Some(MAX_PLAYLIST), false).await?;
@@ -530,6 +537,9 @@ async fn fetch_inner(
                         let more = slice.take(&mut body, &c);
                         if max_bytes.is_some_and(|m| body.len() > m) {
                             return Err(Failure::new(ErrorKind::Other, "the playlist is too large"));
+                        }
+                        if body.len() > MAX_PIECE {
+                            return Err(piece_too_large());
                         }
                         if !more {
                             break;
@@ -1179,7 +1189,11 @@ impl JobView {
                             self.dl.charge(c.len());
                             self.global.charge(c.len());
                             self.live.downloaded.fetch_add(c.len() as u64, Ordering::Relaxed);
-                            if !slice.take(&mut body, &c) {
+                            let more = slice.take(&mut body, &c);
+                            if body.len() > MAX_PIECE {
+                                return Err(piece_too_large());
+                            }
+                            if !more {
                                 break;
                             }
                         }
