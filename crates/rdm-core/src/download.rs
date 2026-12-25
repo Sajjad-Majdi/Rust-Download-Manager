@@ -1984,7 +1984,7 @@ fn describe(e: &reqwest::Error) -> String {
     } else if e.is_body() || e.is_decode() {
         "the connection was interrupted".into()
     } else if e.is_redirect() {
-        "too many redirects".into()
+        http::error_text(e)
     } else {
         let mut s = e.to_string();
         let mut src = std::error::Error::source(e);

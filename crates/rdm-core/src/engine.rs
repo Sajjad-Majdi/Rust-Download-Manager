@@ -1214,7 +1214,7 @@ impl Engine {
         let client = self.inner.state.lock().unwrap().client_for(&Route::Default);
         let limit = Duration::from_secs(30);
         let late = |_| "no answer".to_string();
-        let mut r = tokio::time::timeout(limit, client.get(url).send()).await.map_err(late)?.map_err(|e| e.to_string())?;
+        let mut r = tokio::time::timeout(limit, client.get(url).send()).await.map_err(late)?.map_err(|e| http::error_text(&e))?;
         if !r.status().is_success() {
             return Err(format!("the server answered {}", r.status().as_u16()));
         }

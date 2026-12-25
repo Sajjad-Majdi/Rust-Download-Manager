@@ -1,6 +1,8 @@
+use std::net::{IpAddr, Ipv4Addr};
 use std::time::Duration;
 
 use reqwest::header::{ACCEPT_ENCODING, CONTENT_TYPE, HeaderMap, HeaderName, HeaderValue, IF_RANGE, RANGE, REFERER};
+use reqwest::redirect::Policy;
 use reqwest::{Client, Method, Proxy, RequestBuilder, Url};
 
 use crate::config::{ProxyConfig, Settings};
@@ -12,6 +14,7 @@ pub(crate) fn build_client(s: &Settings) -> Result<Client, String> {
         .http1_title_case_headers()
         .connect_timeout(Duration::from_secs(20))
         .pool_idle_timeout(Duration::from_secs(30))
+        .redirect(redirect_policy())
         .tcp_nodelay(true);
     // Honor SSL_CERT_FILE (e.g. corporate / local proxy CA bundle) with native-tls.
     if let Ok(ca_path) = std::env::var("SSL_CERT_FILE")
@@ -32,6 +35,49 @@ pub(crate) fn build_client(s: &Settings) -> Result<Client, String> {
         }
     };
     b.build().map_err(|e| e.to_string())
+}
+
+/// As reqwest's own (ten steps), but a public server can't send RDM into this PC or the local network.
+/// A download that starts on a private address may go on there. Names are not looked up: only addresses
+/// written out, and `localhost`.
+fn redirect_policy() -> Policy {
+    Policy::custom(|a| {
+        if a.previous().len() > 10 {
+            return a.error("too many redirects");
+        }
+        if a.previous().last().is_some_and(|from| into_private(from, a.url())) {
+            return a.error("refused: the server redirected to an address of this computer or the local network");
+        }
+        a.follow()
+    })
+}
+
+fn into_private(from: &Url, to: &Url) -> bool {
+    !is_private(from) && is_private(to) && !to.host_str().is_some_and(|h| h.starts_with("10.10.34."))
+    // 10.10.34.x is the national filter's page: it is followed so that it can be recognised (see `download`)
+}
+
+/// Loopback, private or link-local.
+fn is_private(u: &Url) -> bool {
+    let Some(host) = u.host_str() else { return false };
+    let host = host.trim_start_matches('[').trim_end_matches(']').trim_end_matches('.');
+    let v4 = |a: Ipv4Addr| a.is_private() || a.is_loopback() || a.is_link_local() || a.octets()[0] == 0;
+    match host.parse::<IpAddr>() {
+        Ok(IpAddr::V4(a)) => v4(a),
+        Ok(IpAddr::V6(a)) => match a.to_ipv4_mapped() {
+            Some(a) => v4(a),
+            None => a.is_loopback() || a.is_unspecified() || a.is_unique_local() || a.is_unicast_link_local(),
+        },
+        Err(_) => host.eq_ignore_ascii_case("localhost") || host.to_ascii_lowercase().ends_with(".localhost"),
+    }
+}
+
+/// The text of a failed request; a refused redirect says why.
+pub(crate) fn error_text(e: &reqwest::Error) -> String {
+    match std::error::Error::source(e) {
+        Some(why) if e.is_redirect() => why.to_string(),
+        _ => e.to_string(),
+    }
 }
 
 fn parse_pem_certs(pem: &[u8]) -> Vec<Vec<u8>> {
@@ -222,5 +268,27 @@ mod tests {
         assert_eq!(if_range_value(Some("\"a\""), Some("x")).as_deref(), Some("\"a\""));
         assert_eq!(if_range_value(Some("W/\"a\""), Some("x")).as_deref(), Some("x"));
         assert_eq!(if_range_value(None, None), None);
+    }
+}
+
+#[cfg(test)]
+mod redirect_tests {
+    use super::*;
+
+    #[test]
+    fn public_to_private_is_refused_and_private_stays_allowed() {
+        let u = |s: &str| Url::parse(s).unwrap();
+        let public = u("https://example.com/a");
+        for bad in [
+            "http://127.0.0.1/", "http://2130706433/", "http://localhost:8080/", "http://a.localhost./", "http://192.168.1.1/",
+            "http://10.0.0.1/", "http://172.16.0.1/", "http://169.254.169.254/", "http://0.0.0.0/", "http://[::1]/",
+            "http://[fe80::1]/", "http://[fd00::1]/", "http://[::ffff:192.168.1.1]/",
+        ] {
+            assert!(into_private(&public, &u(bad)), "{bad}");
+        }
+        for good in ["https://cdn.example.com/", "http://8.8.8.8/", "http://10.10.34.35/", "http://[2001:db8::1]/"] {
+            assert!(!into_private(&public, &u(good)), "{good}");
+        }
+        assert!(!into_private(&u("http://192.168.1.2/a"), &u("http://192.168.1.3/b")));
     }
 }

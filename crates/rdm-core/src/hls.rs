@@ -504,7 +504,7 @@ async fn fetch_inner(
             let resp = tokio::time::timeout(limit, req.send())
                 .await
                 .map_err(|_| Failure::new(ErrorKind::Network, "the server did not answer"))?
-                .map_err(|e| Failure::new(ErrorKind::Network, e.to_string()))?;
+                .map_err(|e| Failure::new(ErrorKind::Network, http::error_text(&e)))?;
             let code = resp.status().as_u16();
             if !(200..300).contains(&code) {
                 let kind = if http::retryable_status(code) { ErrorKind::Server } else { ErrorKind::LinkExpired };
@@ -1160,7 +1160,7 @@ impl JobView {
                 let mut resp = tokio::time::timeout(limit, req.send())
                     .await
                     .map_err(|_| Failure::new(ErrorKind::Network, "the server did not answer"))?
-                    .map_err(|e| Failure::new(ErrorKind::Network, e.to_string()))?;
+                    .map_err(|e| Failure::new(ErrorKind::Network, http::error_text(&e)))?;
                 let code = resp.status().as_u16();
                 if !(200..300).contains(&code) {
                     let kind = if http::retryable_status(code) { ErrorKind::Server } else { ErrorKind::LinkExpired };
